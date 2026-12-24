@@ -27,6 +27,9 @@ paths:
 binance:
   rest_base_url: "https://fapi.binance.com"
   ws_base_url: "wss://fstream.binance.com"
+  # 2026 Binance USDS-M WS 路由分流（未加 /market 的舊入口會靜默丟棄 aggTrade/markPrice/forceOrder）：
+  ws_public_url: "wss://fstream.binance.com/public/stream"  # @depth20@100ms, @bookTicker
+  ws_market_url: "wss://fstream.binance.com/market/stream"  # @aggTrade, @markPrice@1s, !forceOrder@arr
   ws_reconnect_hours: 23              # 強制 23 小時雙連線無縫重連，避開官方 24h 強斷
   reconcile_interval_sec: 10          # REST 狀態對帳間隔
   parquet_flush_interval_sec: 300     # 每 5 分鐘批量 Zstd 壓縮落盤

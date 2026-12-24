@@ -1,0 +1,580 @@
+"""
+Binance USDS-M 主網 24/7 L2 與事件錄製器 (trading/data/live_recorder.py)
+
+關鍵工程設計（全部對齊 2026 Binance 官方規範與 GEMINI.md）：
+  1. 路由分流（2026 Binance USDS-M 強制分流，未分流舊入口會靜默丟棄 /market 串流）：
+     - Public 端點 (wss://fstream.binance.com/public/stream): {sym}@depth20@100ms
+     - Market 端點 (wss://fstream.binance.com/market/stream): {sym}@aggTrade, {sym}@markPrice@1s, !forceOrder@arr
+  2. 標準 JSON SUBSCRIBE 訂閱：
+     - 單連線 <= 1024 streams，上行節流 <= 8 msg/s（低於官方 10 msg/s 封鎖線）。
+  3. 23 小時無縫雙連線滾動重連（避開官方 24h 強制斷線）：
+     - 滿 ws_reconnect_hours (預設 23h) 時建立 standby 連線並送出 SUBSCRIBE；
+     - 確認 standby 收到首筆有效行情後才切換 active 並優雅關閉舊連線；
+     - 交接重疊期由 DedupWindow 依事件唯一鍵去重，確保零漏包且零重複落盤。
+  4. 心跳與斷線防護：
+     - 依官方 3 分鐘 ping / 10 分鐘 pong 規範設定 ping_interval=180s、ping_timeout=600s。
+  5. 落盤與保留策略：
+     - 每 300 秒以 Zstd 壓縮原子寫入 Parquet（storage/catalog/live/{stream}/date=YYYY-MM-DD/），
+       自動清理超過 data_retention_days (45 天) 之分區。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import time
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Iterable, Sequence
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import websockets
+
+
+DEFAULT_WS_PUBLIC_URL = "wss://fstream.binance.com/public/stream"
+DEFAULT_WS_MARKET_URL = "wss://fstream.binance.com/market/stream"
+
+MAX_STREAMS_PER_CONNECTION = 1024
+MAX_SUBSCRIBE_BATCH_SIZE = 100
+DEFAULT_PING_INTERVAL_SEC = 180.0   # Binance sends ping every 3 minutes
+DEFAULT_PING_TIMEOUT_SEC = 600.0    # Binance disconnects if no pong within 10 minutes
+DEFAULT_MAX_MSG_PER_SEC = 8.0       # Safely below Binance 10 incoming msg/s limit
+
+
+@dataclass(frozen=True)
+class ParsedStreamEvent:
+    stream_type: str     # "depth20" | "agg_trade" | "mark_price" | "force_order"
+    symbol: str
+    event_time_ms: int
+    dedup_key: str
+    record: dict[str, Any]
+
+
+def build_stream_lists(
+    symbols: Sequence[str],
+    benchmark_symbols: Sequence[str] = ("BTCUSDT",),
+    include_force_order: bool = True,
+) -> tuple[list[str], list[str]]:
+    """
+    Split subscribed streams into Binance USDS-M routed groups:
+      - public_streams (/public/stream): {sym}@depth20@100ms
+      - market_streams (/market/stream): {sym}@aggTrade, {sym}@markPrice@1s, !forceOrder@arr
+    """
+    unique_syms: list[str] = []
+    seen: set[str] = set()
+    for raw in list(symbols) + list(benchmark_symbols):
+        s = raw.strip().lower()
+        if s and s not in seen:
+            seen.add(s)
+            unique_syms.append(s)
+
+    public_streams = [f"{s}@depth20@100ms" for s in unique_syms]
+    market_streams: list[str] = []
+    for s in unique_syms:
+        market_streams.append(f"{s}@aggTrade")
+        market_streams.append(f"{s}@markPrice@1s")
+    if include_force_order:
+        market_streams.append("!forceOrder@arr")
+
+    if len(public_streams) > MAX_STREAMS_PER_CONNECTION:
+        raise ValueError(f"public_streams exceeds Binance 1024 limit: {len(public_streams)}")
+    if len(market_streams) > MAX_STREAMS_PER_CONNECTION:
+        raise ValueError(f"market_streams exceeds Binance 1024 limit: {len(market_streams)}")
+
+    return public_streams, market_streams
+
+
+def build_subscribe_messages(
+    streams: Sequence[str],
+    batch_size: int = MAX_SUBSCRIBE_BATCH_SIZE,
+    start_id: int = 1,
+) -> list[dict[str, Any]]:
+    """Chunk streams into standard Binance JSON SUBSCRIBE request payloads."""
+    if not streams:
+        return []
+    if len(streams) > MAX_STREAMS_PER_CONNECTION:
+        raise ValueError(f"Stream count {len(streams)} exceeds max {MAX_STREAMS_PER_CONNECTION}")
+    size = max(1, min(batch_size, MAX_SUBSCRIBE_BATCH_SIZE))
+    messages: list[dict[str, Any]] = []
+    req_id = start_id
+    for i in range(0, len(streams), size):
+        messages.append(
+            {
+                "method": "SUBSCRIBE",
+                "params": list(streams[i : i + size]),
+                "id": req_id,
+            }
+        )
+        req_id += 1
+    return messages
+
+
+def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | None:
+    """
+    Parse either combined-stream envelope ({"stream": ..., "data": ...})
+    or raw event JSON from Binance USDS-M WebSocket into a normalized ParsedStreamEvent.
+    Returns None for subscribe ACK / control frames.
+    """
+    msg = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if not isinstance(msg, dict):
+        return None
+
+    # Ignore SUBSCRIBE / UNSUBSCRIBE ACKs: {"result": null, "id": 1}
+    if "result" in msg and "id" in msg and "data" not in msg and "e" not in msg:
+        return None
+
+    stream_name = str(msg.get("stream", ""))
+    data = msg.get("data", msg)
+    if not isinstance(data, dict):
+        return None
+
+    event_type = str(data.get("e", ""))
+
+    # 1. Partial Book Depth (@depth20@100ms) -> e="depthUpdate"
+    if "depth20" in stream_name or event_type == "depthUpdate":
+        sym = str(data.get("s", "")).upper()
+        if not sym and stream_name:
+            sym = stream_name.split("@", 1)[0].upper()
+        event_ts = int(data.get("E", 0))
+        tx_ts = int(data.get("T", event_ts))
+        update_id = int(data.get("u", 0))
+        bids = data.get("b", [])
+        asks = data.get("a", [])
+        best_bid_px = float(bids[0][0]) if bids else 0.0
+        best_bid_qty = float(bids[0][1]) if bids else 0.0
+        best_ask_px = float(asks[0][0]) if asks else 0.0
+        best_ask_qty = float(asks[0][1]) if asks else 0.0
+        top5_bid_notional = sum(float(p) * float(q) for p, q in bids[:5])
+        top5_ask_notional = sum(float(p) * float(q) for p, q in asks[:5])
+        return ParsedStreamEvent(
+            stream_type="depth20",
+            symbol=sym,
+            event_time_ms=event_ts,
+            dedup_key=f"depth20:{sym}:{update_id}:{event_ts}",
+            record={
+                "symbol": sym,
+                "event_time_ms": event_ts,
+                "tx_time_ms": tx_ts,
+                "update_id": update_id,
+                "best_bid_price": best_bid_px,
+                "best_bid_qty": best_bid_qty,
+                "best_ask_price": best_ask_px,
+                "best_ask_qty": best_ask_qty,
+                "top5_bid_notional_usdt": top5_bid_notional,
+                "top5_ask_notional_usdt": top5_ask_notional,
+                "bids_json": json.dumps(bids, separators=(",", ":")),
+                "asks_json": json.dumps(asks, separators=(",", ":")),
+            },
+        )
+
+    # 2. Aggregate Trade (@aggTrade) -> e="aggTrade"
+    if "aggTrade" in stream_name or event_type == "aggTrade":
+        sym = str(data.get("s", "")).upper()
+        agg_id = int(data.get("a", 0))
+        event_ts = int(data.get("E", 0))
+        trade_ts = int(data.get("T", event_ts))
+        price = float(data.get("p", 0.0))
+        qty = float(data.get("q", 0.0))
+        is_buyer_maker = bool(data.get("m", False))
+        return ParsedStreamEvent(
+            stream_type="agg_trade",
+            symbol=sym,
+            event_time_ms=event_ts,
+            dedup_key=f"agg_trade:{sym}:{agg_id}",
+            record={
+                "symbol": sym,
+                "agg_trade_id": agg_id,
+                "event_time_ms": event_ts,
+                "trade_time_ms": trade_ts,
+                "price": price,
+                "qty": qty,
+                "notional_usdt": price * qty,
+                "is_buyer_maker": is_buyer_maker,  # True => aggressive SELL taker
+            },
+        )
+
+    # 3. Mark Price & Funding Rate (@markPrice@1s) -> e="markPriceUpdate"
+    if "markPrice" in stream_name or event_type == "markPriceUpdate":
+        sym = str(data.get("s", "")).upper()
+        event_ts = int(data.get("E", 0))
+        mark_price = float(data.get("p", 0.0))
+        index_price = float(data.get("i", 0.0))
+        funding_rate = float(data.get("r", 0.0)) if data.get("r") not in (None, "") else 0.0
+        next_funding_ms = int(data.get("T", 0))
+        return ParsedStreamEvent(
+            stream_type="mark_price",
+            symbol=sym,
+            event_time_ms=event_ts,
+            dedup_key=f"mark_price:{sym}:{event_ts}",
+            record={
+                "symbol": sym,
+                "event_time_ms": event_ts,
+                "mark_price": mark_price,
+                "index_price": index_price,
+                "funding_rate": funding_rate,
+                "next_funding_time_ms": next_funding_ms,
+            },
+        )
+
+    # 4. Liquidation Snapshot (!forceOrder@arr) -> e="forceOrder"
+    if "forceOrder" in stream_name or event_type == "forceOrder":
+        order = data.get("o", {}) if isinstance(data.get("o"), dict) else {}
+        sym = str(order.get("s", "")).upper()
+        event_ts = int(data.get("E", 0))
+        trade_ts = int(order.get("T", event_ts))
+        side = str(order.get("S", "")).upper()
+        price = float(order.get("p", 0.0))
+        avg_price = float(order.get("ap", price))
+        qty = float(order.get("q", 0.0))
+        filled_qty = float(order.get("z", order.get("l", 0.0)))
+        status = str(order.get("X", ""))
+        return ParsedStreamEvent(
+            stream_type="force_order",
+            symbol=sym,
+            event_time_ms=event_ts,
+            dedup_key=f"force_order:{sym}:{trade_ts}:{side}:{price}:{qty}",
+            record={
+                "symbol": sym,
+                "event_time_ms": event_ts,
+                "order_trade_time_ms": trade_ts,
+                "side": side,
+                "price": price,
+                "avg_price": avg_price,
+                "qty": qty,
+                "filled_qty": filled_qty,
+                "notional_usdt": avg_price * filled_qty,
+                "status": status,
+            },
+        )
+
+    return None
+
+
+class DedupWindow:
+    """Bounded FIFO deduplication cache used during 23h dual-connection handoff."""
+
+    def __init__(self, max_size: int = 50_000) -> None:
+        self.max_size = max(1, max_size)
+        self._seen: OrderedDict[str, None] = OrderedDict()
+
+    def mark_if_new(self, key: str) -> bool:
+        """Return True if key has not been seen yet (and record it); False if duplicate."""
+        if key in self._seen:
+            return False
+        self._seen[key] = None
+        if len(self._seen) > self.max_size:
+            self._seen.popitem(last=False)
+        return True
+
+    def __len__(self) -> int:
+        return len(self._seen)
+
+
+class ParquetBufferWriter:
+    """Buffers parsed WS records and atomically flushes Zstd-compressed Parquet partitions."""
+
+    def __init__(self, catalog_dir: Path | str, retention_days: int = 45) -> None:
+        self.live_root = Path(catalog_dir) / "live"
+        self.live_root.mkdir(parents=True, exist_ok=True)
+        self.retention_days = retention_days
+        self._buffers: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        self._seq = 0
+
+    @staticmethod
+    def _utc_date_from_ms(ts_ms: int) -> str:
+        if ts_ms <= 0:
+            return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
+
+    def append(self, event: ParsedStreamEvent) -> None:
+        date_str = self._utc_date_from_ms(event.event_time_ms)
+        self._buffers[(event.stream_type, date_str)].append(event.record)
+
+    def pending_count(self) -> int:
+        return sum(len(rows) for rows in self._buffers.values())
+
+    def flush(self) -> list[Path]:
+        """Atomically write all buffered rows to Zstd Parquet files and clear buffers."""
+        written: list[Path] = []
+        now_ms = int(time.time() * 1000)
+        keys = list(self._buffers.keys())
+        for stream_type, date_str in keys:
+            rows = self._buffers.pop((stream_type, date_str), [])
+            if not rows:
+                continue
+            self._seq += 1
+            part_dir = self.live_root / stream_type / f"date={date_str}"
+            part_dir.mkdir(parents=True, exist_ok=True)
+            final_path = part_dir / f"part-{now_ms}-{self._seq:06d}.parquet"
+            tmp_path = part_dir / f".part-{now_ms}-{self._seq:06d}.parquet.tmp"
+            table = pa.Table.from_pylist(rows)
+            pq.write_table(table, tmp_path, compression="zstd")
+            os.replace(tmp_path, final_path)
+            written.append(final_path)
+        return written
+
+    def cleanup_old_partitions(self, today_utc: date | None = None) -> list[Path]:
+        """Delete date=YYYY-MM-DD partition folders strictly older than retention_days."""
+        ref_day = today_utc or datetime.now(timezone.utc).date()
+        cutoff = ref_day - timedelta(days=self.retention_days)
+        removed: list[Path] = []
+        if not self.live_root.exists():
+            return removed
+
+        for stream_dir in self.live_root.iterdir():
+            if not stream_dir.is_dir():
+                continue
+            for part_dir in stream_dir.iterdir():
+                if not part_dir.is_dir() or not part_dir.name.startswith("date="):
+                    continue
+                date_part = part_dir.name.split("=", 1)[1]
+                try:
+                    part_date = date.fromisoformat(date_part)
+                except ValueError:
+                    continue
+                if part_date < cutoff:
+                    shutil.rmtree(part_dir)
+                    removed.append(part_dir)
+        return removed
+
+
+@dataclass
+class RecorderConfig:
+    ws_public_url: str = DEFAULT_WS_PUBLIC_URL
+    ws_market_url: str = DEFAULT_WS_MARKET_URL
+    ws_reconnect_hours: float = 23.0
+    parquet_flush_interval_sec: float = 300.0
+    data_retention_days: int = 45
+    ping_interval_sec: float = DEFAULT_PING_INTERVAL_SEC
+    ping_timeout_sec: float = DEFAULT_PING_TIMEOUT_SEC
+    max_msg_per_sec: float = DEFAULT_MAX_MSG_PER_SEC
+    handoff_confirm_timeout_sec: float = 15.0
+    reconnect_backoff_sec: float = 2.0
+
+
+ConnectFn = Callable[[str], Coroutine[Any, Any, Any]]
+EventCallback = Callable[[ParsedStreamEvent], None]
+
+
+class DualConnectionEndpoint:
+    """
+    Manages a single Binance routed WS endpoint (/public/stream or /market/stream)
+    with JSON SUBSCRIBE rate-limiting, 3m ping/10m pong keepalive, and 23h seamless
+    dual-connection rolling handoff (connect standby -> confirm first data -> close old).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        url: str,
+        streams: Sequence[str],
+        on_event: EventCallback,
+        config: RecorderConfig,
+        dedup: DedupWindow | None = None,
+        connect_fn: ConnectFn | None = None,
+    ) -> None:
+        self.name = name
+        self.url = url
+        self.streams = list(streams)
+        self.on_event = on_event
+        self.config = config
+        self.dedup = dedup or DedupWindow()
+        self._connect_fn = connect_fn or self._default_connect
+
+        self.handoff_count = 0
+        self.messages_received = 0
+        self.duplicates_dropped = 0
+        self._stop_event = asyncio.Event()
+
+    async def _default_connect(self, url: str) -> Any:
+        return await websockets.connect(
+            url,
+            ping_interval=self.config.ping_interval_sec,
+            ping_timeout=self.config.ping_timeout_sec,
+            open_timeout=15.0,
+            close_timeout=5.0,
+            max_size=2**23,
+        )
+
+    async def _subscribe(self, ws: Any, start_id: int = 1) -> None:
+        batches = build_subscribe_messages(self.streams, start_id=start_id)
+        min_gap = 1.0 / max(1.0, self.config.max_msg_per_sec)
+        for idx, msg in enumerate(batches):
+            if idx > 0:
+                await asyncio.sleep(min_gap)
+            await ws.send(json.dumps(msg))
+
+    def _dispatch_raw(self, raw: str | bytes) -> ParsedStreamEvent | None:
+        ev = parse_ws_message(raw)
+        if ev is None:
+            return None
+        if not self.dedup.mark_if_new(ev.dedup_key):
+            self.duplicates_dropped += 1
+            return None
+        self.messages_received += 1
+        self.on_event(ev)
+        return ev
+
+    async def _open_and_confirm_standby(self, start_id: int) -> tuple[Any, ParsedStreamEvent | None]:
+        """Open standby WS, send SUBSCRIBE, and wait until first valid market event arrives."""
+        standby = await self._connect_fn(self.url)
+        try:
+            await self._subscribe(standby, start_id=start_id)
+            deadline = time.monotonic() + self.config.handoff_confirm_timeout_sec
+            while time.monotonic() < deadline and not self._stop_event.is_set():
+                remain = max(0.05, deadline - time.monotonic())
+                raw = await asyncio.wait_for(standby.recv(), timeout=remain)
+                ev = parse_ws_message(raw)
+                if ev is not None:
+                    return standby, ev
+            raise TimeoutError(f"[{self.name}] standby WS did not receive confirmed data within timeout")
+        except Exception:
+            await standby.close()
+            raise
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    async def run(self, max_handoffs: int | None = None) -> None:
+        """Run the endpoint loop with seamless 23h dual-connection rolling reconnect."""
+        if not self.streams:
+            return
+
+        reconnect_sec = self.config.ws_reconnect_hours * 3600.0
+        req_seq = 1
+        active_ws: Any | None = None
+
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    if active_ws is None:
+                        active_ws = await self._connect_fn(self.url)
+                        await self._subscribe(active_ws, start_id=req_seq)
+                        req_seq += 10
+                        connected_at = time.monotonic()
+
+                    while not self._stop_event.is_set():
+                        # Check 23h rolling reconnect trigger
+                        if time.monotonic() - connected_at >= reconnect_sec:
+                            standby_ws, first_ev = await self._open_and_confirm_standby(start_id=req_seq)
+                            req_seq += 10
+                            if first_ev is not None and self.dedup.mark_if_new(first_ev.dedup_key):
+                                self.messages_received += 1
+                                self.on_event(first_ev)
+                            old_ws = active_ws
+                            active_ws = standby_ws
+                            connected_at = time.monotonic()
+                            self.handoff_count += 1
+                            await old_ws.close()
+                            if max_handoffs is not None and self.handoff_count >= max_handoffs:
+                                self._stop_event.set()
+                                break
+                            continue
+
+                        try:
+                            raw = await asyncio.wait_for(active_ws.recv(), timeout=0.25)
+                        except asyncio.TimeoutError:
+                            continue
+                        except StopAsyncIteration:
+                            break
+                        self._dispatch_raw(raw)
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if active_ws is not None:
+                        try:
+                            await active_ws.close()
+                        except Exception:
+                            pass
+                        active_ws = None
+                    if self._stop_event.is_set():
+                        break
+                    await asyncio.sleep(self.config.reconnect_backoff_sec)
+        finally:
+            if active_ws is not None:
+                try:
+                    await active_ws.close()
+                except Exception:
+                    pass
+
+
+class LiveMarketRecorder:
+    """
+    Coordinates both Binance USDS-M routed endpoints (/public/stream + /market/stream),
+    feeds parsed events into ParquetBufferWriter (300s Zstd flush + 45d cleanup),
+    and optionally notifies an external hook (e.g., FundingTracker.apply_mark_price_event).
+    """
+
+    def __init__(
+        self,
+        symbols: Sequence[str],
+        catalog_dir: Path | str,
+        config: RecorderConfig | None = None,
+        benchmark_symbols: Sequence[str] = ("BTCUSDT",),
+        on_event_hook: EventCallback | None = None,
+        connect_fn: ConnectFn | None = None,
+    ) -> None:
+        self.config = config or RecorderConfig()
+        self.writer = ParquetBufferWriter(catalog_dir, retention_days=self.config.data_retention_days)
+        self.on_event_hook = on_event_hook
+        public_streams, market_streams = build_stream_lists(
+            symbols=symbols,
+            benchmark_symbols=benchmark_symbols,
+            include_force_order=True,
+        )
+        self.dedup = DedupWindow()
+        self.public_endpoint = DualConnectionEndpoint(
+            name="public",
+            url=self.config.ws_public_url,
+            streams=public_streams,
+            on_event=self._handle_event,
+            config=self.config,
+            dedup=self.dedup,
+            connect_fn=connect_fn,
+        )
+        self.market_endpoint = DualConnectionEndpoint(
+            name="market",
+            url=self.config.ws_market_url,
+            streams=market_streams,
+            on_event=self._handle_event,
+            config=self.config,
+            dedup=self.dedup,
+            connect_fn=connect_fn,
+        )
+        self._stop_event = asyncio.Event()
+
+    def _handle_event(self, event: ParsedStreamEvent) -> None:
+        self.writer.append(event)
+        if self.on_event_hook is not None:
+            self.on_event_hook(event)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.public_endpoint.stop()
+        self.market_endpoint.stop()
+
+    async def _flush_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(),
+                    timeout=self.config.parquet_flush_interval_sec,
+                )
+            except asyncio.TimeoutError:
+                self.writer.flush()
+                self.writer.cleanup_old_partitions()
+        # Final flush on graceful shutdown
+        self.writer.flush()
+
+    async def run(self) -> None:
+        await asyncio.gather(
+            self.public_endpoint.run(),
+            self.market_endpoint.run(),
+            self._flush_loop(),
+        )

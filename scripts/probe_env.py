@@ -345,64 +345,77 @@ async def probe_binance_rest(proxy_url: str | None) -> dict[str, Any]:
 
 
 async def probe_binance_ws(duration_sec: float = 5.0) -> dict[str, Any]:
-    section(f"4. Binance USDS-M 公開 WebSocket 實時流探測 ({duration_sec:.0f} 秒)")
-    url = (
-        "wss://fstream.binance.com/stream?streams="
-        "btcusdt@depth20@100ms/btcusdt@aggTrade/btcusdt@markPrice@1s/!forceOrder@arr"
-    )
+    section(f"4. Binance USDS-M 公開 WebSocket 實時流探測 ({duration_sec:.0f} 秒，2026 /public + /market 分流)")
+    public_url = "wss://fstream.binance.com/public/stream"
+    market_url = "wss://fstream.binance.com/market/stream"
     counts = {"depth20": 0, "aggTrade": 0, "markPrice": 0, "forceOrder": 0, "other": 0}
     sample_mark: dict[str, Any] | None = None
     sample_force: dict[str, Any] | None = None
-    out: dict[str, Any] = {"ok": False, "url": url}
+    errors: list[str] = []
+    out: dict[str, Any] = {"ok": False, "public_url": public_url, "market_url": market_url}
 
-    try:
-        async with websockets.connect(url, open_timeout=10, close_timeout=5) as ws:
-            deadline = time.monotonic() + duration_sec
-            while time.monotonic() < deadline:
-                remain = max(0.1, deadline - time.monotonic())
-                try:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=remain)
-                except asyncio.TimeoutError:
-                    break
-                msg = json.loads(raw)
-                stream = msg.get("stream", "")
-                data = msg.get("data", {})
-                if "depth20" in stream:
-                    counts["depth20"] += 1
-                elif "aggTrade" in stream:
-                    counts["aggTrade"] += 1
-                elif "markPrice" in stream:
-                    counts["markPrice"] += 1
-                    if sample_mark is None:
-                        sample_mark = {
-                            "symbol": data.get("s"),
-                            "markPrice": data.get("p"),
-                            "fundingRate": data.get("r"),
-                            "nextFundingTime": data.get("T"),
-                        }
-                elif "forceOrder" in stream:
-                    counts["forceOrder"] += 1
-                    if sample_force is None:
-                        o = data.get("o", {})
-                        sample_force = {
-                            "symbol": o.get("s"),
-                            "side": o.get("S"),
-                            "price": o.get("p"),
-                            "qty": o.get("q"),
-                        }
-                else:
-                    counts["other"] += 1
+    async def _listen(url: str, streams: list[str], req_id: int) -> None:
+        nonlocal sample_mark, sample_force
+        try:
+            async with websockets.connect(url, open_timeout=10, close_timeout=5) as ws:
+                await ws.send(json.dumps({"method": "SUBSCRIBE", "params": streams, "id": req_id}))
+                deadline = time.monotonic() + duration_sec
+                while time.monotonic() < deadline:
+                    remain = max(0.1, deadline - time.monotonic())
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=remain)
+                    except asyncio.TimeoutError:
+                        break
+                    msg = json.loads(raw)
+                    if "result" in msg and "id" in msg and "data" not in msg:
+                        continue
+                    stream = msg.get("stream", "")
+                    data = msg.get("data", msg)
+                    ev = data.get("e", "") if isinstance(data, dict) else ""
+                    if "depth20" in stream or ev == "depthUpdate":
+                        counts["depth20"] += 1
+                    elif "aggTrade" in stream or ev == "aggTrade":
+                        counts["aggTrade"] += 1
+                    elif "markPrice" in stream or ev == "markPriceUpdate":
+                        counts["markPrice"] += 1
+                        if sample_mark is None:
+                            sample_mark = {
+                                "symbol": data.get("s"),
+                                "markPrice": data.get("p"),
+                                "fundingRate": data.get("r"),
+                                "nextFundingTime": data.get("T"),
+                            }
+                    elif "forceOrder" in stream or ev == "forceOrder":
+                        counts["forceOrder"] += 1
+                        if sample_force is None:
+                            o = data.get("o", {})
+                            sample_force = {
+                                "symbol": o.get("s"),
+                                "side": o.get("S"),
+                                "price": o.get("p"),
+                                "qty": o.get("q"),
+                            }
+                    else:
+                        counts["other"] += 1
+        except Exception as exc:
+            errors.append(f"{url}: {type(exc).__name__}: {exc}")
 
-        out["counts"] = counts
-        out["sample_markPrice"] = sample_mark
-        out["sample_forceOrder"] = sample_force
-        out["ok"] = counts["depth20"] > 0 and counts["aggTrade"] > 0 and counts["markPrice"] > 0
-        print(f"5 秒接收筆數   : {counts}")
-        print(f"markPrice 範例 : {sample_mark}")
-        print(f"forceOrder範例 : {sample_force or '5 秒內暫無全市場強平 (正常現象，行情平靜時較少)'}")
-    except Exception as exc:
-        out["error"] = f"{type(exc).__name__}: {exc}"
-        print(f"WebSocket 連線失敗: {out['error']}")
+    await asyncio.gather(
+        _listen(public_url, ["btcusdt@depth20@100ms"], req_id=1),
+        _listen(market_url, ["btcusdt@aggTrade", "btcusdt@markPrice@1s", "!forceOrder@arr"], req_id=2),
+    )
+
+    out["counts"] = counts
+    out["sample_markPrice"] = sample_mark
+    out["sample_forceOrder"] = sample_force
+    if errors:
+        out["errors"] = errors
+    out["ok"] = counts["depth20"] > 0 and counts["aggTrade"] > 0 and counts["markPrice"] > 0
+    print(f"5 秒接收筆數   : {counts}")
+    print(f"markPrice 範例 : {sample_mark}")
+    print(f"forceOrder範例 : {sample_force or '5 秒內暫無全市場強平 (正常現象，行情平靜時較少)'}")
+    if errors:
+        print(f"WebSocket 錯誤 : {errors}")
 
     return out
 

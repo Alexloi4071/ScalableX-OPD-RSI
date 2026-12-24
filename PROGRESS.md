@@ -139,8 +139,8 @@
 | :--- | :--- | :--- | :--- |
 | **Phase 0（規格對齊）** | 閱讀全部參考倉與檔案、線上查證、10 題拍板＋6 點精修、鎖定 `GEMINI.md` 與 `PROGRESS.md` | 0.5 天 | **已完成並獲核准** |
 | **Phase 1 Step 1** | Phase 1 基建落地倉庫根目錄，於 Linux remote devbox 跑完 `init_project.sh`＋`probe_env.py`（實測確認：`SimulatedExchange`/`OrderMatchingEngine` 位於 `nautilus_trader.backtest.engine`、`native_funding_settlement_supported=false`、原生 `SandboxExecutionClient` 預設 `prob_fill_on_limit=1.0`/`LatencyModel(0)`/`queue_position=False`/`use_message_queue=False` 須於 Phase 2 繼承覆寫＋補實時 250ms 延遲層、無原生 Liquidation 符號、devbox 連 Binance REST HTTP 451） | 0.5 天 | **已完成並已提交** |
-| **Phase 1 Step 2** | `universe_selector.py`、`funding_tracker.py`、`live_recorder.py`（JSON `SUBSCRIBE`＋23h 雙連線無縫重連＋3m ping/pong）、`hist_downloader.py`（Tardis 免費樣本轉 `ParquetDataCatalog`＋DuckDB 驗證）、基礎 Discord 4 頻道 Webhook 與全套單元測試 | 2.5 天 | **進行中（目前階段）** |
-| **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py` | 4–5 天 | 未開始 |
+| **Phase 1 Step 2** | `universe_selector.py`、`funding_tracker.py`、`live_recorder.py`（落地 2026 Binance `/public/stream` + `/market/stream` 分流、JSON `SUBSCRIBE`、23h 雙連線無縫重連與 3m ping/pong）、`hist_downloader.py`（已實測 Tardis `WIFUSDT` 免費 L2 轉 `ParquetDataCatalog`＋DuckDB 驗證 10,200 deltas）、基礎 Discord 4 頻道 Webhook 與 17 項 `pytest` 全部通過 | 2.5 天 | **已完成並已提交** |
+| **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py` | 4–5 天 | **待啟動（下一步）** |
 | **Phase 3** | `rsi_core/` 統計與版本鏈（`statistics`/`selectors`/`judge`/`chain` 含恢復/`rules`）、`run_backtest.py`（依預設 6h 時間桶與 `judge_bucket_scale_usdt=3.00` 配對重播）、Tardis 樣本＋歷史插針統計定案第一份 `rsi_core/PLAN.md`、`deep_bid_strategy.py` | 3–4 天 | 未開始 |
 | **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、`jobs/`、`scheduler.py`、Bad 單全閉環演練 | 3–4 天 | 未開始 |
 | **Phase 5** | Antigravity Remote 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | 未開始 |
@@ -153,7 +153,7 @@
 
 * \[x\] **A1**：`probe_env.py` 在 Linux remote devbox 成功回報 `nautilus_trader==1.231.0` 精確 API 簽名（`SandboxExecutionClient` / `FillModel` / `FundingRateUpdate` / `SimulatedExchange`）與 Binance 連通性，並輸出 `storage/phase1_probe_report.json`。
 * \[ \] **A2**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。
-* \[ \] **A3**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 僅覆蓋異動幣種、其餘預設 8h ＋ `@markPrice` `nextFundingTime`」規則，並通過 `test_funding_settlement.py`。
+* \[x\] **A3**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 僅覆蓋異動幣種、其餘預設 8h ＋ `@markPrice` `nextFundingTime`」規則，並通過 `test_funding_settlement.py`。
 
 ### B. 硬風控與安全類（Harness）
 

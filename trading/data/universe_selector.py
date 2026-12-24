@@ -1,0 +1,270 @@
+"""
+每日動態選幣器 (trading/data/universe_selector.py)
+規則對齊 config/universe.yaml 與 GEMINI.md §4.3：
+  - Binance USDS-M 永續合約 (USDT / PERPETUAL / TRADING)
+  - 強制過濾 pricePrecision <= 8 且 quantityPrecision <= 8 (Windows 64-bit 精度護欄)
+  - 剔除 BTC/ETH/BNB 與穩定幣 (exclude_symbols)
+  - 24h 成交額介於 [min_24h_quote_volume_usdt, max_24h_quote_volume_usdt]
+  - 以過去 7 日已實現波動率取前 30%，最多選 15 隻
+  - 強制保留 benchmark_symbols (如 BTCUSDT) 僅供監控大盤熔斷，不參與交易
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import aiohttp
+import yaml
+
+
+@dataclass(frozen=True)
+class UniverseConfig:
+    quote_asset: str = "USDT"
+    contract_type: str = "PERPETUAL"
+    status: str = "TRADING"
+    min_24h_quote_volume_usdt: float = 20_000_000.0
+    max_24h_quote_volume_usdt: float = 300_000_000.0
+    volatility_lookback_days: int = 7
+    volatility_top_percentile: float = 0.30
+    max_symbols: int = 15
+    max_price_decimals: int = 8
+    max_qty_decimals: int = 8
+    exclude_symbols: tuple[str, ...] = (
+        "BTCUSDT",
+        "ETHUSDT",
+        "BNBUSDT",
+        "USDCUSDT",
+        "FDUSDUSDT",
+        "TUSDUSDT",
+        "USDPUSDT",
+        "BUSDUSDT",
+        "EURUSDT",
+    )
+    benchmark_symbols: tuple[str, ...] = ("BTCUSDT",)
+
+    @classmethod
+    def from_yaml(cls, path: Path | str) -> "UniverseConfig":
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        u = raw["universe"]
+        return cls(
+            quote_asset=str(u["quote_asset"]),
+            contract_type=str(u["contract_type"]),
+            status=str(u["status"]),
+            min_24h_quote_volume_usdt=float(u["min_24h_quote_volume_usdt"]),
+            max_24h_quote_volume_usdt=float(u["max_24h_quote_volume_usdt"]),
+            volatility_lookback_days=int(u["volatility_lookback_days"]),
+            volatility_top_percentile=float(u["volatility_top_percentile"]),
+            max_symbols=int(u["max_symbols"]),
+            max_price_decimals=int(u["max_price_decimals"]),
+            max_qty_decimals=int(u["max_qty_decimals"]),
+            exclude_symbols=tuple(str(s).upper() for s in u.get("exclude_symbols", [])),
+            benchmark_symbols=tuple(str(s).upper() for s in u.get("benchmark_symbols", [])),
+        )
+
+
+@dataclass(frozen=True)
+class SymbolMetrics:
+    symbol: str
+    price_precision: int
+    qty_precision: int
+    quote_volume_24h: float
+    realized_vol_7d: float
+
+
+@dataclass(frozen=True)
+class UniverseSelectionResult:
+    generated_at_utc: str
+    selected_symbols: list[str]
+    benchmark_symbols: list[str]
+    metrics_by_symbol: dict[str, SymbolMetrics]
+    stats: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "generated_at_utc": self.generated_at_utc,
+            "selected_symbols": list(self.selected_symbols),
+            "benchmark_symbols": list(self.benchmark_symbols),
+            "metrics_by_symbol": {k: asdict(v) for k, v in self.metrics_by_symbol.items()},
+            "stats": dict(self.stats),
+        }
+
+
+def compute_realized_volatility(closes: Sequence[float]) -> float:
+    """Compute sample standard deviation of log returns from a close price series."""
+    valid = [float(p) for p in closes if float(p) > 0.0]
+    if len(valid) < 2:
+        return 0.0
+    log_rets = [math.log(valid[i] / valid[i - 1]) for i in range(1, len(valid))]
+    n = len(log_rets)
+    if n < 2:
+        return abs(log_rets[0]) if n == 1 else 0.0
+    mean = sum(log_rets) / n
+    variance = sum((r - mean) ** 2 for r in log_rets) / (n - 1)
+    return math.sqrt(max(0.0, variance))
+
+
+def extract_close_prices(klines: Sequence[Any]) -> list[float]:
+    """Extract close prices from Binance REST kline rows ([openTime, o, h, l, c, ...]) or dicts."""
+    closes: list[float] = []
+    for row in klines:
+        if isinstance(row, dict):
+            val = row.get("close")
+            if val is not None:
+                closes.append(float(val))
+        elif isinstance(row, (list, tuple)) and len(row) >= 5:
+            closes.append(float(row[4]))
+        else:
+            closes.append(float(row))
+    return closes
+
+
+def filter_volume_candidates(
+    exchange_info: dict[str, Any],
+    tickers_24hr: Sequence[dict[str, Any]],
+    config: UniverseConfig,
+) -> tuple[list[tuple[str, int, int, float]], dict[str, int]]:
+    """Apply contract, precision <= 8, exclude list, and 24h quote volume filters."""
+    vol_map = {
+        str(t["symbol"]).upper(): float(t.get("quoteVolume", 0.0))
+        for t in tickers_24hr
+        if isinstance(t, dict) and "symbol" in t
+    }
+    excludes = {s.upper() for s in config.exclude_symbols}
+
+    total_perp = 0
+    filtered_precision = 0
+    filtered_excluded = 0
+    candidates: list[tuple[str, int, int, float]] = []
+
+    for s in exchange_info.get("symbols", []):
+        if (
+            s.get("quoteAsset") != config.quote_asset
+            or s.get("contractType") != config.contract_type
+            or s.get("status") != config.status
+        ):
+            continue
+
+        total_perp += 1
+        sym = str(s["symbol"]).upper()
+        p_prec = int(s.get("pricePrecision", 0))
+        q_prec = int(s.get("quantityPrecision", 0))
+
+        if p_prec > config.max_price_decimals or q_prec > config.max_qty_decimals:
+            filtered_precision += 1
+            continue
+
+        if sym in excludes:
+            filtered_excluded += 1
+            continue
+
+        qv = vol_map.get(sym, 0.0)
+        if config.min_24h_quote_volume_usdt <= qv <= config.max_24h_quote_volume_usdt:
+            candidates.append((sym, p_prec, q_prec, qv))
+
+    stats = {
+        "total_usdt_perpetual_trading": total_perp,
+        "filtered_out_by_precision": filtered_precision,
+        "filtered_out_by_exclude": filtered_excluded,
+        "volume_window_candidates": len(candidates),
+    }
+    return candidates, stats
+
+
+def select_universe(
+    exchange_info: dict[str, Any],
+    tickers_24hr: Sequence[dict[str, Any]],
+    klines_by_symbol: dict[str, Sequence[Any]],
+    config: UniverseConfig,
+    now_utc: datetime | None = None,
+) -> UniverseSelectionResult:
+    """Deterministically rank volume candidates by 7d realized volatility and select top symbols."""
+    candidates, stats = filter_volume_candidates(exchange_info, tickers_24hr, config)
+
+    scored: list[SymbolMetrics] = []
+    for sym, p_prec, q_prec, qv in candidates:
+        closes = extract_close_prices(klines_by_symbol.get(sym, []))
+        vol_7d = compute_realized_volatility(closes)
+        scored.append(
+            SymbolMetrics(
+                symbol=sym,
+                price_precision=p_prec,
+                qty_precision=q_prec,
+                quote_volume_24h=qv,
+                realized_vol_7d=vol_7d,
+            )
+        )
+
+    # Sort by realized volatility desc, tie-break deterministically by symbol asc
+    scored.sort(key=lambda m: (-m.realized_vol_7d, m.symbol))
+
+    if scored:
+        top_n = max(1, math.ceil(len(scored) * config.volatility_top_percentile))
+        capped_n = min(top_n, config.max_symbols)
+        selected = scored[:capped_n]
+    else:
+        selected = []
+
+    stats["selected_count"] = len(selected)
+    ts = (now_utc or datetime.now(timezone.utc)).isoformat()
+    return UniverseSelectionResult(
+        generated_at_utc=ts,
+        selected_symbols=[m.symbol for m in selected],
+        benchmark_symbols=list(config.benchmark_symbols),
+        metrics_by_symbol={m.symbol: m for m in selected},
+        stats=stats,
+    )
+
+
+async def fetch_and_select_universe(
+    config: UniverseConfig,
+    rest_base_url: str = "https://fapi.binance.com",
+    proxy_url: str | None = None,
+    session: aiohttp.ClientSession | None = None,
+    kline_interval: str = "1h",
+    max_concurrency: int = 8,
+) -> UniverseSelectionResult:
+    """Fetch live Binance USDS-M REST metadata + 7d klines and compute the daily universe."""
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+
+    assert session is not None
+    try:
+        async with session.get(f"{rest_base_url}/fapi/v1/exchangeInfo", proxy=proxy_url) as r:
+            r.raise_for_status()
+            exchange_info = await r.json()
+
+        async with session.get(f"{rest_base_url}/fapi/v1/ticker/24hr", proxy=proxy_url) as r:
+            r.raise_for_status()
+            tickers_24hr = await r.json()
+
+        candidates, _ = filter_volume_candidates(exchange_info, tickers_24hr, config)
+        limit = max(2, config.volatility_lookback_days * 24)
+        sem = asyncio.Semaphore(max_concurrency)
+        klines_by_symbol: dict[str, list[Any]] = {}
+
+        async def _fetch_kline(sym: str) -> None:
+            url = f"{rest_base_url}/fapi/v1/klines?symbol={sym}&interval={kline_interval}&limit={limit}"
+            async with sem:
+                async with session.get(url, proxy=proxy_url) as resp:
+                    resp.raise_for_status()
+                    klines_by_symbol[sym] = await resp.json()
+
+        await asyncio.gather(*(_fetch_kline(sym) for sym, _, _, _ in candidates))
+        return select_universe(exchange_info, tickers_24hr, klines_by_symbol, config)
+    finally:
+        if own_session:
+            await session.close()
+
+
+def save_universe_snapshot(result: UniverseSelectionResult, output_path: Path | str) -> Path:
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
