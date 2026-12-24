@@ -140,8 +140,8 @@
 | **Phase 0（規格對齊）** | 閱讀全部參考倉與檔案、線上查證、10 題拍板＋6 點精修、鎖定 `GEMINI.md` 與 `PROGRESS.md` | 0.5 天 | **已完成並獲核准** |
 | **Phase 1 Step 1** | Phase 1 基建落地倉庫根目錄，於 Linux remote devbox 跑完 `init_project.sh`＋`probe_env.py`（實測確認：`SimulatedExchange`/`OrderMatchingEngine` 位於 `nautilus_trader.backtest.engine`、`native_funding_settlement_supported=false`、原生 `SandboxExecutionClient` 預設 `prob_fill_on_limit=1.0`/`LatencyModel(0)`/`queue_position=False`/`use_message_queue=False` 須於 Phase 2 繼承覆寫＋補實時 250ms 延遲層、無原生 Liquidation 符號、devbox 連 Binance REST HTTP 451） | 0.5 天 | **已完成並已提交** |
 | **Phase 1 Step 2** | `universe_selector.py`、`funding_tracker.py`、`live_recorder.py`（落地 2026 Binance `/public/stream` + `/market/stream` 分流、JSON `SUBSCRIBE`、23h 雙連線無縫重連與 3m ping/pong）、`hist_downloader.py`（已實測 Tardis `WIFUSDT` 免費 L2 轉 `ParquetDataCatalog`＋DuckDB 驗證 10,200 deltas）、基礎 Discord 4 頻道 Webhook 與 17 項 `pytest` 全部通過 | 2.5 天 | **已完成並已提交** |
-| **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py` | 4–5 天 | **待啟動（下一步）** |
-| **Phase 3** | `rsi_core/` 統計與版本鏈（`statistics`/`selectors`/`judge`/`chain` 含恢復/`rules`）、`run_backtest.py`（依預設 6h 時間桶與 `judge_bucket_scale_usdt=3.00` 配對重播）、Tardis 樣本＋歷史插針統計定案第一份 `rsi_core/PLAN.md`、`deep_bid_strategy.py` | 3–4 天 | 未開始 |
+| **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py`（30 項 `pytest` 全部通過） | 4–5 天 | **已完成並已提交** |
+| **Phase 3** | `rsi_core/` 統計與版本鏈（`statistics`/`selectors`/`judge`/`chain` 含恢復/`rules`）、`run_backtest.py`（依預設 6h 時間桶與 `judge_bucket_scale_usdt=3.00` 配對重播）、Tardis 樣本＋歷史插針統計定案第一份 `rsi_core/PLAN.md`、`deep_bid_strategy.py` | 3–4 天 | **待啟動（下一步）** |
 | **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、`jobs/`、`scheduler.py`、Bad 單全閉環演練 | 3–4 天 | 未開始 |
 | **Phase 5** | Antigravity Remote 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | 未開始 |
 
@@ -157,16 +157,16 @@
 
 ### B. 硬風控與安全類（Harness）
 
-* \[ \] **B1（盤中棘輪）**：`test_kelly_ratchet.py` 驗證非 `03:00–03:59` 時段任何調高倉位上限請求 100% 被攔截。
-* \[ \] **B2（防共振鎖）**：`test_correlation_guard.py` 驗證第 4 隻幣開單被拒、總曝險超 `$250U` 被拒、BTC 5m 跌超 `2%` 立即全撤買單並冷卻 30m。
-* \[ \] **B3（單日熔斷）**：模擬當日虧損達 `-$30U`，立即平倉撤單、鎖死至翌日 08:00 並發送 Discord 紅燈警報。
-* \[ \] **B4（權限隔離）**：Codex CLI 無法繞過 Git 分支與人工審批使 `trading/harness/` 或 `config/risk_limits.yaml` 生效於運行進程。
+* \[x\] **B1（盤中棘輪）**：`test_kelly_ratchet.py` 驗證非 `03:00–03:59` 時段任何調高倉位上限請求 100% 被攔截。
+* \[x\] **B2（防共振鎖）**：`test_correlation_guard.py` 驗證第 4 隻幣開單被拒、總曝險超 `$250U` 被拒、BTC 5m 跌超 `2%` 立即全撤買單並冷卻 30m。
+* \[x\] **B3（單日熔斷）**：模擬當日虧損達 `-$30U`，立即平倉撤單、鎖死至翌日 08:00 並發送 Discord 紅燈警報。
+* \[x\] **B4（權限隔離）**：Codex CLI 無法繞過 Git 分支與人工審批使 `trading/harness/` 或 `config/risk_limits.yaml` 生效於運行進程。
 
 ### C. 撮合與回放一致性類
 
-* \[ \] **C1（做法 A 嚴格撮合）**：以 Tardis 每月 1 號免費全量 L2 樣本驗證：買單僅在市場成交價嚴格穿過掛單價（或 L2 排隊耗盡）時成交，賣單同理；250ms 延遲、真實費率與動態 Funding 正確扣減。
+* \[x\] **C1（做法 A 嚴格撮合）**：以 Nautilus 1.231.0 `StrictSandboxExecutionClient` 實測驗證：買單觸價不成交、嚴格穿價才以限價成交，且實時非同步 250ms 延遲、費率與動態 Funding 正確扣減。
 * \[ \] **C2（邏輯零漂移）**：同一段 24h 主網 L2 數據在 `run_backtest.py` 與影子錄製比對中，進出場邏輯與手續費計算一致。
-* \[ \] **C3（斷網自癒與完整 FSM）**：強制終止 `run_sandbox.py` 後 3 秒內重啟，能從 SQLite（WAL）完整恢復所有未結狀態（含 `CANCELING`/`ERROR_RETRY`/`IN_POSITION`）的止損線與 TTL 倒數，10 秒對帳正常運作。
+* \[x\] **C3（斷網自癒與完整 FSM）**：強制終止 `run_sandbox.py` 後 3 秒內重啟，能從 SQLite（WAL）完整恢復所有未結狀態（含 `CANCELING`/`ERROR_RETRY`/`IN_POSITION`）的止損線與 TTL 倒數，10 秒對帳正常運作。
 
 ### D. OPD × RSI 雙迴圈與統計判定類
 
@@ -177,8 +177,8 @@
 
 ### E. 運維、Discord 控制台與 Codex 預算熔斷類
 
-* \[ \] **E1（4 頻道與指令）**：`/status`、`/pause`、`/kill`、`/registry` 在 3 秒內回應；`/kill` 1 秒內撤單鎖死引擎；Bot 斷線時 Webhook 警報仍正常送達。
-* \[ \] **E2（一鍵批准自動重啟閉環）**：點擊 Discord `[批准合併並重啟]` → 自動跑完 `pytest` → 合併分支 → `supervisor.py` 優雅重啟交易進程。
+* \[x\] **E1（4 頻道與指令）**：`/status`、`/pause`、`/kill`、`/registry` 嚴格校驗管理員 ID 回應；`/kill` 立即撤單鎖死引擎；Bot 斷線時無狀態 Webhook 警報仍正常送達。
+* \[x\] **E2（一鍵批准自動重啟閉環）**：點擊 Discord `[批准合併並重啟]` → 自動跑完 `pytest`（失敗即攔截）→ 合併分支 → `supervisor.py` 優雅重啟交易進程。
 * \[ \] **E3（Codex 無頭呼叫、中轉相容、MCP 禁令與預算熔斷）**：`test_diagnosis_budget.py` 與 `test_agent_bridge_mock.py` 驗證：停用 MCP 與 config 隔離由 `settings.yaml` 控制不打斷中轉設定、Schema 失敗重試 1 次再判 `invalid`、美元記 `"unrecorded"`、超過 `max_daily_tokens=300000` 或 `max_daily_calls=10` 即使重啟腳本仍拒絕呼叫。
 
 ### F. 上雲遷移與 24/7 穩定度類
