@@ -12,21 +12,21 @@ from pydantic import BaseModel, Field
 
 
 class DeepBidStrategyParams(BaseModel):
-    """V1 深掛單接插針策略可調參數 ([暫定]，將於第一份 PLAN.md 依數據統計定案)。"""
+    """V1 深掛單接插針策略可調參數（依 EXP-20261224-01 前 70% 探索集 43,200 根 1m K 線實測統計鎖定基準）。"""
 
-    strategy_version: str = Field(default="v1.0.0-draft", min_length=1)
+    strategy_version: str = Field(default="v1.0.0", min_length=1)
     # 進場訊號補強：!forceOrder@arr 強平快照 + @aggTrade 主動賣盤量能 + L2 買盤深度突降
     liq_pulse_window_sec: int = Field(default=10, ge=1, le=120)
     min_liq_notional_usdt: float = Field(default=50_000.0, gt=0.0)
     min_agg_sell_notional_usdt: float = Field(default=100_000.0, gt=0.0)
     min_bid_depth_drop_pct: float = Field(default=0.25, gt=0.0, lt=1.0)
-    # 掛單深度 k * ATR（[暫定]）
+    # 掛單深度 k * ATR（70% 探索集實測插針中位數 3.00–3.16 ATR）
     atr_lookback_bars: int = Field(default=14, ge=2, le=200)
-    bid_depth_atr_multiplier: float = Field(default=2.0, gt=0.1, le=20.0)
+    bid_depth_atr_multiplier: float = Field(default=3.0, gt=0.1, le=20.0)
     order_resting_timeout_sec: int = Field(default=60, ge=5, le=600)
-    # 三重屏障出場（[暫定]；硬止損上限仍受 risk_limits.yaml 2.5% 硬風控約束）
-    take_profit_pct: float = Field(default=0.015, gt=0.001, le=0.20)
-    hard_stop_pct: float = Field(default=0.025, gt=0.001, le=0.025)
+    # 三重屏障出場（70% 探索集 30m 反彈 p60-p75 與逆向 p10 推導；硬止損仍受 risk_limits.yaml <= 2.5% 約束）
+    take_profit_pct: float = Field(default=0.0065, gt=0.001, le=0.20)
+    hard_stop_pct: float = Field(default=0.015, gt=0.001, le=0.025)
     ttl_minutes: int = Field(default=30, ge=1, le=60)
     # 止損懲罰滑點 (做法 A 模擬用)
     stop_loss_penalty_slippage: float = Field(default=0.0007, ge=0.0, le=0.05)
