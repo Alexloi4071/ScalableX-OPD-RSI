@@ -1,0 +1,200 @@
+# PROGRESS.md — 專案進度與上下文（nautilus-binance-rsi）
+
+> 本文件與 [GEMINI.md](./GEMINI.md) 配套使用，記錄本專案的完整演算法設計、三個參考開源倉庫的精確拆解邊界、全模組職責清冊、開發順序、三階段測試路線與 A–F 類驗收標準。
+
+---
+
+## 1. 專案最終目標、背景溯源與參考倉庫拆解定案
+
+本專案旨在復刻 ScalableX（YouTube 影片《AI 智能体替我量化交易 50 天：+\$5,136》＋《AI 報稅規劃工具》）的 **OPD（在線策略蒸餾）× RSI（遞歸自我改進）雙迴圈量化架構**，並從原版 Kalshi 電競二元合約，有根據地遷移至 **Binance USDS-M 永續合約**：
+
+* **原影片已核實基準**：Kalshi 電競市場，2026-10-26 → 12-14，65,270 張合約，扣費後 `+$5,136`，38 天賺 / 12 天虧，最差單日 `-$242`，最好單日 `+$529`；核心工作流為「rollout → 對的 rollout 歸到 algorithm → 錯的 rollout 歸到 model + harness → 未來函數防護與 registry」。
+* **工程底層**：採用 **`Nautilus Trader 1.231.0`** 統一引擎，達成「離線回放、主網 L2 影子模擬盤、日後真錢實盤（及第二階段美股 IBKR 中低頻策略）100% 共用同一份策略與治理框架」。
+* **三個開源倉庫的精確「一取、一拆（含改寫邊界）、一棄」定案**：
+  1. **必取 `ChokepointPT/agent-rsi`（MIT，全 14 檔 339 行）**：
+     * 沿用 `registry.json`（10 欄位契約）、`templates/PLAN.md`（四道門檻＋前後兩半為正＋延遲 $\ge$ 真實）、`whip.py`（3 項基礎檢查＋我們補強的反算與零差異）、`postmortem.py`（單選三層歸因）、`memory/{name}.md`（YAML frontmatter + `Why` + `How to apply`）＋`INDEX.md`、`distill.py`（OpenAI chat 格式）、`infra_watch.py`（改盯 Binance USDS-M Changelog）、`reef_client.py`（**實際 23 行**，無 `REEF_URL` 時 no-op）。
+     * **已識別並強制修補之差異／漏洞**：
+       * 原版 `judge.py` 內部未實作「最差單筆不更差」與「最差單日不更差」（只寫在 `templates/PLAN.md` 與外部 `run_demo.py`）→ 我們在 `rsi_core/judge.py` 強制統一封裝。
+       * 原版 `run_demo.py` 使用 `scale = 4 × LOSS_UNIT` → 本專案刻意改鎖 **`scale = 2.0 × 1R = $1.00U`**。
+  2. **拆解 `HectorHHZ/llm-honing`（只抽純標準庫精華，不裝遊戲環境與 GPU 後端）**：
+     * **可 1:1 原樣移植**：`honing/release/statistics.py` 與 `selectors.py`（僅依賴 `honing.core` 4 個小型別，零外部依賴）。
+     * **必須借概念改寫／補寫（不可直接 1:1 搬運）**：
+       * `chain.py`：保留 `flush() + os.fsync()` WAL 與 `parent_id == incumbent.release_id` 校驗；但**上游 docstring 明文註明「從記錄檔恢復鏈條尚未實作（not implemented yet）」**，且 release 型別綁死 ML 權重（checkpoint / safetensors / ArchitectureSpec）→ **由我們自寫啟動恢復邏輯，並將 release 改綁為「策略版本＋風控雜湊＋記憶快照」整體原子回滾**。
+       * `campaign/rules.py`：借 `batch_from_one_release` 概念改為校驗 `strategy_version`＋`harness_hash`＋`memory_hash`。
+       * `harness/diagnosis.py` ＋ `integrations/_shared/exp0/diagnose.py`：借嚴格 JSON Schema、失敗帶錯因重試 1 次再判 `invalid`、`forbidden_terms`、`prompt/schema/input` SHA-256、歸因映射（原版 `harness/weights/controller/uncertain` → 本專案 `harness/model/algorithm/uncertain`）與 `codex exec --json --output-schema --sandbox read-only --ephemeral` 用量解析（從 `turn.completed` 讀取；美元記 `"unrecorded"`）。
+  3. **暫棄 `Human-Agent-Society/reef`（前期不架設伺服器）**：官方 2026-11 警告 `main` 分支正值 `control plane + workers` 大重構且強制要求 `git-lfs`，前期僅保留 **23 行** `rsi_core/reef_client.py` 空轉接口。
+
+---
+
+## 2. 核心演算法與業務邏輯細節
+
+### 2.1 底層策略（V1 基準）、強平補強與人造結算
+
+* **動態選幣（`universe_selector.py`）**：每日 `00:05 UTC` 篩選 24h 成交額 `$2,000萬–$3億 USDT`、7 日已實現波動率前 `30%`、精度 $\le 8$ 位（剔除 BTC/ETH/BNB/穩定幣）的 15 隻山寨幣；另監控 `BTCUSDT` 作為大盤熔斷風向標（不交易）。
+* **進場與強平脈衝補強（`deep_bid_strategy.py`）**：
+  * 監聽 `@depth20@100ms`、`@aggTrade`、`!forceOrder@arr`。
+  * 因應 Binance `!forceOrder@arr` 每幣每 1000ms 只推最大一筆強平快照的限制，強平脈衝採 **雙訊號補強**：`!forceOrder@arr` 強平快照 ＋ `@aggTrade` 主動賣盤量能突增與 L2 買盤深度突降。
+  * 觸發時於買一價下方動態深度（$k \times \text{ATR}$）掛 `Post-Only`（`GTX`）限價買單，吃連環強平造成的流動性錯殺。
+* **出場（三重屏障法 Triple-Barrier）**：
+  1. **上屏障（止盈）**：反彈觸及目標掛 Maker 止盈；
+  2. **下屏障（硬止損）**：跌穿硬止損（預設 `-2.5%`）以 Market IOC 平倉（模擬盤加扣 `0.07%` 懲罰滑點）；
+  3. **垂直屏障（時間結算鐘）**：到達最大持倉 TTL 強制市價平倉。
+* **唯一保留 `[暫定]` 之參數**：V1 策略進出場確切閾值（掛單深度 $k \times \text{ATR}$、三重屏障 TP/SL/TTL 確切值）維持 `[暫定]`，須先以 Tardis 每月 1 號免費 L2 樣本＋`data.binance.vision` 插針統計（並結合實盤自錄 L2）完成分佈分析後，寫入第一份 `rsi_core/PLAN.md`（強制 **前 70% 探索 / 後 30% 盲測**）。
+
+### 2.2 配對任務定義與統計判定（1:1 移植 `llm-honing` 數學核心）
+
+* **雙層配對任務設計（解決獨立性與樣本量平衡）**：
+  * **評分前鎖死**：使用錄下的真實主網 L2 數據，讓舊版（incumbent）與新版（candidate）各自離線重播，並於評分前將任務數量與順序寫入 `rsi_core/registry.json` 鎖死。
+  * **主配對單位（進入 `PairedIntervalSelector` 判定）**：預設鎖定 **不重疊的 6 小時全組合時間桶**（`config/settings.yaml` 設 `bucket_hours: 6`，UTC `00/06/12/18`，每日 4 桶 `YYYY-MM-DD_B0..B3`，14 天即提供 56 個獨立樣本），將同一時間桶內所有標的之淨 PnL 加總為 **1 個獨立 task**，避免大盤暴跌日把多隻同步插針的山寨幣誤算為多個獨立樣本。
+  * **輔助診斷維度**：保留 **`symbol × UTC day`** 拆解報表，排查利潤是否過度集中於單一幣種。
+  * **金絲雀實盤階段**：以「新版實盤 Rollout」配對「同時段錄下 L2 跑舊版離線重播」做同時間桶檢驗，並同步監控「新版實盤 vs 新版離線重播」的滑點偏差。
+* **雙尺度 PnL 映射（防時間桶截斷）**：
+  $$u = \min\left(1.0,\ \max\left(0.0,\ 0.5 + \frac{\text{pnl}}{2 \times \text{scale}}\right)\right)$$
+  * **單筆快圈復盤**：`loss_unit_r_usdt = 0.50`（`1R = $0.50 USDT`），單筆淨虧超 `-$0.50U` 進 Bad 桶；單筆診斷映射 `judge_single_scale_usdt = 1.00`（`2.0 × 1R`，刻意異於原版 demo 的 `4 × LOSS_UNIT`）。
+  * **時間桶配對判定（進 `PairedIntervalSelector`）**：獨立採用 **`judge_bucket_scale_usdt = 3.00`**（對應 `max_concurrent_positions=3 × 2R`，避免全組合時間桶多筆加總後因超出 `±$1.00` 被截斷成 `0.0` / `1.0` 而對尾端大虧失明），並保留於 `rsi_core/PLAN.md` 評分前依樣本分佈鎖死調整之介面。
+* **核心演算法（`statistics.py` + `selectors.py`）**：實作 **Waudby-Smith & Ramdas (2023) 投注信賴序列（Betting Confidence Sequence / Ville 不等式）**：
+  * 分數差 $d_i = c_i - b_i \in [-1, 1]$，無常態分佈假設（抗金融肥尾偏態，將誤判率從普通常態區間的 `16%` 壓低至 `<= 2.0%`）。
+  * 每筆注碼 $b_i = \min\left(\sqrt{\frac{2 \ln(2/(1-\text{confidence}))}{\text{planned} \cdot s_i^2}}, \frac{0.75}{1+m}\right)$（`MAX_BET = 0.75`，變異數 $s_i^2$ 嚴格只用第 $i$ 筆前歷史防未來函數），以 `math.log1p` 累計對數財富，並以 Illinois 割線法（`BOUND_TOLERANCE = 1e-6`）解上下界。
+  * **三大特性**：(1) 支援中途偷睇（`looks > 1`）防 p-hacking；(2) **Crossed Ends（`low > high`）** 自動偵測體制漂移並強制拒絕；(3) `rounds_needed(paired_sd, effect, power=0.8)` 含 Siegmund 離散修正（`OVERSHOOT = 0.5826`）。
+  * 輔助選擇器：`WinLossSelector`（bootstrap 固定 `seed=0, resamples=1000`）與 `NoRegressionSelector(max_regression=0.01)`。
+* **統一 Gate（`rsi_core/judge.py`）**：
+  * `kind="improve"` 需 `WinLossSelector` 或 `PairedIntervalSelector` 選中；`kind="cut_risk"` 需 `NoRegressionSelector(0.01)` 選中；
+  * **強制內建四道加量門檻**：(1) 每筆均利不降、(2) 最差單筆不更差、(3) 最差單日不更差、(4) **前後兩半各自為正（Split-half positive）**，外加回放延遲 ≥ 真實延遲檢核。
+
+### 2.3 OPD × RSI 雙迴圈、每日排程與雙版日報（UTC+8，Locked Spec）
+
+* **快圈復盤（`loss_unit = 1.0R = -$0.50U`）**：單筆淨虧超 `-$0.50U` 進 Bad 桶 → `diagnosis.py` 檢查 `storage/budget_summary.json`（`max_daily_tokens=300000` + `max_daily_calls=10`，美元記 `"unrecorded"`）→ `agent_bridge.py` 依 `config/settings.yaml` 可配置隔離策略呼叫 `codex exec --json --output-schema`（不無條件硬寫 `--ignore-user-config`/`--ignore-rules` 以免打斷本地 `~/.codex/config.toml` 中轉設定，且嚴禁掛載 MCP）→ 嚴格 JSON Schema 驗證（含 `uncertain` 棄權、`forbidden_terms` 掃描、SHA-256 留痕、失敗重試 1 次否則 `invalid`）→ 四類歸因分流：
+  * `algorithm`：寫入 `rsi_core/registry.json` 走慢圈改進；
+  * `model`：寫入 `rsi_core/memory/{name}.md` ＋ 更新 `INDEX.md`；
+  * `harness`：開 Git 分支（`--sandbox workspace-write`）寫補丁與單元測試 → 發送 Discord `[批准合併並重啟]` 審批卡片；
+  * `uncertain`：`postmortem.py` 標記 `[x] uncertain` 並自動列入 `07:53` Discord 一頁決策日報待人工檢視，**絕不自動改動策略、風控或記憶**。
+* **每日排程（UTC+8，前期設計鎖定）**：
+  * `00:05 UTC`：`universe_selector.py` 更新 15 隻目標幣；
+  * `03:10 CST`：`job_0310_recalc_size.py` 結算昨日權益並更新 1/4 凱利上限（唯一允許升倉窗口 `03:00–03:59`）；
+  * `07:40 CST`：`job_0740_nudge.py` 跑純規則 `whip.py`（5 項硬檢查：逾期、連 3 日無進展、超 1R 未復盤、Rollout 累計 PnL vs 帳戶權益反算誤差 `> $0.05U`、**改參數回放零差異異常**），寫入 `rsi_core/memos/YYYY-MM-DD.md`；
+  * `07:53 CST`：`job_0753_daily_report.py` 喚醒 Codex 產出 **雙版日報**：
+    1. **Discord 一頁決策版**（`#日報-daily-report`）：昨日盈虧、權益、Good/Bad 桶數、金絲雀進度（如 `18/40 筆，第 6/10 天`）、`[x] uncertain` 待人工檢視清單與 1–2 項需人工拍板事項；
+    2. **本地／Git 逐行溯源審計版**（`rsi_core/memos/YYYY-MM-DD_audit.md`）：每筆訂單 ID、強平時間戳、掛單深度、滑價、動態 Funding 與公式拆解；
+  * `08:05 CST`：`job_infra_watch.py` 抓取 Binance USDS-M Changelog 存 `rsi_core/infra_snap/` 做 `unified_diff` 並推播至 `#平台變更-infra-watch`。
+
+### 2.4 三階段測試與上線路線（避免誤用 Testnet）
+
+1. **Stage 1（頭 2–4 週，主網真實 L2 ＋ 刻薄版 Shadow Paper `$1,000U`）**：採做法 A 嚴格撮合，磨合整個 OPD × RSI 雙迴圈、23h 重連、動態 Funding 與 Discord 控制面。
+2. **Stage 2（臨轉真錢前 1 天，Binance Testnet 驗收）**：僅跑 `trading/nodes/run_testnet_check.py` 驗證 1x 逐倉、GTX 拒單重試、撤單與 `/kill` API 流程（絕不把 Testnet 數據用於策略研究）。
+3. **Stage 3（主網微額金絲雀實盤）**：投入 `$100–$200U`（單筆 `$10–$15U`）跑滿 40 筆，實測對比「實盤 vs 同時段 L2 離線重播」的滑點偏差後，再依四道門檻放量。
+
+---
+
+## 3. 每個 `.py` 檔案的完整職責清冊
+
+### 3.1 `rsi_core/`（OPD × RSI 大腦與統計判定層）
+
+* `registry.py`：管理 `rsi_core/registry.json`（10 欄位契約、`paired_tasks` 事前鎖定、`add()`、`overdue()`、`stale(days=3)`、永久保留失敗實驗）。
+* `statistics.py`：1:1 移植 `llm-honing` 投注信賴序列、Illinois 割線法、`Crossed Ends` 與 `rounds_needed()`（`MAX_BET=0.75`, `BOUND_TOLERANCE=1e-6`, `OVERSHOOT=0.5826`）。
+* `selectors.py`：1:1 移植 `WinLossSelector(seed=0, resamples=1000)`、`NoRegressionSelector(0.01)`、`PairedIntervalSelector`。
+* `judge.py`：統一配對判定入口（時間桶配對採 `judge_bucket_scale_usdt = 3.00`、單筆診斷採 `judge_single_scale_usdt = 1.00`＋選擇器＋強制四道加量門檻＋前後兩半為正＋主 6h 時間桶與輔助 `symbol × UTC day` 拆解）。
+* `chain.py`：借 `llm-honing` 概念實作 `rsi_core/commits.jsonl`（`flush()+os.fsync()`）、`parent_id` 校驗、**自寫啟動鏈條恢復** 與「策略＋風控＋記憶」整體原子回滾。
+* `rules.py`：實作 `batch_from_one_release` 校驗器，嚴禁混合不同 `strategy_version` / `harness_hash` / `memory_hash` 的 Rollout。
+* `whip.py`：07:40 純規則鞭策引擎（5 項硬檢查含 PnL 反算誤差 `> $0.05U` 與零差異異常），產出 `rsi_core/memos/YYYY-MM-DD.md`。
+* `postmortem.py`：將結構化復盤結果寫入 `rsi_core/postmortems/YYYY-MM-DD_{task}.md`（單選 Checkbox＋SHA-256 證據；`uncertain` 標記 `[x] uncertain` 並轉列 `07:53` 日報待人工檢視，絕不自動改動策略/風控/記憶）。
+* `memory.py`：管理 `rsi_core/memory/{name}.md`（YAML frontmatter、`Why`、`How to apply`）與 `rsi_core/memory/INDEX.md`。
+* `distill.py`：掃描 `rsi_core/memory/*.md` 與 `rsi_core/postmortems/*.md` 導出 OpenAI chat 格式至 `storage/distill.jsonl`。
+* `diagnosis.py`：嚴格 JSON Schema 驗證（含 `uncertain`、最多重試 1 次否則 `invalid`、`forbidden_terms`、`prompt/schema/input` SHA-256）＋讀寫 `storage/budget_summary.json`（`max_daily_tokens=300000`, `max_daily_calls=10`, `total_usd="unrecorded"`）。
+* `agent_bridge.py`：參照 `exp0/diagnose.py` 呼叫 `codex exec --json --output-schema`，停用 MCP 與 config 隔離策略由 `config/settings.yaml` 控制（不無條件硬寫 `--ignore-user-config`/`--ignore-rules`，待本地實測 `codex exec --help` 鎖定），從 `turn.completed` 解析用量並記帳；Remote devbox 開發階段以 Mock 單元測試驗證。
+* `infra_watch.py`：每日抓取 Binance USDS-M Changelog，去 HTML 存 `rsi_core/infra_snap/` 並產出 `unified_diff`。
+* `reef_client.py`：保留原版 **23 行** 可選 HTTP 客戶端（無 `REEF_URL` 時 no-op）。
+
+### 3.2 `trading/`（Nautilus Trader 1.231 核心交易、數據與硬風控層）
+
+* `data/universe_selector.py`：掃描 Binance USDS-M 篩選 15 隻目標山寨幣（成交額、7 日波動率前 30%、精度 ≤ 8 位）。
+* `data/funding_tracker.py`：拉取 `/fapi/v1/fundingInfo`（僅覆蓋異動幣種，其餘一律預設 `8h`）＋訂閱 `@markPrice` 更新 `nextFundingTime`，寫入 `storage/state.db`。
+* `data/live_recorder.py`：主網 WS 24/7 錄製（`@depth20@100ms`、`@aggTrade`、`!forceOrder@arr`），23h 雙連線無縫重連、5 分鐘 Zstd 落盤 `storage/catalog/`、45 日自動清理。
+* `data/hist_downloader.py`：下載 `Tardis.dev` 每月 1 號免費全量 L2（`book_snapshot_25`, `liquidations`）轉存 `ParquetDataCatalog`，以及 `data.binance.vision` `aggTrades` / `klines` 供宏觀插針統計（絕不把 `bookDepth` 當逐檔 L2）。
+* `strategies/base_strategy.py`：繼承 Nautilus 1.231 `Strategy`，統一事件分發、強制調用 `harness/` 守衛、維護完整 FSM（`IDLE → PLACING → RESTING → CANCELING / ERROR_RETRY / IN_POSITION → CLOSING → CLOSED`）與 3 秒斷電恢復。
+* `strategies/deep_bid_strategy.py`：V1 強平脈衝（`!forceOrder@arr` ＋ `@aggTrade`/L2 深度突降補強）＋動態 ATR 深掛 Post-Only 買單＋三重屏障出場。
+* `strategies/strategy_config.py`：`pydantic` 策略可調參數定義（與硬風控物理隔離）。
+* `harness/kelly_guard.py`：1/4 凱利公式（封頂 `$80U`、金絲雀 `$20U`、40 筆且跨 10 天解鎖）＋03:10 單向升倉棘輪。
+* `harness/correlation_guard.py`：同時最多 3 隻幣、總曝險 `<= $250U`、日虧 `-$30U` 熔斷、BTC 5m/15m 急跌撤單冷卻 30m。
+* `harness/order_guard.py`：強制 1x 逐倉、Post-Only 檢核、單筆封頂、不可取消 TTL 計時器。
+* `harness/rollout_logger.py`：雙寫 SQLite（WAL）與 `storage/rollouts/` JSON、標記預設 6h `bucket_window_id`、若 Nautilus 1.231 無原生 `FundingSettlement` 則動態補扣 Funding、按 `net_pnl < -$0.50U` 分桶至 `good`/`bad`。
+* `nodes/run_sandbox.py`：主網真實 L2 ＋ 自訂 `StrictSandboxExecutionClient`（繼承 `SandboxExecutionClient` 覆寫內部 `SimulatedExchange`：`FillModel(prob_fill_on_limit=0.0)`、`book_type=L2_MBP`、`queue_position=True`、`liquidity_consumption=True`、`trade_execution=True`，並因 `use_message_queue=False` 補上實時非同步 250ms 延遲層；`$1,000U`、10 秒對帳與心跳）。
+* `nodes/run_backtest.py`：調用同一份 Strategy 與撮合參數執行 `BacktestNode` 離線精準回放（依 `probe_env.py` 實測簽名對接 `nautilus_trader.backtest.engine`）。
+* `nodes/run_testnet_check.py`：Stage 2 臨轉真錢前 1 日驗收腳本（Testnet 1x 逐倉 / GTX 拒單 / 撤單 / `/kill`）。
+
+### 3.3 `ops/`、`jobs/` 與 `scripts/`
+
+* `scripts/probe_env.py`：五合一環境與 Nautilus 1.231 API 內省探測腳本（輸出 `storage/phase1_probe_report.json`）。
+* `scripts/backup_state.py`：SQLite + Parquet + Git 一鍵備份腳本（GCP 90 天到期遷移用）。
+* `ops/supervisor.py`：跨平台進程管家（Windows 本地＋Linux `systemd`），接收 Discord 批准訊號後跑 `pytest`、合併分支並優雅重啟引擎。
+* `ops/watchdog.py`：獨立心跳監控（30s 超時 / WS 斷線 / 日虧熔斷 → 緊急撤單＋Webhook 警報）。
+* `ops/notifier_discord.py`：4 頻道 Webhook 推送＋`discord.py` Bot（`/status`、`/pause`、`/kill`、`/registry`＋`[批准合併並重啟]`/`[駁回]` 按鈕）。
+* `ops/scheduler.py`：跨平台純 Python 排程守護（統一管 00:05 UTC / 03:10 / 07:40 / 07:53 / 08:05 CST 及每 5 分鐘掃 Bad 桶）。
+* `jobs/job_0310_recalc_size.py` / `job_0740_nudge.py` / `job_0753_daily_report.py` / `job_bad_rollout_review.py` / `job_infra_watch.py`：五項定時任務腳本。
+
+---
+
+## 4. 完整工程開發順序（預估 15–18 個開發日）與目前進度
+
+| 階段 | 核心交付內容 | 預估工期 | 目前狀態 |
+| :--- | :--- | :--- | :--- |
+| **Phase 0（規格對齊）** | 閱讀全部參考倉與檔案、線上查證、10 題拍板＋6 點精修、鎖定 `GEMINI.md` 與 `PROGRESS.md` | 0.5 天 | **已完成並獲核准** |
+| **Phase 1 Step 1** | Phase 1 基建落地倉庫根目錄，於 Linux remote devbox 跑完 `init_project.sh`＋`probe_env.py`（實測確認：`SimulatedExchange`/`OrderMatchingEngine` 位於 `nautilus_trader.backtest.engine`、`native_funding_settlement_supported=false`、原生 `SandboxExecutionClient` 預設 `prob_fill_on_limit=1.0`/`LatencyModel(0)`/`queue_position=False`/`use_message_queue=False` 須於 Phase 2 繼承覆寫＋補實時 250ms 延遲層、無原生 Liquidation 符號、devbox 連 Binance REST HTTP 451） | 0.5 天 | **已完成並已提交** |
+| **Phase 1 Step 2** | `universe_selector.py`、`funding_tracker.py`、`live_recorder.py`（JSON `SUBSCRIBE`＋23h 雙連線無縫重連＋3m ping/pong）、`hist_downloader.py`（Tardis 免費樣本轉 `ParquetDataCatalog`＋DuckDB 驗證）、基礎 Discord 4 頻道 Webhook 與全套單元測試 | 2.5 天 | **進行中（目前階段）** |
+| **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py` | 4–5 天 | 未開始 |
+| **Phase 3** | `rsi_core/` 統計與版本鏈（`statistics`/`selectors`/`judge`/`chain` 含恢復/`rules`）、`run_backtest.py`（依預設 6h 時間桶與 `judge_bucket_scale_usdt=3.00` 配對重播）、Tardis 樣本＋歷史插針統計定案第一份 `rsi_core/PLAN.md`、`deep_bid_strategy.py` | 3–4 天 | 未開始 |
+| **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、`jobs/`、`scheduler.py`、Bad 單全閉環演練 | 3–4 天 | 未開始 |
+| **Phase 5** | Antigravity Remote 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | 未開始 |
+
+---
+
+## 5. 分類全部驗收標準（A – F 類）
+
+### A. 環境與數據類
+
+* \[x\] **A1**：`probe_env.py` 在 Linux remote devbox 成功回報 `nautilus_trader==1.231.0` 精確 API 簽名（`SandboxExecutionClient` / `FillModel` / `FundingRateUpdate` / `SimulatedExchange`）與 Binance 連通性，並輸出 `storage/phase1_probe_report.json`。
+* \[ \] **A2**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。
+* \[ \] **A3**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 僅覆蓋異動幣種、其餘預設 8h ＋ `@markPrice` `nextFundingTime`」規則，並通過 `test_funding_settlement.py`。
+
+### B. 硬風控與安全類（Harness）
+
+* \[ \] **B1（盤中棘輪）**：`test_kelly_ratchet.py` 驗證非 `03:00–03:59` 時段任何調高倉位上限請求 100% 被攔截。
+* \[ \] **B2（防共振鎖）**：`test_correlation_guard.py` 驗證第 4 隻幣開單被拒、總曝險超 `$250U` 被拒、BTC 5m 跌超 `2%` 立即全撤買單並冷卻 30m。
+* \[ \] **B3（單日熔斷）**：模擬當日虧損達 `-$30U`，立即平倉撤單、鎖死至翌日 08:00 並發送 Discord 紅燈警報。
+* \[ \] **B4（權限隔離）**：Codex CLI 無法繞過 Git 分支與人工審批使 `trading/harness/` 或 `config/risk_limits.yaml` 生效於運行進程。
+
+### C. 撮合與回放一致性類
+
+* \[ \] **C1（做法 A 嚴格撮合）**：以 Tardis 每月 1 號免費全量 L2 樣本驗證：買單僅在市場成交價嚴格穿過掛單價（或 L2 排隊耗盡）時成交，賣單同理；250ms 延遲、真實費率與動態 Funding 正確扣減。
+* \[ \] **C2（邏輯零漂移）**：同一段 24h 主網 L2 數據在 `run_backtest.py` 與影子錄製比對中，進出場邏輯與手續費計算一致。
+* \[ \] **C3（斷網自癒與完整 FSM）**：強制終止 `run_sandbox.py` 後 3 秒內重啟，能從 SQLite（WAL）完整恢復所有未結狀態（含 `CANCELING`/`ERROR_RETRY`/`IN_POSITION`）的止損線與 TTL 倒數，10 秒對帳正常運作。
+
+### D. OPD × RSI 雙迴圈與統計判定類
+
+* \[ \] **D1（6h 時間桶配對、防截斷尺度與四道門檻）**：`test_paired_gate.py` 驗證以不重疊 6h 時間桶與獨立 `judge_bucket_scale_usdt = 3.00` 進 `PairedIntervalSelector` 能拒絕肥尾誤判與 `Crossed Ends` 體制漂移，強制執行四道加量門檻＋前後兩半各自為正，並輸出輔助 `symbol × UTC day` 診斷拆解。
+* \[ \] **D2（1.0R 精準分桶與防跨版污染）**：單筆淨虧 `> $0.50U` 自動歸檔至 `bad` 並觸發復盤；`batch_from_one_release` 攔截跨 `strategy_version` / `harness_hash` / `memory_hash` 混批；`uncertain` 結果僅標記 `[x] uncertain` 並列入 `07:53` 日報待人工檢視，絕不自動改動系統。
+* \[ \] **D3（反算與零差異自查）**：`07:40` `whip.py` 能抓出逾期、3 日無進展、未復盤 Bad 單、PnL 與帳本權益偏差 `> $0.05U`，以及改參數後回放「零差異」異常。
+* \[ \] **D4（自寫鏈條恢復與原子回滾）**：`test_chain_recovery.py` 驗證模擬重啟後能從 `rsi_core/commits.jsonl` 完整恢復 `head`，且回滾時策略、設定與記憶同步還原。
+
+### E. 運維、Discord 控制台與 Codex 預算熔斷類
+
+* \[ \] **E1（4 頻道與指令）**：`/status`、`/pause`、`/kill`、`/registry` 在 3 秒內回應；`/kill` 1 秒內撤單鎖死引擎；Bot 斷線時 Webhook 警報仍正常送達。
+* \[ \] **E2（一鍵批准自動重啟閉環）**：點擊 Discord `[批准合併並重啟]` → 自動跑完 `pytest` → 合併分支 → `supervisor.py` 優雅重啟交易進程。
+* \[ \] **E3（Codex 無頭呼叫、中轉相容、MCP 禁令與預算熔斷）**：`test_diagnosis_budget.py` 與 `test_agent_bridge_mock.py` 驗證：停用 MCP 與 config 隔離由 `settings.yaml` 控制不打斷中轉設定、Schema 失敗重試 1 次再判 `invalid`、美元記 `"unrecorded"`、超過 `max_daily_tokens=300000` 或 `max_daily_calls=10` 即使重啟腳本仍拒絕呼叫。
+
+### F. 上雲遷移與 24/7 穩定度類
+
+* \[ \] **F1（Windows 先行驗證 → 無縫上雲與 90 天遷移）**：推上 GitHub 後先於本地 Windows 跑通 `probe_env.py --test-codex-exec` 與 `supervisor.py`，穩定後再部署至 GCP 東京 Ubuntu（`asia-northeast1`），Ping Binance 延遲 $\le 5\text{ ms}$，`backup_state.py` 可一鍵打包還原。
+* \[ \] **F2（連續 7 日全自動）**：連續 7 天零人工介入正常產出 `03:10` / `07:40` / `07:53`（雙版日報）/ `08:05` 任務。
+
+---
+
+## 6. 目前執行動作（Phase 1 Step 1）
+
+1. **將 Phase 1 基建落地至 `Alexloi4071/ScalableX-OPD-RSI` 根目錄**：
+   * `pyproject.toml`（精確鎖定 `nautilus_trader==1.231.0`，補入 `psutil>=6.0.0`，`requires-python = ">=3.13,<3.14"`，`[tool.uv] package = false`）
+   * `.env.example`（維持 15 個環境變數）與 `.gitignore`（硬切分 `storage/`）
+   * `config/settings.yaml`（路徑統一、`bucket_hours: 6`、美元 `"unrecorded"`、`max_daily_tokens=300000`、`max_daily_calls=10`、可配置 Codex MCP/config 隔離策略）
+   * `config/risk_limits.yaml`（拆開 `loss_unit_r_usdt: 0.50`、`judge_single_scale_usdt: 1.00`、`judge_bucket_scale_usdt: 3.00`）與 `config/universe.yaml`
+   * `init_project.ps1`（UTF-8 BOM + CRLF，移除 `rsi_core/gates/`）＋ **新增 `init_project.sh`（Linux / Remote Devbox / GCP 跨平台版）**
+   * `scripts/probe_env.py`（完整探測 Nautilus 1.231 API 簽名、Binance REST/WS 容錯處理與 Codex CLI 版本/`exec --help`）
+2. **在本 Linux remote devbox 直接執行 `./init_project.sh`（`uv` 建立 Python 3.13 + 安裝 `nautilus_trader==1.231.0` + 執行 `scripts/probe_env.py`）**，回報 `storage/phase1_probe_report.json` 關鍵結果後啟動 Phase 1 Step 2。

@@ -1,0 +1,45 @@
+# ==============================================================================
+# 不可繞過硬風控參數 (Immutable Harness)
+# 警告：Codex CLI 對此檔案僅有唯讀權限，嚴禁自動修改！
+# ==============================================================================
+
+account:
+  initial_equity_usdt: 1000.0
+  leverage: 1
+  margin_type: "ISOLATED"
+
+position_sizing:
+  # 金絲雀驗證期硬限制（前期設計鎖定）
+  canary_order_usdt: 20.0         # 2% 本金
+  canary_min_trades: 40           # 至少 40 筆真實成交
+  canary_min_days: 10             # 至少橫跨 10 個不同交易日
+  # 正式 1/4 凱利上限與單向棘輪（前期設計鎖定）
+  kelly_fraction: 0.25
+  kelly_max_order_pct: 0.08
+  kelly_max_order_usdt: 80.0      # 硬封頂 8%
+  ratchet_scale_up_hour_cst: 3    # 僅 UTC+8 03:00-03:59 允許升倉，其餘時段只降不升
+
+correlation_and_exposure:
+  max_concurrent_positions: 3     # 同時最多持倉 3 隻山寨幣
+  max_total_exposure_pct: 0.25
+  max_total_exposure_usdt: 250.0  # 全帳總名義曝險上限
+  btc_crash_5m_drop_pct: 0.02     # BTC 5 分鐘跌幅 > 2.0% 撤單熔斷
+  btc_crash_15m_drop_pct: 0.035   # BTC 15 分鐘跌幅 > 3.5% 撤單熔斷
+  btc_crash_cooldown_minutes: 30  # 熔斷冷卻期
+
+rollout_and_loss_budget:
+  # 單筆快圈復盤尺度：1R = $20 * 2.5% = $0.50U，單筆淨虧超 1.0R (-$0.50U) 進 Bad 桶
+  default_hard_stop_pct: 0.025
+  loss_unit_r_usdt: 0.50
+  bad_rollout_threshold_r: 1.0
+  # 單筆診斷映射尺度：2.0 * 1R = $1.00U（刻意異於 agent-rsi demo 原版 4 * LOSS_UNIT）
+  judge_single_scale_usdt: 1.00
+  # 時間桶配對判定尺度（進 PairedIntervalSelector）：預設 3.00 USDT (max_concurrent_positions=3 * 2R)
+  # 防止 6h 時間桶加總多筆 PnL 後因超出 ±$1.00 被截斷成 0.0/1.0；可於 PLAN.md 評分前鎖死微調
+  judge_bucket_scale_usdt: 3.00
+
+kill_switch:
+  daily_loss_limit_usdt: 30.0     # 當日已實現 + 未實現虧損達 -$30U (-3%) 全帳平倉鎖死
+  daily_loss_limit_pct: 0.03
+  lock_until_hour_cst: 8          # 熔斷後鎖至翌日 08:00 (UTC+8)
+  watchdog_heartbeat_timeout_sec: 30

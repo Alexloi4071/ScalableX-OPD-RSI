@@ -1,0 +1,27 @@
+# 動態選幣條件 (V1 基準；將依 Phase 1 數據統計報告於第一份 PLAN.md 確認或微調)
+universe:
+  quote_asset: "USDT"
+  contract_type: "PERPETUAL"
+  status: "TRADING"
+  min_24h_quote_volume_usdt: 20000000    # $2,000 萬 USDT
+  max_24h_quote_volume_usdt: 300000000   # $3 億 USDT
+  volatility_lookback_days: 7
+  volatility_top_percentile: 0.30        # 過去 7 日已實現波動率前 30%
+  max_symbols: 15
+  # Windows 64-bit 標準精度安全護欄 (最多支援小數點後 9 位，鎖死 <= 8 位)
+  max_price_decimals: 8
+  max_qty_decimals: 8
+  # 剔除主流高流動性幣、穩定幣與低波動標的
+  exclude_symbols:
+    - "BTCUSDT"
+    - "ETHUSDT"
+    - "BNBUSDT"
+    - "USDCUSDT"
+    - "FDUSDUSDT"
+    - "TUSDUSDT"
+    - "USDPUSDT"
+    - "BUSDUSDT"
+    - "EURUSDT"
+  # 強制監控但不交易的大盤風向標 (用於 BTC 急跌熔斷)
+  benchmark_symbols:
+    - "BTCUSDT"

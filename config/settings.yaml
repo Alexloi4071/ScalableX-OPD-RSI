@@ -1,0 +1,77 @@
+# 系統全域配置 (Antigravity Remote -> 本地 Windows 驗證 -> GCP 東京 Ubuntu 跨平台通用)
+project:
+  name: "nautilus-binance-rsi"
+  timezone: "Asia/Macau"              # UTC+8
+  mode: "sandbox"                     # sandbox | backtest | testnet_check
+
+paths:
+  # 輕量文本治理區 (進 Git 版控)
+  rsi_core_dir: "rsi_core"
+  registry_file: "rsi_core/registry.json"
+  plan_file: "rsi_core/PLAN.md"
+  commits_file: "rsi_core/commits.jsonl"
+  memory_dir: "rsi_core/memory"
+  memos_dir: "rsi_core/memos"
+  postmortems_dir: "rsi_core/postmortems"
+  infra_snap_dir: "rsi_core/infra_snap"
+  templates_dir: "rsi_core/templates"
+  # 重型與本機運行數據區 (進 .gitignore)
+  storage_dir: "storage"
+  catalog_dir: "storage/catalog"
+  rollouts_dir: "storage/rollouts"
+  logs_dir: "storage/logs"
+  state_db: "storage/state.db"
+  budget_summary_file: "storage/budget_summary.json"
+  distill_file: "storage/distill.jsonl"
+
+binance:
+  rest_base_url: "https://fapi.binance.com"
+  ws_base_url: "wss://fstream.binance.com"
+  ws_reconnect_hours: 23              # 強制 23 小時雙連線無縫重連，避開官方 24h 強斷
+  reconcile_interval_sec: 10          # REST 狀態對帳間隔
+  parquet_flush_interval_sec: 300     # 每 5 分鐘批量 Zstd 壓縮落盤
+  data_retention_days: 45             # 本地/雲端自動保留天數
+  changelog_url: "https://developers.binance.com/docs/derivatives/change-log"
+
+execution_sim:
+  # 做法 A：買賣雙邊統一嚴格 L2 排隊 / 穿價撮合 (零樂觀偏差)
+  fill_mode: "strict_l2_queue_or_trade_through"
+  prob_fill_on_limit: 0.0             # 嚴格穿價：買單需 < P，賣單需 > P (成交價仍為 P)
+  simulated_latency_ms: 250           # 單程網路與撮合延遲注入
+  maker_fee_rate: 0.0002              # 0.02% (可由唯讀 API 自動覆寫)
+  taker_fee_rate: 0.0005              # 0.05%
+  stop_loss_penalty_slippage: 0.0007  # 強平/止損額外懲罰滑點 0.07%
+  funding_settlement_mode: "dynamic_per_symbol"  # /fapi/v1/fundingInfo 僅覆蓋異動幣種，其餘預設 8h + @markPrice
+
+pairing:
+  # 主配對單位：不重疊 6h 全組合時間桶 (UTC 00/06/12/18，每日 4 桶 YYYY-MM-DD_B0..B3)
+  bucket_hours: 6
+  secondary_diagnostic: "symbol_utc_day"
+
+schedule_cst:
+  kelly_recalc: "03:10"               # 唯一允許向上調整倉位上限的窗口
+  whip_nudge: "07:40"                 # 純腳本鞭策 + 反算核對 + 零差異偵測
+  daily_report: "07:53"               # 喚醒 Codex CLI 產出雙版日報
+  infra_watch: "08:05"                # Binance Changelog 變更監控
+  universe_refresh_utc: "00:05"       # 每日動態選幣更新時間 (UTC)
+
+codex_bridge:
+  executable: "codex"
+  default_read_sandbox: "read-only"         # 診斷 / 日報預設唯讀
+  default_write_sandbox: "workspace-write"  # 僅寫分支補丁時啟用
+  # 不可無條件硬寫 --ignore-user-config / --ignore-rules，以免打斷 ~/.codex/config.toml 中轉設定
+  # 待拉回本地 Windows 實測 codex exec --help 後，依實際支援調整下方可配置策略：
+  isolation_mode: "preserve_user_config"    # preserve_user_config | project_codex_home | custom_flags
+  project_codex_home: null                  # 若使用專屬純淨 CODEX_HOME 可填路徑（如 "storage/codex_home"）
+  disable_mcp: true                         # 嚴禁掛載 MCP (避開 openai/codex#15451)
+  mcp_disable_args: []                      # 本地實測 codex exec --help 後填入確切覆寫參數
+  extra_exec_args: []                       # 選填：額外傳給 codex exec 的旗標（如 ["--ephemeral"]）
+  # 中轉充費式 API 跨重啟硬預算熔斷（美元一律記 "unrecorded"，以雙指標硬控管）
+  usd_cost_mode: "unrecorded"
+  max_daily_tokens: 300000
+  max_daily_calls: 10
+  max_schema_retries: 1
+
+ops:
+  # 本地 Windows / Linux 階段：Discord 批准後由 supervisor.py 自動跑 pytest、合併分支並優雅重啟進程
+  local_auto_restart_on_approve: true
