@@ -143,7 +143,7 @@
 | **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py`（30 項 `pytest` 全部通過） | 4–5 天 | **已完成並已提交** |
 | **Phase 3** | `rsi_core/` 統計與版本鏈（1:1 移植 `statistics`/`selectors`、四道門檻＋6h 雙尺度 `judge`、自寫恢復與原子回滾 `chain`、`rules`）、`run_backtest.py`、`deep_bid_strategy.py`、以 70% 探索集 43,200 根真實 1m K 線插針統計定案第一份 `rsi_core/PLAN.md`（`EXP-20261224-01`）與 `rsi_core/templates/PLAN.md`（38 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
 | **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、5 個 `jobs/job_*.py`、`ops/scheduler.py`、Bad 單全閉環與雙版日報演練（52 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
-| **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`README.md` → 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | **待啟動（下一步）** |
+| **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`ops/systemd/*.service`、`README.md` 與全套 55 項 `pytest` 全部通過（零警告）→ **已推送至 GitHub，就緒等待拉回本地 Windows 實測驗證 → 遷移 GCP 東京 Ubuntu** | 2 天（不含觀察期） | **程式碼交付完成（待本地 Windows 實跑驗證）** |
 
 ---
 
@@ -152,7 +152,7 @@
 ### A. 環境與數據類
 
 * \[x\] **A1**：`probe_env.py` 在 Linux remote devbox 成功回報 `nautilus_trader==1.231.0` 精確 API 簽名（`SandboxExecutionClient` / `FillModel` / `FundingRateUpdate` / `SimulatedExchange`）與 Binance 連通性，並輸出 `storage/phase1_probe_report.json`。
-* \[ \] **A2**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。
+* \[ \] **A2**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。（實機運行項，待 Windows / GCP 驗證）
 * \[x\] **A3**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 僅覆蓋異動幣種、其餘預設 8h ＋ `@markPrice` `nextFundingTime`」規則，並通過 `test_funding_settlement.py`。
 
 ### B. 硬風控與安全類（Harness）
@@ -165,7 +165,7 @@
 ### C. 撮合與回放一致性類
 
 * \[x\] **C1（做法 A 嚴格撮合）**：以 Nautilus 1.231.0 `StrictSandboxExecutionClient` 實測驗證：買單觸價不成交、嚴格穿價才以限價成交，且實時非同步 250ms 延遲、費率與動態 Funding 正確扣減。
-* \[ \] **C2（邏輯零漂移）**：同一段 24h 主網 L2 數據在 `run_backtest.py` 與影子錄製比對中，進出場邏輯與手續費計算一致。
+* \[ \] **C2（邏輯零漂移）**：同一段 24h 主網 L2 數據在 `run_backtest.py` 與影子錄製比對中，進出場邏輯與手續費計算一致。（實機運行項，待 24h 主網錄盤後對拍）
 * \[x\] **C3（斷網自癒與完整 FSM）**：強制終止 `run_sandbox.py` 後 3 秒內重啟，能從 SQLite（WAL）完整恢復所有未結狀態（含 `CANCELING`/`ERROR_RETRY`/`IN_POSITION`）的止損線與 TTL 倒數，10 秒對帳正常運作。
 
 ### D. OPD × RSI 雙迴圈與統計判定類
@@ -183,18 +183,15 @@
 
 ### F. 上雲遷移與 24/7 穩定度類
 
-* \[ \] **F1（Windows 先行驗證 → 無縫上雲與 90 天遷移）**：推上 GitHub 後先於本地 Windows 跑通 `probe_env.py --test-codex-exec` 與 `supervisor.py`，穩定後再部署至 GCP 東京 Ubuntu（`asia-northeast1`），Ping Binance 延遲 $\le 5\text{ ms}$，`backup_state.py` 可一鍵打包還原。
-* \[ \] **F2（連續 7 日全自動）**：連續 7 天零人工介入正常產出 `03:10` / `07:40` / `07:53`（雙版日報）/ `08:05` 任務。
+* \[ \] **F1（Windows 先行驗證 → 無縫上雲與 90 天遷移）**：`backup_state.py` 已通過線上 SQLite WAL 熱備份與 SHA-256 校驗還原測試；待拉回本地 Windows 實跑 `probe_env.py --test-codex-exec` 與 `supervisor.py`，穩定後遷移至 GCP 東京 Ubuntu（`asia-northeast1`）。
+* \[ \] **F2（連續 7 日全自動）**：連續 7 天零人工介入正常產出 `03:10` / `07:40` / `07:53`（雙版日報）/ `08:05` 任務。（待 GCP 東京上線觀察）
 
 ---
 
-## 6. 目前執行動作（Phase 1 Step 1）
+## 6. 下一步操作（本地 Windows 實跑驗證 → GCP 東京部署）
 
-1. **將 Phase 1 基建落地至 `Alexloi4071/ScalableX-OPD-RSI` 根目錄**：
-   * `pyproject.toml`（精確鎖定 `nautilus_trader==1.231.0`，補入 `psutil>=6.0.0`，`requires-python = ">=3.13,<3.14"`，`[tool.uv] package = false`）
-   * `.env.example`（維持 15 個環境變數）與 `.gitignore`（硬切分 `storage/`）
-   * `config/settings.yaml`（路徑統一、`bucket_hours: 6`、美元 `"unrecorded"`、`max_daily_tokens=300000`、`max_daily_calls=10`、可配置 Codex MCP/config 隔離策略）
-   * `config/risk_limits.yaml`（拆開 `loss_unit_r_usdt: 0.50`、`judge_single_scale_usdt: 1.00`、`judge_bucket_scale_usdt: 3.00`）與 `config/universe.yaml`
-   * `init_project.ps1`（UTF-8 BOM + CRLF，移除 `rsi_core/gates/`）＋ **新增 `init_project.sh`（Linux / Remote Devbox / GCP 跨平台版）**
-   * `scripts/probe_env.py`（完整探測 Nautilus 1.231 API 簽名、Binance REST/WS 容錯處理與 Codex CLI 版本/`exec --help`）
-2. **在本 Linux remote devbox 直接執行 `./init_project.sh`（`uv` 建立 Python 3.13 + 安裝 `nautilus_trader==1.231.0` + 執行 `scripts/probe_env.py`）**，回報 `storage/phase1_probe_report.json` 關鍵結果後啟動 Phase 1 Step 2。
+全專案 Phase 1–5 程式碼與 55 項防回歸單元測試已全部完成並推送至 `Alexloi4071/ScalableX-OPD-RSI` (`main`)。後續請依 [README.md](./README.md) 執行：
+
+1. **本地 Windows 10/11 先行驗證**：加入 `storage/` 防毒排除 → 執行 `.\init_project.ps1` → 填妥 `.env`（主網唯讀 Key + Discord 4 Webhook + Bot）→ 跑 `codex exec --help` 與 `uv run python scripts/probe_env.py --test-codex-exec` 鎖定 `config/settings.yaml` 中轉/停用 MCP 旗標 → 實測主網 WS 錄盤與 Discord `[批准合併並重啟]`。
+2. **遷移至 GCP 東京（`asia-northeast1`）Ubuntu 24.04 LTS**：安裝 `ops/systemd/nautilus-rsi-*.service` 啟動第 0 天 24/7 錄盤＋影子盤＋純 Python 排程，連續穩定 7 日後進入 40 筆 / 10 天金絲雀驗證期。
+
