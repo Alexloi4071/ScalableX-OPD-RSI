@@ -1,0 +1,167 @@
+"""
+跨平台純 Python 排程守護進程 (ops/scheduler.py)
+
+嚴格遵守 GEMINI.md §2 / §4.1：
+  - 零外部系統排程依賴（不使用 Windows Task Scheduler、Linux Cron 或 uvloop）。
+  - 統一管理全部 6 項定時任務（時區精確區分 UTC 與 UTC+8 Asia/Macau）：
+      1. 00:05 UTC  -> universe_refresh（動態選幣更新）
+      2. 03:10 CST  -> kelly_recalc（1/4 凱利與單向升倉棘輪唯一窗口）
+      3. 07:40 CST  -> whip_nudge（純規則 5 項自查與帳本反算）
+      4. 07:53 CST  -> daily_report（雙版日報：Discord 一頁版 ＋ 本地溯源審計版）
+      5. 08:05 CST  -> infra_watch（Binance USDS-M Changelog 監控）
+      6. 每 5 分鐘   -> bad_rollout_review（掃描未復盤 Bad 桶觸發三層歸因）
+  - 內建按日去重（同一日期同一排程槽僅觸發一次）與確定性 tick(now_utc) 介面供單元測試驗證。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import yaml
+
+
+CST = timezone(timedelta(hours=8))
+
+JobCallable = Callable[[], Any] | Callable[[], Awaitable[Any]]
+
+
+@dataclass(frozen=True)
+class DailyScheduleSlot:
+    name: str
+    hour: int
+    minute: int
+    tz: timezone
+    handler: JobCallable
+
+
+@dataclass(frozen=True)
+class IntervalScheduleSlot:
+    name: str
+    interval_sec: int
+    handler: JobCallable
+
+
+@dataclass
+class SchedulerConfig:
+    universe_refresh_utc: str = "00:05"
+    kelly_recalc_cst: str = "03:10"
+    whip_nudge_cst: str = "07:40"
+    daily_report_cst: str = "07:53"
+    infra_watch_cst: str = "08:05"
+    bad_rollout_interval_sec: int = 300
+
+    @classmethod
+    def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "SchedulerConfig":
+        raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+        sc = raw.get("schedule_cst", {})
+        return cls(
+            universe_refresh_utc=str(sc.get("universe_refresh_utc", "00:05")),
+            kelly_recalc_cst=str(sc.get("kelly_recalc", "03:10")),
+            whip_nudge_cst=str(sc.get("whip_nudge", "07:40")),
+            daily_report_cst=str(sc.get("daily_report", "07:53")),
+            infra_watch_cst=str(sc.get("infra_watch", "08:05")),
+            bad_rollout_interval_sec=int(sc.get("bad_rollout_interval_sec", 300)),
+        )
+
+
+def _parse_hhmm(value: str) -> tuple[int, int]:
+    parts = value.strip().split(":")
+    if len(parts) != 2:
+        raise ValueError(f"Expected HH:MM time string, got {value!r}")
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Invalid HH:MM time string: {value!r}")
+    return hour, minute
+
+
+async def _invoke(fn: JobCallable) -> Any:
+    res = fn()
+    if inspect.isawaitable(res):
+        return await res
+    return res
+
+
+@dataclass
+class PurePythonScheduler:
+    """Deterministic cross-platform asyncio scheduler supporting daily UTC/CST slots and fixed intervals."""
+
+    daily_slots: list[DailyScheduleSlot] = field(default_factory=list)
+    interval_slots: list[IntervalScheduleSlot] = field(default_factory=list)
+    _last_daily_run: dict[str, str] = field(default_factory=dict, init=False)
+    _last_interval_run: dict[str, datetime] = field(default_factory=dict, init=False)
+
+    @classmethod
+    def from_config(
+        cls,
+        config: SchedulerConfig,
+        handlers: dict[str, JobCallable],
+    ) -> "PurePythonScheduler":
+        sched = cls()
+        daily_defs = [
+            ("universe_refresh", config.universe_refresh_utc, timezone.utc),
+            ("kelly_recalc", config.kelly_recalc_cst, CST),
+            ("whip_nudge", config.whip_nudge_cst, CST),
+            ("daily_report", config.daily_report_cst, CST),
+            ("infra_watch", config.infra_watch_cst, CST),
+        ]
+        for name, hhmm, tz in daily_defs:
+            if name in handlers:
+                hour, minute = _parse_hhmm(hhmm)
+                sched.daily_slots.append(
+                    DailyScheduleSlot(name=name, hour=hour, minute=minute, tz=tz, handler=handlers[name])
+                )
+
+        if "bad_rollout_review" in handlers:
+            sched.interval_slots.append(
+                IntervalScheduleSlot(
+                    name="bad_rollout_review",
+                    interval_sec=config.bad_rollout_interval_sec,
+                    handler=handlers["bad_rollout_review"],
+                )
+            )
+        return sched
+
+    async def tick(self, now_utc: datetime | None = None) -> list[str]:
+        """Evaluate all daily and interval slots for `now_utc`; return names of triggered jobs."""
+        ts = now_utc or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        ts_utc = ts.astimezone(timezone.utc)
+
+        triggered: list[str] = []
+
+        for slot in self.daily_slots:
+            local = ts_utc.astimezone(slot.tz)
+            day_key = local.date().isoformat()
+            if local.hour == slot.hour and local.minute == slot.minute:
+                if self._last_daily_run.get(slot.name) != day_key:
+                    self._last_daily_run[slot.name] = day_key
+                    await _invoke(slot.handler)
+                    triggered.append(slot.name)
+
+        for islot in self.interval_slots:
+            last = self._last_interval_run.get(islot.name)
+            if last is None or (ts_utc - last).total_seconds() >= islot.interval_sec:
+                self._last_interval_run[islot.name] = ts_utc
+                await _invoke(islot.handler)
+                triggered.append(islot.name)
+
+        return triggered
+
+    async def run_forever(
+        self,
+        stop_event: asyncio.Event | None = None,
+        poll_interval_sec: float = 15.0,
+    ) -> None:
+        stop = stop_event or asyncio.Event()
+        while not stop.is_set():
+            await self.tick()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=poll_interval_sec)
+            except asyncio.TimeoutError:
+                continue

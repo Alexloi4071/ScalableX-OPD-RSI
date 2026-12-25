@@ -142,8 +142,8 @@
 | **Phase 1 Step 2** | `universe_selector.py`、`funding_tracker.py`、`live_recorder.py`（落地 2026 Binance `/public/stream` + `/market/stream` 分流、JSON `SUBSCRIBE`、23h 雙連線無縫重連與 3m ping/pong）、`hist_downloader.py`（已實測 Tardis `WIFUSDT` 免費 L2 轉 `ParquetDataCatalog`＋DuckDB 驗證 10,200 deltas）、基礎 Discord 4 頻道 Webhook 與 17 項 `pytest` 全部通過 | 2.5 天 | **已完成並已提交** |
 | **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py`（30 項 `pytest` 全部通過） | 4–5 天 | **已完成並已提交** |
 | **Phase 3** | `rsi_core/` 統計與版本鏈（1:1 移植 `statistics`/`selectors`、四道門檻＋6h 雙尺度 `judge`、自寫恢復與原子回滾 `chain`、`rules`）、`run_backtest.py`、`deep_bid_strategy.py`、以 70% 探索集 43,200 根真實 1m K 線插針統計定案第一份 `rsi_core/PLAN.md`（`EXP-20261224-01`）與 `rsi_core/templates/PLAN.md`（38 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
-| **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、`jobs/`、`scheduler.py`、Bad 單全閉環演練 | 3–4 天 | **待啟動（下一步）** |
-| **Phase 5** | Antigravity Remote 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | 未開始 |
+| **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、5 個 `jobs/job_*.py`、`ops/scheduler.py`、Bad 單全閉環與雙版日報演練（52 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
+| **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`README.md` → 推送至 GitHub → **先拉回本地 Windows 實跑一次驗證**（含 `probe_env.py --test-codex-exec`、`codex exec --help` 鎖定中轉旗標、主網 WS 錄盤與 `supervisor.py` 自動重啟）→ **穩定後再遷移至 GCP 東京 Ubuntu**（第 0 天起 24/7 `live_recorder.py`＋`backup_state.py`）→ 連續 7 日穩定度試跑 → 進入 40 筆金絲雀驗證期 | 2 天（不含觀察期） | **待啟動（下一步）** |
 
 ---
 
@@ -171,15 +171,15 @@
 ### D. OPD × RSI 雙迴圈與統計判定類
 
 * \[x\] **D1（6h 時間桶配對、防截斷尺度與四道門檻）**：`test_paired_gate.py` 驗證以不重疊 6h 時間桶與獨立 `judge_bucket_scale_usdt = 3.00` 進 `PairedIntervalSelector` 能拒絕肥尾誤判與 `Crossed Ends` 體制漂移，強制執行四道加量門檻＋前後兩半各自為正，並輸出輔助 `symbol × UTC day` 診斷拆解。
-* \[ \] **D2（1.0R 精準分桶與防跨版污染）**：單筆淨虧 `> $0.50U` 自動歸檔至 `bad` 並觸發復盤；`batch_from_one_release` 攔截跨 `strategy_version` / `harness_hash` / `memory_hash` 混批；`uncertain` 結果僅標記 `[x] uncertain` 並列入 `07:53` 日報待人工檢視，絕不自動改動系統。
-* \[ \] **D3（反算與零差異自查）**：`07:40` `whip.py` 能抓出逾期、3 日無進展、未復盤 Bad 單、PnL 與帳本權益偏差 `> $0.05U`，以及改參數後回放「零差異」異常。
+* \[x\] **D2（1.0R 精準分桶與防跨版污染）**：單筆淨虧 `> $0.50U` 自動歸檔至 `bad` 並觸發復盤；`batch_from_one_release` 攔截跨 `strategy_version` / `harness_hash` / `memory_hash` 混批；`uncertain` 結果僅標記 `[x] uncertain` 並列入 `07:53` 日報待人工檢視，絕不自動改動系統。
+* \[x\] **D3（反算與零差異自查）**：`07:40` `whip.py` 能抓出逾期、3 日無進展、未復盤 Bad 單、PnL 與帳本權益偏差 `> $0.05U`，以及改參數後回放「零差異」異常。
 * \[x\] **D4（自寫鏈條恢復與原子回滾）**：`test_chain_recovery.py` 驗證模擬重啟後能從 `rsi_core/commits.jsonl` 完整恢復 `head`，且回滾時策略、設定與記憶同步還原。
 
 ### E. 運維、Discord 控制台與 Codex 預算熔斷類
 
 * \[x\] **E1（4 頻道與指令）**：`/status`、`/pause`、`/kill`、`/registry` 嚴格校驗管理員 ID 回應；`/kill` 立即撤單鎖死引擎；Bot 斷線時無狀態 Webhook 警報仍正常送達。
 * \[x\] **E2（一鍵批准自動重啟閉環）**：點擊 Discord `[批准合併並重啟]` → 自動跑完 `pytest`（失敗即攔截）→ 合併分支 → `supervisor.py` 優雅重啟交易進程。
-* \[ \] **E3（Codex 無頭呼叫、中轉相容、MCP 禁令與預算熔斷）**：`test_diagnosis_budget.py` 與 `test_agent_bridge_mock.py` 驗證：停用 MCP 與 config 隔離由 `settings.yaml` 控制不打斷中轉設定、Schema 失敗重試 1 次再判 `invalid`、美元記 `"unrecorded"`、超過 `max_daily_tokens=300000` 或 `max_daily_calls=10` 即使重啟腳本仍拒絕呼叫。
+* \[x\] **E3（Codex 無頭呼叫、中轉相容、MCP 禁令與預算熔斷）**：`test_diagnosis_budget.py` 與 `test_agent_bridge_mock.py` 驗證：停用 MCP 與 config 隔離由 `settings.yaml` 控制不打斷中轉設定、Schema 失敗重試 1 次再判 `invalid`、美元記 `"unrecorded"`、超過 `max_daily_tokens=300000` 或 `max_daily_calls=10` 即使重啟腳本仍拒絕呼叫。
 
 ### F. 上雲遷移與 24/7 穩定度類
 
