@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,7 @@ from trading.harness.rollout_logger import RolloutLogger
 @dataclass(frozen=True)
 class BadRolloutReviewOutcome:
     rollout_id: str
-    status: str  # "reviewed" | "invalid" | "budget_exhausted"
+    status: str  # "reviewed" | "invalid" | "quarantined" | "budget_exhausted"
     cause: str
     postmortem_path: Path | None
     memory_updated: bool
@@ -63,6 +64,9 @@ def run_job(
     distill_out: Path | str | None = None,
     date_cst: str | None = None,
     notifier: DiscordWebhookNotifier | None = None,
+    now_utc: datetime | None = None,
+    max_invalid_attempts: int = 2,
+    invalid_retry_cooldown_sec: float = 3600.0,
 ) -> list[BadRolloutReviewOutcome]:
     settings = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
     risk = yaml.safe_load(Path(risk_limits_path).read_text(encoding="utf-8"))
@@ -71,6 +75,10 @@ def run_job(
     loss_unit = float(risk["rollout_and_loss_budget"]["loss_unit_r_usdt"])
     bad_r = float(risk["rollout_and_loss_budget"]["bad_rollout_threshold_r"])
     bucket_hours = int(settings["pairing"]["bucket_hours"])
+
+    ts_utc = now_utc or datetime.now(timezone.utc)
+    if ts_utc.tzinfo is None:
+        ts_utc = ts_utc.replace(tzinfo=timezone.utc)
 
     resolved_rollouts_dir = Path(rollouts_dir or paths["rollouts_dir"])
     logger = RolloutLogger(
@@ -81,7 +89,10 @@ def run_job(
         bucket_hours=bucket_hours,
     )
 
-    pending = logger.list_unreviewed_bad_rollouts()
+    pending = logger.list_unreviewed_bad_rollouts(
+        now_utc=ts_utc,
+        retry_cooldown_sec=invalid_retry_cooldown_sec,
+    )
     if not pending:
         return []
 
@@ -125,23 +136,42 @@ def run_job(
             break
 
         if diag_res.status == "invalid" or diag_res.diagnosis is None:
+            attempts, quarantined = logger.record_invalid_review_attempt(
+                rid,
+                now_utc=ts_utc,
+                max_invalid_attempts=max_invalid_attempts,
+            )
+            status_val = "quarantined" if quarantined else "invalid"
+            action_val = (
+                f"quarantined_after_{attempts}_invalid_attempts_requires_human_review"
+                if quarantined
+                else f"invalid_attempt_{attempts}_of_{max_invalid_attempts}_cooldown_{int(invalid_retry_cooldown_sec)}s"
+            )
             outcomes.append(
                 BadRolloutReviewOutcome(
                     rollout_id=rid,
-                    status="invalid",
+                    status=status_val,
                     cause="invalid",
                     postmortem_path=None,
                     memory_updated=False,
                     distill_count=None,
-                    action_taken="schema_validation_failed_no_mutation",
+                    action_taken=action_val,
                 )
             )
             if notifier is not None:
                 notifier.send_sync(
-                    "rollouts",
-                    title=f"Bad Rollout 復盤 Schema 失敗（invalid）：{rid}",
-                    description="重試 1 次後仍未通過 Schema，未對系統做任何改動。",
-                    severity="warning",
+                    "alerts" if quarantined else "rollouts",
+                    title=(
+                        f"Bad Rollout 復盤已隔離（需人工檢視）：{rid}"
+                        if quarantined
+                        else f"Bad Rollout 復盤 Schema 失敗（invalid #{attempts}）：{rid}"
+                    ),
+                    description=(
+                        f"連續 {attempts} 次 Schema 驗證失敗，已標記為隔離（不再自動重試以防燒光 Codex 預算），未對系統做任何改動。"
+                        if quarantined
+                        else f"第 {attempts}/{max_invalid_attempts} 次失敗，已進入 {int(invalid_retry_cooldown_sec)}s 冷卻避免重複消耗預算。"
+                    ),
+                    severity="critical" if quarantined else "warning",
                 )
             continue
 

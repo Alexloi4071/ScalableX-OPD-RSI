@@ -152,10 +152,19 @@ def filter_volume_candidates(
 
         total_perp += 1
         sym = str(s["symbol"]).upper()
-        p_prec = int(s.get("pricePrecision", 0))
-        q_prec = int(s.get("quantityPrecision", 0))
+        p_raw = s.get("pricePrecision")
+        q_raw = s.get("quantityPrecision")
+        if p_raw is None or q_raw is None or isinstance(p_raw, bool) or isinstance(q_raw, bool):
+            filtered_precision += 1
+            continue
+        try:
+            p_prec = int(p_raw)
+            q_prec = int(q_raw)
+        except (TypeError, ValueError):
+            filtered_precision += 1
+            continue
 
-        if p_prec > config.max_price_decimals or q_prec > config.max_qty_decimals:
+        if p_prec < 0 or q_prec < 0 or p_prec > config.max_price_decimals or q_prec > config.max_qty_decimals:
             filtered_precision += 1
             continue
 
@@ -164,6 +173,8 @@ def filter_volume_candidates(
             continue
 
         qv = vol_map.get(sym, 0.0)
+        if not math.isfinite(qv):
+            continue
         if config.min_24h_quote_volume_usdt <= qv <= config.max_24h_quote_volume_usdt:
             candidates.append((sym, p_prec, q_prec, qv))
 
@@ -183,13 +194,20 @@ def select_universe(
     config: UniverseConfig,
     now_utc: datetime | None = None,
 ) -> UniverseSelectionResult:
-    """Deterministically rank volume candidates by 7d realized volatility and select top symbols."""
+    """Deterministically rank volume candidates by 7d realized volatility; exclude symbols with missing klines."""
     candidates, stats = filter_volume_candidates(exchange_info, tickers_24hr, config)
 
     scored: list[SymbolMetrics] = []
+    filtered_missing_klines = 0
     for sym, p_prec, q_prec, qv in candidates:
-        closes = extract_close_prices(klines_by_symbol.get(sym, []))
+        closes = [c for c in extract_close_prices(klines_by_symbol.get(sym, [])) if math.isfinite(c) and c > 0.0]
+        if len(closes) < 2:
+            filtered_missing_klines += 1
+            continue
         vol_7d = compute_realized_volatility(closes)
+        if not math.isfinite(vol_7d):
+            filtered_missing_klines += 1
+            continue
         scored.append(
             SymbolMetrics(
                 symbol=sym,
@@ -199,6 +217,8 @@ def select_universe(
                 realized_vol_7d=vol_7d,
             )
         )
+
+    stats["filtered_out_by_missing_klines"] = filtered_missing_klines
 
     # Sort by realized volatility desc, tie-break deterministically by symbol asc
     scored.sort(key=lambda m: (-m.realized_vol_7d, m.symbol))
@@ -264,9 +284,16 @@ async def fetch_and_select_universe(
 
 
 def save_universe_snapshot(result: UniverseSelectionResult, output_path: Path | str) -> Path:
+    import os
+
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
     return path
 
 

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -109,8 +110,19 @@ class Registry:
             raise ValueError("paired_tasks must not contain duplicate task IDs")
         return cleaned
 
-    def lock_paired_tasks(self, rid: str, task_ids: Sequence[str]) -> list[str]:
-        """Lock paired task IDs and order prior to scoring; immutable once locked or judged."""
+    @staticmethod
+    def _tasks_sha256(task_ids: Sequence[str]) -> str:
+        raw = json.dumps(list(task_ids), separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def lock_paired_tasks(
+        self,
+        rid: str,
+        task_ids: Sequence[str],
+        *,
+        locked_at_utc: dt.datetime | None = None,
+    ) -> list[str]:
+        """Lock paired task IDs and order prior to scoring with UTC timestamp & SHA-256 proof; immutable once locked or judged."""
         row = self.get(rid)
         if row is None:
             raise KeyError(f"Experiment {rid!r} not found")
@@ -124,7 +136,12 @@ class Registry:
             if list(existing) == cleaned:
                 return list(existing)
             raise ValueError(f"paired_tasks for {rid!r} are already locked and cannot be mutated")
+        lock_ts = locked_at_utc or dt.datetime.now(dt.timezone.utc)
+        if lock_ts.tzinfo is None:
+            lock_ts = lock_ts.replace(tzinfo=dt.timezone.utc)
         row["paired_tasks"] = cleaned
+        row["paired_tasks_locked_at"] = lock_ts.astimezone(dt.timezone.utc).isoformat()
+        row["paired_tasks_sha256"] = self._tasks_sha256(cleaned)
         self.save()
         return cleaned
 
@@ -147,17 +164,51 @@ class Registry:
         selected: bool,
         *,
         at: str | None = None,
+        evaluation_ts_utc: dt.datetime | None = None,
     ) -> dict[str, Any]:
-        """Record final verdict. Failed/rejected experiments are permanently preserved."""
+        """
+        Record final write-once immutable verdict.
+          - Refuses overwriting an already recorded verdict (reject can NEVER be flipped to selected).
+          - Selecting (`selected=True`) strictly requires pre-locked non-empty `paired_tasks`.
+          - When `evaluation_ts_utc` is provided, verifies `paired_tasks_locked_at <= evaluation_ts_utc`
+            (prevents post-hoc task locking).
+        """
         row = self.get(rid)
         if row is None:
             raise KeyError(f"Experiment {rid!r} not found")
+        if row.get("verdict") is not None:
+            raise ValueError(f"Verdict for {rid!r} is already recorded and immutable")
         if not text or not text.strip():
             raise ValueError("Verdict text must be non-empty")
+
+        locked_tasks = row.get("paired_tasks") or []
+        if selected and not locked_tasks:
+            raise ValueError(
+                f"Cannot record selected=True verdict for {rid!r}: paired_tasks must be locked before scoring"
+            )
+        locked_at_str = row.get("paired_tasks_locked_at")
+        if locked_tasks and evaluation_ts_utc is not None:
+            eval_ts = (
+                evaluation_ts_utc
+                if evaluation_ts_utc.tzinfo is not None
+                else evaluation_ts_utc.replace(tzinfo=dt.timezone.utc)
+            )
+            if not locked_at_str:
+                raise ValueError(f"Experiment {rid!r} missing paired_tasks_locked_at proof")
+            locked_dt = dt.datetime.fromisoformat(str(locked_at_str))
+            if locked_dt.tzinfo is None:
+                locked_dt = locked_dt.replace(tzinfo=dt.timezone.utc)
+            if eval_ts < locked_dt:
+                raise ValueError(
+                    f"Post-hoc task lock detected for {rid!r}: evaluation_ts_utc ({eval_ts.isoformat()}) "
+                    f"is earlier than paired_tasks_locked_at ({locked_dt.isoformat()})"
+                )
+
         entry = {
             "at": _today_cst(at),
             "text": text.strip(),
             "selected": bool(selected),
+            "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         }
         row["verdict"] = entry
         self.save()

@@ -39,17 +39,14 @@ from rsi_core.judge import (
 )
 from rsi_core.rules import batch_from_one_release
 from trading.data.funding_tracker import FundingTracker
+from trading.execution.mode_a_simulator import ModeAExecutionSimulator, ReplayEvent
 from trading.harness.order_guard import OrderGuard
 from trading.harness.rollout_logger import RolloutLogger, RolloutRecord
 from trading.strategies.base_strategy import (
-    PositionState,
     PositionStateMachineStore,
     StrategyExecutionCoordinator,
 )
-from trading.strategies.deep_bid_strategy import (
-    DeepBidStrategyLogic,
-    evaluate_triple_barrier_exit,
-)
+from trading.strategies.deep_bid_strategy import DeepBidStrategyLogic
 from trading.strategies.strategy_config import DeepBidStrategyParams
 
 
@@ -60,6 +57,8 @@ def build_mode_a_backtest_engine(
     venue_name: str = "BINANCE",
 ) -> BacktestEngine:
     """Create a Nautilus Trader 1.231.0 BacktestEngine strictly configured for Mode A."""
+    if simulated_latency_ms < 250.0:
+        raise ValueError(f"Mode A requires simulated_latency_ms >= 250.0, got {simulated_latency_ms}")
     engine = BacktestEngine(config=BacktestEngineConfig())
     engine.add_venue(
         venue=Venue(venue_name),
@@ -78,16 +77,6 @@ def build_mode_a_backtest_engine(
         queue_position=True,
     )
     return engine
-
-
-@dataclass(frozen=True)
-class ReplayEvent:
-    """Normalized chronological market event fed into offline Mode A replay."""
-
-    ts_utc: datetime
-    event_type: str  # "bar" | "depth" | "force_order" | "agg_trade" | "btc_price"
-    symbol: str
-    payload: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -113,11 +102,12 @@ def replay_strategy_events(
 ) -> list[RolloutRecord]:
     """
     Deterministically replay chronological market events through the exact same
-    DeepBidStrategyLogic + OrderGuard + WAL FSM + RolloutLogger under strict Mode A rules:
-      - Entry Post-Only BUY limit arrives at `placed_ts + simulated_latency_ms`;
-      - BUY limit fills ONLY when a subsequent trade has `price < limit_price` (fills at `limit_price`);
-      - Resting order expires after `order_resting_timeout_sec`;
-      - Exits obey Triple-Barrier (TP Maker strict `price > tp_price`, Hard Stop Market + 0.07% slip, TTL + 0.07% slip).
+    ModeAExecutionSimulator + DeepBidStrategyLogic + OrderGuard + WAL FSM + RolloutLogger
+    used by run_sandbox.py (C2 zero-drift parity):
+      - Queue position + partial fills bounded by trade volume;
+      - 250ms latency on entry, cancel (with cancel race), and market exits;
+      - Resting order expiry & TTL checks across all events;
+      - End-of-replay Mark-to-Market settlement so open tail positions are never dropped.
     """
     cfg = sim_cfg or ReplaySimulationConfig()
     wdir = Path(work_dir)
@@ -146,138 +136,29 @@ def replay_strategy_events(
     )
     logic = DeepBidStrategyLogic(params=params, coordinator=coordinator)
 
-    equity = cfg.initial_equity_usdt
-    daily_realized_pnl = 0.0
-    last_best_bid: dict[str, float] = {}
-    resting_orders: dict[str, tuple[str, datetime, datetime]] = {}  # rollout_id -> (symbol, arrives_at, expires_at)
-    open_positions: dict[str, str] = {}  # rollout_id -> symbol
-    completed: list[RolloutRecord] = []
+    simulator = ModeAExecutionSimulator(
+        params=params,
+        logic=logic,
+        coordinator=coordinator,
+        fsm_store=fsm_store,
+        order_guard=order_guard,
+        simulated_latency_ms=cfg.simulated_latency_ms,
+        maker_fee_rate=cfg.maker_fee_rate,
+        taker_fee_rate=cfg.taker_fee_rate,
+        initial_equity_usdt=cfg.initial_equity_usdt,
+        order_notional_usdt=cfg.order_notional_usdt,
+        default_funding_rate=default_funding_rate,
+    )
 
     ordered = sorted(events, key=lambda e: e.ts_utc)
-    latency_delta = timedelta(milliseconds=cfg.simulated_latency_ms)
-
     for ev in ordered:
-        ts = ev.ts_utc if ev.ts_utc.tzinfo else ev.ts_utc.replace(tzinfo=timezone.utc)
-        sym = ev.symbol.upper()
-        p = ev.payload
+        simulator.process_event(ev)
 
-        if ev.event_type == "btc_price":
-            crash = order_guard.correlation_guard.record_btc_price(float(p["price"]), ts)
-            if crash.cancel_all_resting_buys:
-                for rid in list(resting_orders):
-                    fsm_store.transition(rid, PositionState.CANCELING, ts)
-                    fsm_store.transition(rid, PositionState.IDLE, ts)
-                    resting_orders.pop(rid, None)
-            continue
+    if ordered:
+        last_ts = ordered[-1].ts_utc
+        simulator.settle_end_of_replay(last_ts)
 
-        if ev.event_type == "bar":
-            logic.on_bar(sym, float(p["high"]), float(p["low"]), float(p["close"]))
-            continue
-
-        if ev.event_type == "depth":
-            best_bid = float(p["best_bid"])
-            last_best_bid[sym] = best_bid
-            logic.on_depth_snapshot(sym, float(p["top5_bid_notional_usdt"]), ts)
-            continue
-
-        if ev.event_type == "force_order":
-            logic.on_force_order(sym, str(p["side"]), float(p["notional_usdt"]), ts)
-            if sym in last_best_bid and not any(s == sym for s, _, _ in resting_orders.values()) and sym not in open_positions.values():
-                _, approval, pos = logic.evaluate_entry(
-                    symbol=sym,
-                    best_bid=last_best_bid[sym],
-                    equity_usdt=equity,
-                    order_notional_usdt=cfg.order_notional_usdt,
-                    now_utc=ts,
-                )
-                if approval and approval.approved and pos is not None:
-                    fsm_store.transition(pos.rollout_id, PositionState.RESTING, ts)
-                    resting_orders[pos.rollout_id] = (
-                        sym,
-                        ts + latency_delta,
-                        ts + timedelta(seconds=params.order_resting_timeout_sec),
-                    )
-            continue
-
-        if ev.event_type == "agg_trade":
-            trade_px = float(p["price"])
-            qty = float(p["qty"])
-            is_buyer_maker = bool(p["is_buyer_maker"])
-            logic.on_agg_trade(sym, is_buyer_maker, trade_px * qty, ts)
-
-            # 1. Check resting BUY limit orders (Mode A: strict trade-through trade_px < limit_px AFTER latency!)
-            for rid, (r_sym, arrives_at, expires_at) in list(resting_orders.items()):
-                if ts >= expires_at:
-                    fsm_store.transition(rid, PositionState.CANCELING, ts)
-                    fsm_store.transition(rid, PositionState.IDLE, ts)
-                    resting_orders.pop(rid, None)
-                    continue
-                if r_sym != sym or ts < arrives_at:
-                    continue
-                pos = fsm_store.get(rid)
-                if pos is not None and pos.entry_price is not None and trade_px < pos.entry_price:
-                    # Strictly traded through -> filled at limit price pos.entry_price (Maker)
-                    fsm_store.transition(rid, PositionState.IN_POSITION, ts, opened_ts_utc=ts)
-                    resting_orders.pop(rid, None)
-                    open_positions[rid] = sym
-
-            # 2. Check open positions against Triple-Barrier exit
-            for rid, p_sym in list(open_positions.items()):
-                if p_sym != sym:
-                    continue
-                pos = fsm_store.get(rid)
-                if pos is None:
-                    open_positions.pop(rid, None)
-                    continue
-                exit_dec = evaluate_triple_barrier_exit(
-                    pos,
-                    last_trade_price=trade_px,
-                    now_utc=ts,
-                    params=params,
-                    strict_mode_a_tp=True,
-                )
-                if exit_dec.should_exit and exit_dec.exit_reason and exit_dec.exit_price is not None:
-                    assert pos.entry_price is not None and pos.qty is not None
-                    entry_fee = pos.entry_price * pos.qty * cfg.maker_fee_rate
-                    exit_rate = cfg.maker_fee_rate if exit_dec.is_maker else cfg.taker_fee_rate
-                    exit_fee = exit_dec.exit_price * pos.qty * exit_rate
-                    rec = coordinator.finalize_exit(
-                        rollout_id=rid,
-                        exit_price=exit_dec.exit_price,
-                        exit_ts_utc=ts,
-                        exit_reason=exit_dec.exit_reason,
-                        fee_usdt=entry_fee + exit_fee,
-                        fallback_funding_rate=default_funding_rate,
-                    )
-                    completed.append(rec)
-                    open_positions.pop(rid, None)
-                    equity += rec.net_pnl_usdt
-                    daily_realized_pnl += rec.net_pnl_usdt
-                    order_guard.correlation_guard.evaluate_daily_loss(
-                        daily_realized_pnl_usdt=daily_realized_pnl,
-                        unrealized_pnl_usdt=0.0,
-                        equity_usdt=equity,
-                        now_utc=ts,
-                    )
-
-            # 3. Also evaluate aggTrade+depth proxy entry if no order/position active for sym
-            if sym in last_best_bid and not any(s == sym for s, _, _ in resting_orders.values()) and sym not in open_positions.values():
-                _, approval, pos = logic.evaluate_entry(
-                    symbol=sym,
-                    best_bid=last_best_bid[sym],
-                    equity_usdt=equity,
-                    order_notional_usdt=cfg.order_notional_usdt,
-                    now_utc=ts,
-                )
-                if approval and approval.approved and pos is not None:
-                    fsm_store.transition(pos.rollout_id, PositionState.RESTING, ts)
-                    resting_orders[pos.rollout_id] = (
-                        sym,
-                        ts + latency_delta,
-                        ts + timedelta(seconds=params.order_resting_timeout_sec),
-                    )
-
-    return completed
+    return list(simulator.completed_rollouts)
 
 
 def run_paired_backtest(

@@ -105,8 +105,19 @@ class BinanceTestnetClient:
         transport: Callable[[str, str, Mapping[str, str], float], HttpResponse] = _default_transport,
         clock_ms: Callable[[], int] | None = None,
     ) -> None:
-        cleaned = base_url.rstrip("/")
-        if "testnet.binancefuture.com" not in cleaned:
+        raw_url = str(base_url).strip()
+        parsed = urllib.parse.urlparse(raw_url)
+        host = (parsed.hostname or "").lower()
+        if (
+            parsed.scheme != "https"
+            or host != "testnet.binancefuture.com"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+            or parsed.path not in ("", "/")
+            or bool(parsed.query)
+            or bool(parsed.fragment)
+        ):
             raise TestnetSafetyError(
                 f"Refusing non-testnet URL {base_url!r}; run_testnet_check.py is strictly Testnet-only."
             )
@@ -114,7 +125,7 @@ class BinanceTestnetClient:
             raise ValueError("Testnet api_key and api_secret must be non-empty")
         self.api_key = api_key.strip()
         self.api_secret = api_secret.strip()
-        self.base_url = cleaned
+        self.base_url = "https://testnet.binancefuture.com"
         self._transport = transport
         self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
 
@@ -147,11 +158,11 @@ def run_testnet_acceptance_check(
 ) -> TestnetCheckReport:
     """
     Execute the 5-step Stage 2 Binance Testnet API verification:
-      1. 1x leverage + ISOLATED margin
+      1. 1x leverage + ISOLATED margin (fail-closed abort if setup fails)
       2. GTX Post-Only rejection (-5022 / EXPIRED) & safe step-back retry
       3. Cancel resting order
       4. Position & open-order reconciliation
-      5. /kill emergency cancel-all + reduceOnly flatten check
+      5. /kill emergency cancel-all + fresh positionRisk reduceOnly flatten + openOrders verify
     """
     sym = symbol.upper().strip()
     steps: list[CheckStepResult] = []
@@ -174,6 +185,9 @@ def run_testnet_acceptance_check(
             detail=f"margin_rc={r_margin.status_code}, lev_rc={r_lev.status_code}, body={r_lev.body}",
         )
     )
+    if not (margin_ok and lev_ok):
+        # Fail-closed: NEVER place orders if 1x ISOLATED setup failed!
+        return TestnetCheckReport(symbol=sym, base_url=client.base_url, passed=False, steps=tuple(steps))
 
     # Fetch current best bid/ask to construct crossing vs passive GTX prices
     r_book = client.request("GET", "/fapi/v1/ticker/bookTicker", {"symbol": sym}, signed=False)
@@ -197,12 +211,12 @@ def run_testnet_acceptance_check(
             "price": f"{ask_px:.2f}",
         },
     )
+    # Strictly accept ONLY Binance Post-Only rejection (-5022 or EXPIRED), NEVER arbitrary HTTP 4xx/5xx!
     cross_rejected = (
         isinstance(r_gtx_cross.body, dict)
         and (
             r_gtx_cross.body.get("code") == -5022
             or str(r_gtx_cross.body.get("status", "")).upper() == "EXPIRED"
-            or r_gtx_cross.status_code >= 400
         )
     )
 
@@ -225,7 +239,10 @@ def run_testnet_acceptance_check(
         CheckStepResult(
             name="gtx_reject_and_stepback_retry",
             passed=cross_rejected and passive_ok,
-            detail=f"cross_rejected={cross_rejected}, passive_order_id={order_id}, passive_px={passive_px}",
+            detail=(
+                f"cross_rejected={cross_rejected}, cross_rc={r_gtx_cross.status_code}, "
+                f"cross_body={r_gtx_cross.body}, passive_order_id={order_id}, passive_px={passive_px}"
+            ),
         )
     )
 
@@ -251,16 +268,18 @@ def run_testnet_acceptance_check(
         )
     )
 
-    # Step 5: /kill flow (cancel all open orders + flatten any non-zero position with reduceOnly MARKET)
+    # Step 5: /kill flow (cancel all open orders + fresh positionRisk fetch + reduceOnly MARKET flatten + verify empty openOrders)
     r_kill_cancel = client.request("DELETE", "/fapi/v1/allOpenOrders", {"symbol": sym})
-    flatten_ok = True
+    r_pos_fresh = client.request("GET", "/fapi/v2/positionRisk", {"symbol": sym})
+    flatten_ok = r_pos_fresh.status_code == 200 and isinstance(r_pos_fresh.body, list)
     flattened_qty = 0.0
-    if isinstance(r_pos.body, list):
-        for p in r_pos.body:
+    if flatten_ok and isinstance(r_pos_fresh.body, list):
+        for p in r_pos_fresh.body:
             amt = float(p.get("positionAmt", 0.0))
             if abs(amt) > 1e-12:
                 close_side = "SELL" if amt > 0 else "BUY"
-                flattened_qty = abs(amt)
+                qty_to_close = abs(amt)
+                flattened_qty += qty_to_close
                 r_flat = client.request(
                     "POST",
                     "/fapi/v1/order",
@@ -269,16 +288,25 @@ def run_testnet_acceptance_check(
                         "side": close_side,
                         "type": "MARKET",
                         "reduceOnly": "true",
-                        "quantity": f"{flattened_qty:.4f}",
+                        "quantity": f"{qty_to_close:.4f}",
                     },
                 )
                 flatten_ok = flatten_ok and (r_flat.status_code == 200)
-    kill_ok = r_kill_cancel.status_code == 200 and flatten_ok
+    r_open_after = client.request("GET", "/fapi/v1/openOrders", {"symbol": sym})
+    open_cleared = (
+        r_open_after.status_code == 200
+        and isinstance(r_open_after.body, list)
+        and len(r_open_after.body) == 0
+    )
+    kill_ok = r_kill_cancel.status_code == 200 and flatten_ok and open_cleared
     steps.append(
         CheckStepResult(
             name="kill_switch_cancel_and_flatten",
             passed=kill_ok,
-            detail=f"all_open_cancel_rc={r_kill_cancel.status_code}, flattened_qty={flattened_qty}",
+            detail=(
+                f"all_open_cancel_rc={r_kill_cancel.status_code}, fresh_pos_rc={r_pos_fresh.status_code}, "
+                f"flattened_qty={flattened_qty}, open_cleared={open_cleared}"
+            ),
         )
     )
 
@@ -292,8 +320,14 @@ def main() -> None:
     parser.add_argument("--qty", type=float, default=0.002, help="Small test quantity (default: 0.002)")
     args = parser.parse_args()
 
-    api_key = os.environ.get("BINANCE_TESTNET_API_KEY") or os.environ.get("BINANCE_API_KEY", "")
-    api_secret = os.environ.get("BINANCE_TESTNET_API_SECRET") or os.environ.get("BINANCE_API_SECRET", "")
+    # Strictly require dedicated Testnet credentials — NEVER fall back to mainnet BINANCE_API_KEY!
+    api_key = os.environ.get("BINANCE_TESTNET_API_KEY", "").strip()
+    api_secret = os.environ.get("BINANCE_TESTNET_API_SECRET", "").strip()
+    if not api_key or not api_secret:
+        raise SystemExit(
+            "Missing BINANCE_TESTNET_API_KEY / BINANCE_TESTNET_API_SECRET "
+            "(mainnet BINANCE_API_KEY fallback is disabled for safety)."
+        )
     client = BinanceTestnetClient(api_key=api_key, api_secret=api_secret, base_url=TESTNET_BASE_URL)
     report = run_testnet_acceptance_check(client, symbol=args.symbol, test_qty=args.qty)
     print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))

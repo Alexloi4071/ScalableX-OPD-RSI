@@ -301,10 +301,19 @@ SimpleCallback = Callable[[], str | Awaitable[str]]
 ApproveCallback = Callable[[str], Any | Awaitable[Any]]
 
 
+@dataclass
+class ApprovalTicket:
+    nonce: str
+    branch_name: str
+    issued_at_utc: datetime
+    expires_at_utc: datetime
+    status: str = "pending"  # pending | approved | rejected
+
+
 class DiscordControlController:
     """
     Pure testable command/approval handler backing Discord slash commands and approval buttons.
-    Enforces strict DISCORD_ADMIN_USER_ID authorization on every operation.
+    Enforces strict DISCORD_ADMIN_USER_ID authorization and single-use expiring approval nonces.
     """
 
     def __init__(
@@ -325,9 +334,34 @@ class DiscordControlController:
         self._on_approve_branch = on_approve_branch
         self._on_reject_branch = on_reject_branch
         self.registry_path = Path(registry_path)
+        self._approval_tickets: dict[str, ApprovalTicket] = {}
 
     def is_authorized(self, user_id: int | str) -> bool:
         return bool(self.admin_user_id) and str(user_id).strip() == self.admin_user_id
+
+    def issue_approval_ticket(
+        self,
+        branch_name: str,
+        *,
+        ttl_sec: int = 900,
+        now_utc: datetime | None = None,
+    ) -> ApprovalTicket:
+        """Mint a cryptographically random single-use expiring approval nonce bound to `branch_name`."""
+        import secrets
+
+        now = now_utc or datetime.now(timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        nonce = secrets.token_urlsafe(16)
+        ticket = ApprovalTicket(
+            nonce=nonce,
+            branch_name=branch_name.strip(),
+            issued_at_utc=now,
+            expires_at_utc=now + timedelta(seconds=max(1, int(ttl_sec))),
+            status="pending",
+        )
+        self._approval_tickets[nonce] = ticket
+        return ticket
 
     @staticmethod
     async def _maybe_await(val: Any) -> Any:
@@ -339,25 +373,38 @@ class DiscordControlController:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，拒絕存取。")
         if self._on_status is None:
-            return CommandResponse(ok=True, message="狀態查詢回呼尚未綁定。")
-        data = await self._maybe_await(self._on_status())
+            return CommandResponse(ok=False, message="[FAIL-CLOSED] /status 狀態查詢回呼未綁定。")
+        try:
+            data = await self._maybe_await(self._on_status())
+        except Exception as exc:
+            return CommandResponse(ok=False, message=f"/status 執行失敗：{type(exc).__name__}: {exc}")
         return CommandResponse(ok=True, message=json.dumps(data, ensure_ascii=False, indent=2))
 
     async def handle_pause(self, user_id: int | str) -> CommandResponse:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，拒絕執行 /pause。")
         if self._on_pause is None:
-            return CommandResponse(ok=True, message="已標記暫停新開倉（無外部回呼）。")
-        msg = await self._maybe_await(self._on_pause())
-        return CommandResponse(ok=True, message=str(msg))
+            return CommandResponse(ok=False, message="[FAIL-CLOSED] /pause 回呼未綁定，拒絕回報假成功。")
+        try:
+            res = await self._maybe_await(self._on_pause())
+        except Exception as exc:
+            return CommandResponse(ok=False, message=f"/pause 執行失敗：{type(exc).__name__}: {exc}")
+        if hasattr(res, "ok"):
+            return CommandResponse(ok=bool(getattr(res, "ok")), message=str(getattr(res, "message", res)))
+        return CommandResponse(ok=True, message=str(res))
 
     async def handle_kill(self, user_id: int | str) -> CommandResponse:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，拒絕執行 /kill。")
         if self._on_kill is None:
-            return CommandResponse(ok=True, message="已觸發緊急鎖定（無外部回呼）。")
-        msg = await self._maybe_await(self._on_kill())
-        return CommandResponse(ok=True, message=str(msg))
+            return CommandResponse(ok=False, message="[FAIL-CLOSED] /kill 緊急撤單平倉回呼未綁定，拒絕回報假成功。")
+        try:
+            res = await self._maybe_await(self._on_kill())
+        except Exception as exc:
+            return CommandResponse(ok=False, message=f"/kill 緊急處置失敗：{type(exc).__name__}: {exc}")
+        if hasattr(res, "ok"):
+            return CommandResponse(ok=bool(getattr(res, "ok")), message=str(getattr(res, "message", res)))
+        return CommandResponse(ok=True, message=str(res))
 
     async def handle_registry(self, user_id: int | str) -> CommandResponse:
         if not self.is_authorized(user_id):
@@ -373,48 +420,113 @@ class DiscordControlController:
         ]
         return CommandResponse(ok=True, message="\n".join(lines))
 
-    async def handle_approve_branch(self, user_id: int | str, branch_name: str) -> CommandResponse:
+    async def handle_approve_branch(
+        self,
+        user_id: int | str,
+        branch_name: str,
+        *,
+        nonce: str | None = None,
+        now_utc: datetime | None = None,
+    ) -> CommandResponse:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，禁止批准合併與重啟。")
         if self._on_approve_branch is None:
             return CommandResponse(ok=False, message="未綁定 supervisor 批准回呼。")
-        result = await self._maybe_await(self._on_approve_branch(branch_name))
+
+        # R2 anti-replay & expiry gate: valid single-use nonce is mandatory
+        if not nonce or nonce not in self._approval_tickets:
+            return CommandResponse(ok=False, message="[FAIL-CLOSED] 缺少或無效的一次性審批 nonce，拒絕合併。")
+        ticket = self._approval_tickets[nonce]
+        if ticket.branch_name != branch_name.strip():
+            return CommandResponse(ok=False, message="審批 nonce 與目標分支不符，拒絕合併。")
+        if ticket.status != "pending":
+            return CommandResponse(ok=False, message=f"此審批卡片已失效（status={ticket.status}），禁止重放。")
+
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        if ref_now > ticket.expires_at_utc:
+            ticket.status = "expired"
+            return CommandResponse(ok=False, message="此審批卡片已過期，請重新發起審批。")
+
+        # Atomically consume nonce BEFORE invoking merge/pytest (prevents double-click replay!)
+        ticket.status = "approved"
+        try:
+            if asyncio.iscoroutinefunction(self._on_approve_branch):
+                result = await self._on_approve_branch(branch_name)
+            else:
+                # Offload blocking pytest + git merge to worker thread so Discord heartbeat never stalls
+                result = await asyncio.to_thread(self._on_approve_branch, branch_name)
+                if asyncio.iscoroutine(result):
+                    result = await result
+        except Exception as exc:
+            return CommandResponse(ok=False, message=f"批准合併執行失敗：{type(exc).__name__}: {exc}")
         ok = bool(getattr(result, "ok", True))
         msg = str(getattr(result, "message", result))
         return CommandResponse(ok=ok, message=msg)
 
-    async def handle_reject_branch(self, user_id: int | str, branch_name: str) -> CommandResponse:
+    async def handle_reject_branch(
+        self,
+        user_id: int | str,
+        branch_name: str,
+        *,
+        nonce: str | None = None,
+    ) -> CommandResponse:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，禁止駁回操作。")
+        if nonce and nonce in self._approval_tickets:
+            ticket = self._approval_tickets[nonce]
+            if ticket.branch_name == branch_name.strip() and ticket.status == "pending":
+                ticket.status = "rejected"
         if self._on_reject_branch is not None:
             msg = await self._maybe_await(self._on_reject_branch(branch_name))
             return CommandResponse(ok=True, message=str(msg))
-        return CommandResponse(ok=True, message=f"已駁回分支 `{branch_name}`，系統維持原版本運行。")
+        return CommandResponse(ok=True, message=f"已駁回分支 `{branch_name}` 並作廢審批 nonce，系統維持原版本運行。")
 
 
 class PatchApprovalView(discord.ui.View):
-    """Discord UI interactive card with [批准合併並重啟] and [駁回] buttons."""
+    """Discord UI interactive card with single-use expiring nonce on [批准合併並重啟] and [駁回]."""
 
     def __init__(
         self,
         branch_name: str,
         controller: DiscordControlController,
-        timeout: float | None = None,
+        *,
+        ttl_sec: int = 900,
     ) -> None:
-        super().__init__(timeout=timeout)
+        super().__init__(timeout=float(ttl_sec))
         self.branch_name = branch_name
         self.controller = controller
+        self.ticket = controller.issue_approval_ticket(branch_name, ttl_sec=ttl_sec)
+        self.nonce = self.ticket.nonce
+
+    def _disable_all(self) -> None:
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.disabled = True
 
     @discord.ui.button(label="批准合併並重啟", style=discord.ButtonStyle.success)
     async def approve_button(self, interaction: discord.Interaction, _button: discord.ui.Button[Any]) -> None:
         await interaction.response.defer(ephemeral=False)
-        res = await self.controller.handle_approve_branch(interaction.user.id, self.branch_name)
+        res = await self.controller.handle_approve_branch(
+            interaction.user.id,
+            self.branch_name,
+            nonce=self.nonce,
+        )
+        if res.authorized:
+            self._disable_all()
         prefix = "✅" if res.ok else "❌"
         await interaction.followup.send(f"{prefix} {res.message}")
 
     @discord.ui.button(label="駁回", style=discord.ButtonStyle.danger)
     async def reject_button(self, interaction: discord.Interaction, _button: discord.ui.Button[Any]) -> None:
-        res = await self.controller.handle_reject_branch(interaction.user.id, self.branch_name)
+        res = await self.controller.handle_reject_branch(
+            interaction.user.id,
+            self.branch_name,
+            nonce=self.nonce,
+        )
+        if res.authorized:
+            self._disable_all()
         prefix = "🛑" if res.authorized else "⛔"
         await interaction.response.send_message(f"{prefix} {res.message}")
 
@@ -438,17 +550,20 @@ class DiscordControlBot(discord.Client):
         @self.tree.command(name="status", description="查詢權益、持倉、金絲雀進度與熔斷狀態", guild=self.guild_obj)
         async def cmd_status(interaction: discord.Interaction) -> None:
             res = await self.controller.handle_status(interaction.user.id)
-            await interaction.response.send_message(f"```json\n{res.message[:1900]}\n```")
+            prefix = "" if res.ok else "❌ "
+            await interaction.response.send_message(f"{prefix}```json\n{res.message[:1880]}\n```")
 
         @self.tree.command(name="pause", description="暫停新開倉（保留現有持倉出場保護）", guild=self.guild_obj)
         async def cmd_pause(interaction: discord.Interaction) -> None:
             res = await self.controller.handle_pause(interaction.user.id)
-            await interaction.response.send_message(res.message)
+            prefix = "⏸️ " if res.ok else "❌ "
+            await interaction.response.send_message(f"{prefix}{res.message}")
 
         @self.tree.command(name="kill", description="緊急全撤單、平倉並鎖死引擎至翌日 08:00 CST", guild=self.guild_obj)
         async def cmd_kill(interaction: discord.Interaction) -> None:
             res = await self.controller.handle_kill(interaction.user.id)
-            await interaction.response.send_message(res.message)
+            prefix = "🛑 " if res.ok else "❌ "
+            await interaction.response.send_message(f"{prefix}{res.message}")
 
         @self.tree.command(name="registry", description="列出最近實驗登記表狀態", guild=self.guild_obj)
         async def cmd_registry(interaction: discord.Interaction) -> None:
@@ -459,6 +574,49 @@ class DiscordControlBot(discord.Client):
         await self.tree.sync(guild=self.guild_obj)
 
 
+def build_runtime_discord_controller(
+    *,
+    admin_user_id: int | str,
+    repo_dir: Path | str = ".",
+    db_path: Path | str = "storage/state.db",
+    risk_limits_path: Path | str = "config/risk_limits.yaml",
+    registry_path: Path | str = "rsi_core/registry.json",
+    broker: Any | None = None,
+    notifier: DiscordWebhookNotifier | None = None,
+    control_mode: str | None = None,
+) -> DiscordControlController:
+    """
+    Build a fully wired DiscordControlController binding all 4 real callbacks
+    (on_status, on_pause, on_kill, on_approve_branch) with fail-closed EmergencyExecutor
+    and single-engine supervisor mode (`systemd` on GCP or `subprocess` on Windows).
+    """
+    from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
+    from ops.supervisor import EngineSupervisor
+    from trading.harness.correlation_guard import CorrelationGuard, CorrelationLimits
+
+    resolved_db = Path(db_path)
+    effective_notifier = notifier or DiscordWebhookNotifier.from_env()
+    effective_mode = (control_mode or os.environ.get("ENGINE_CONTROL_MODE", "subprocess")).strip()
+    guard = CorrelationGuard(CorrelationLimits.from_yaml(risk_limits_path), db_path=resolved_db)
+    effective_broker = broker if broker is not None else SandboxFsmBrokerAdapter(db_path=resolved_db)
+    executor = EmergencyExecutor(
+        broker=effective_broker,
+        correlation_guard=guard,
+        db_path=resolved_db,
+        notifier=effective_notifier,
+    )
+    supervisor = EngineSupervisor(repo_dir=Path(repo_dir), control_mode=effective_mode)
+
+    return DiscordControlController(
+        admin_user_id=admin_user_id,
+        on_status=lambda: executor.get_status(engine_running=supervisor.is_running()),
+        on_pause=lambda: executor.execute_pause("discord_pause"),
+        on_kill=lambda: executor.execute_kill("discord_kill"),
+        on_approve_branch=lambda br: supervisor.approve_merge_and_restart(br),
+        registry_path=registry_path,
+    )
+
+
 def main() -> None:
     import argparse
 
@@ -467,6 +625,8 @@ def main() -> None:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Discord 4-channel Webhook tester and interactive control Bot")
     parser.add_argument("--test-webhooks", action="store_true", help="Send connectivity test to configured webhooks")
+    parser.add_argument("--settings", default="config/settings.yaml")
+    parser.add_argument("--risk-limits", default="config/risk_limits.yaml")
     args = parser.parse_args()
 
     notifier = DiscordWebhookNotifier.from_env()
@@ -490,13 +650,16 @@ def main() -> None:
     if not token or not guild_id or not admin_id:
         raise SystemExit("Missing DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, or DISCORD_ADMIN_USER_ID in .env")
 
-    from ops.supervisor import EngineSupervisor
+    import yaml
 
-    supervisor = EngineSupervisor(repo_dir=Path("."))
-    controller = DiscordControlController(
+    s_raw = yaml.safe_load(Path(args.settings).read_text(encoding="utf-8"))
+    controller = build_runtime_discord_controller(
         admin_user_id=admin_id,
-        on_status=lambda: {"engine_running": supervisor.is_engine_running(), "status": "ok"},
-        on_approve_branch=lambda br: supervisor.approve_merge_and_restart(br),
+        repo_dir=Path("."),
+        db_path=s_raw["paths"]["state_db"],
+        risk_limits_path=args.risk_limits,
+        registry_path=s_raw["paths"]["registry_file"],
+        notifier=notifier,
     )
     bot = DiscordControlBot(controller=controller, guild_id=guild_id)
     bot.run(token)

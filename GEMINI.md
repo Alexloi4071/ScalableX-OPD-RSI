@@ -13,7 +13,7 @@
    * **階段三（穩定後遷移至 GCP 東京 Ubuntu）**：本地驗證穩定後，再原封不動遷移至 **GCP 東京機房（`asia-northeast1`）Ubuntu 24.04 LTS**（`e2-standard-2`，2 vCPU / 8 GB RAM / 100 GB Balanced SSD）進行 24/7 主網 L2 錄製與 `$1,000U` 影子盤試跑。
    * **90 天試用到期退路**：自第 1 天即建立 SQLite＋Parquet＋Git 私有庫一鍵備份腳本，確保 GCP `$300` 試用 90 天到期後可在 10 分鐘內遷移至平價 VPS。
 3. **市場優先順序與第二階段美股／IBKR 擴展邊界**：
-   * **第一階段**：**Binance USDS-M 永續合約**（24/7 開市、山寨幣盤口薄、有連環強平插針，能快速累積 40 筆金絲雀樣本轉動 OPD × RSI 雙迴圈）。
+   * **第一階段（R9 決策門 — 2026-12-25 正式拍板「選項 A」）**：使用者明確核准採用 **Binance USDS-M `1x` 逐倉永續合約**（`OPTION_A_USDS_M_PERPETUAL_1X_ISOLATED`，已鎖定於 `config/risk_limits.yaml` `product_authorization`）。同時正式留檔確認：**`1x` 逐倉永續不等於現貨**，須承受 1h–8h 動態資金費率、標記價偏差與清算機制風險；唯換取較現貨低 5 倍之 Maker/Taker 費率與真實連環強平盤口。**真錢放行硬閘門**：在完成 R10 運維落地、自錄 14 日主網真實 L2、新實驗（`EXP-02`+）通過盲測與四道加量門檻、並驗證 `$20U` 金絲雀（40 筆／10 日）之前，`live_capital_unlocked` 維持 `false`，嚴禁投入真錢。
    * **第二階段（美股／期權 IBKR 保留邊界）**：底層選用 `Nautilus Trader` 是為了不把 Binance 結構寫死在策略外殼與治理層中，但**絕不把「深掛單接插針」策略搬去美股**（主流美股做市商極厚，深掛單接到通常只會是財報暴雷等逆向選擇），日後僅複用 **OPD × RSI 治理外殼＋Nautilus 引擎** 搭配中低頻策略。已核對之 IBKR Non-Pro 規則留檔備查：美股 L1 數據 `$4.50/月`＋OPRA 期權 `$1.50/月`（月佣金滿 `$20` 免除）、實時訂閱上限 100 條、歷史回測不走 IBKR（改用 `yfinance` / Finnhub / Databento / Polygon）、Gateway 每日重啟需配合 IBC Docker。
 4. **控制面與自動化偏好**：
    * 採用 **Discord 私人伺服器**（4 頻道分類＋無狀態 Webhook 單向警報＋`discord.py` 互動指令與審批按鈕），不使用 Telegram。

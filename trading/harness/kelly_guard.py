@@ -12,6 +12,7 @@ Codex CLI 唯讀區域（Immutable Harness）。
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -46,12 +47,14 @@ class KellyLimits:
     kelly_max_order_pct: float = 0.08
     kelly_max_order_usdt: float = 80.0
     ratchet_scale_up_hour_cst: int = 3
+    default_hard_stop_pct: float = 0.025
 
     @classmethod
     def from_yaml(cls, path: Path | str = "config/risk_limits.yaml") -> "KellyLimits":
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         acct = raw["account"]
         ps = raw["position_sizing"]
+        rlb = raw.get("rollout_and_loss_budget", {})
         return cls(
             initial_equity_usdt=float(acct["initial_equity_usdt"]),
             canary_order_usdt=float(ps["canary_order_usdt"]),
@@ -61,6 +64,7 @@ class KellyLimits:
             kelly_max_order_pct=float(ps["kelly_max_order_pct"]),
             kelly_max_order_usdt=float(ps["kelly_max_order_usdt"]),
             ratchet_scale_up_hour_cst=int(ps["ratchet_scale_up_hour_cst"]),
+            default_hard_stop_pct=float(rlb.get("default_hard_stop_pct", 0.025)),
         )
 
 
@@ -79,6 +83,22 @@ class CanaryProgress:
 
 
 @dataclass(frozen=True)
+class KellyComputation:
+    """Dimensionless fractional Kelly breakdown for stop-loss bounded notional sizing."""
+
+    full_kelly_risk_fraction: float          # f_risk* = p - q / b (fraction of equity risked per trade)
+    full_kelly_notional_fraction: float      # f_notional* = f_risk* / L = p/L - q/W (notional / equity)
+    quarter_kelly_notional_fraction: float   # kelly_fraction * f_notional*
+    payoff_ratio_b: float                    # b = W / L = avg_win_r / avg_loss_r
+    avg_win_return_pct: float                # W > 0 (dimensionless net return per winning notional)
+    avg_loss_return_pct: float               # L in (0, 1] (dimensionless net loss per losing notional)
+    break_even_win_rate: float               # p_BE = L / (W + L)
+    raw_notional_usdt: float                 # equity * kelly_fraction * f_notional*
+    capped_notional_usdt: float              # final cap after canary / 8% / $80 ceiling
+    canary_unlocked: bool
+
+
+@dataclass(frozen=True)
 class KellyUpdateDecision:
     allowed: bool
     previous_cap_usdt: float
@@ -88,39 +108,168 @@ class KellyUpdateDecision:
     canary_unlocked: bool
 
 
+def compute_kelly_from_returns(
+    *,
+    equity_usdt: float,
+    win_rate: float,
+    avg_win_return_pct: float,
+    avg_loss_return_pct: float,
+    canary: CanaryProgress,
+    limits: KellyLimits,
+) -> KellyComputation:
+    """
+    Dimensionally-correct Kelly sizing for finite stop-loss positions:
+      Let W = avg_win_return_pct > 0, L = avg_loss_return_pct in (0, 1], b = W / L, q = 1 - p.
+      Log-wealth growth: g(f_notional) = p * ln(1 + f_notional * W) + q * ln(1 - f_notional * L).
+      Optimal notional fraction of equity:
+          f_notional* = p / L - q / W = (p - q / b) / L = f_risk* / L.
+      - Before canary unlock: hard-capped at min(canary_order_usdt, equity_usdt).
+      - After canary unlock: if edge <= 0 (f_notional* <= 0) or invalid/non-finite inputs -> $0.00 (fail-closed).
+        Otherwise equity * kelly_fraction * f_notional*, capped at min($80, equity * 8%).
+    """
+    unlocked = canary.is_unlocked(limits)
+    if not math.isfinite(equity_usdt) or equity_usdt <= 0.0:
+        return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, unlocked)
+
+    if not unlocked:
+        canary_cap = round(min(limits.canary_order_usdt, equity_usdt), 4)
+        return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, canary_cap, canary_cap, False)
+
+    if not (
+        math.isfinite(win_rate)
+        and math.isfinite(avg_win_return_pct)
+        and math.isfinite(avg_loss_return_pct)
+        and 0.0 < win_rate < 1.0
+        and avg_win_return_pct > 0.0
+        and 0.0 < avg_loss_return_pct <= 1.0
+    ):
+        return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, True)
+
+    W = float(avg_win_return_pct)
+    L = float(avg_loss_return_pct)
+    p = float(win_rate)
+    q = 1.0 - p
+    b = W / L
+    break_even = L / (W + L)
+    f_risk = p - (q / b)
+    f_notional = (p / L) - (q / W)  # Identical to f_risk / L
+
+    if f_notional <= 0.0 or not math.isfinite(f_notional):
+        return KellyComputation(
+            full_kelly_risk_fraction=f_risk,
+            full_kelly_notional_fraction=f_notional,
+            quarter_kelly_notional_fraction=0.0,
+            payoff_ratio_b=b,
+            avg_win_return_pct=W,
+            avg_loss_return_pct=L,
+            break_even_win_rate=break_even,
+            raw_notional_usdt=0.0,
+            capped_notional_usdt=0.0,
+            canary_unlocked=True,
+        )
+
+    frac_notional = limits.kelly_fraction * f_notional
+    raw_notional = equity_usdt * frac_notional
+    hard_cap = min(limits.kelly_max_order_usdt, equity_usdt * limits.kelly_max_order_pct)
+    capped = round(max(0.0, min(raw_notional, hard_cap)), 4)
+    return KellyComputation(
+        full_kelly_risk_fraction=f_risk,
+        full_kelly_notional_fraction=f_notional,
+        quarter_kelly_notional_fraction=frac_notional,
+        payoff_ratio_b=b,
+        avg_win_return_pct=W,
+        avg_loss_return_pct=L,
+        break_even_win_rate=break_even,
+        raw_notional_usdt=raw_notional,
+        capped_notional_usdt=capped,
+        canary_unlocked=True,
+    )
+
+
+def compute_kelly_from_r_multiples(
+    *,
+    equity_usdt: float,
+    win_rate: float,
+    avg_win_r: float,
+    avg_loss_r: float,
+    risk_pct_per_r: float,
+    canary: CanaryProgress,
+    limits: KellyLimits,
+) -> KellyComputation:
+    """
+    Dimensionless R-multiple Kelly sizing (100% invariant to historical USDT order sizes):
+      W = avg_win_r * risk_pct_per_r, L = avg_loss_r * risk_pct_per_r.
+    """
+    if not (
+        math.isfinite(avg_win_r)
+        and math.isfinite(avg_loss_r)
+        and math.isfinite(risk_pct_per_r)
+        and avg_win_r > 0.0
+        and avg_loss_r > 0.0
+        and 0.0 < risk_pct_per_r <= 1.0
+    ):
+        return compute_kelly_from_returns(
+            equity_usdt=equity_usdt,
+            win_rate=win_rate,
+            avg_win_return_pct=0.0,
+            avg_loss_return_pct=0.0,
+            canary=canary,
+            limits=limits,
+        )
+    return compute_kelly_from_returns(
+        equity_usdt=equity_usdt,
+        win_rate=win_rate,
+        avg_win_return_pct=avg_win_r * risk_pct_per_r,
+        avg_loss_return_pct=avg_loss_r * risk_pct_per_r,
+        canary=canary,
+        limits=limits,
+    )
+
+
 def compute_quarter_kelly_cap_usdt(
     equity_usdt: float,
     win_rate: float,
-    avg_win_usdt: float,
-    avg_loss_usdt: float,
-    canary: CanaryProgress,
-    limits: KellyLimits,
+    avg_win_return_pct: float | None = None,
+    avg_loss_return_pct: float | None = None,
+    canary: CanaryProgress | None = None,
+    limits: KellyLimits | None = None,
+    *,
+    avg_win_r: float | None = None,
+    avg_loss_r: float | None = None,
+    risk_pct_per_r: float | None = None,
 ) -> float:
     """
-    Deterministically compute target single-order notional cap (USDT).
-    - Before canary unlock: hard-capped at canary_order_usdt ($20.0).
-    - After canary unlock: 1/4 Kelly * equity, bounded to [canary_order_usdt, min($80, equity * 8%)]
-      when positive edge exists, or scaled down when edge <= 0.
+    Deterministically compute target single-order notional cap (USDT) using dimensionless
+    returns (avg_win_return_pct, avg_loss_return_pct) or R-multiples (avg_win_r, avg_loss_r, risk_pct_per_r).
     """
-    if equity_usdt <= 0.0:
-        return 0.0
+    lim = limits or KellyLimits()
+    can = canary or CanaryProgress(completed_trades=0, distinct_trade_days=0, four_gates_passed=False)
 
-    if not canary.is_unlocked(limits):
-        return min(limits.canary_order_usdt, equity_usdt)
+    if avg_win_r is not None or avg_loss_r is not None:
+        if avg_win_r is None or avg_loss_r is None:
+            return 0.0 if can.is_unlocked(lim) else round(min(lim.canary_order_usdt, max(0.0, equity_usdt)), 4)
+        r_pct = lim.default_hard_stop_pct if risk_pct_per_r is None else risk_pct_per_r
+        return compute_kelly_from_r_multiples(
+            equity_usdt=equity_usdt,
+            win_rate=win_rate,
+            avg_win_r=avg_win_r,
+            avg_loss_r=avg_loss_r,
+            risk_pct_per_r=r_pct,
+            canary=can,
+            limits=lim,
+        ).capped_notional_usdt
 
-    if avg_loss_usdt <= 0.0 or avg_win_usdt <= 0.0 or not (0.0 < win_rate < 1.0):
-        return min(limits.canary_order_usdt, equity_usdt)
+    if avg_win_return_pct is None or avg_loss_return_pct is None:
+        return 0.0 if can.is_unlocked(lim) else round(min(lim.canary_order_usdt, max(0.0, equity_usdt)), 4)
 
-    payoff_ratio = avg_win_usdt / avg_loss_usdt  # b = avg_win / avg_loss
-    q = 1.0 - win_rate
-    full_kelly = (win_rate * payoff_ratio - q) / payoff_ratio
-    if full_kelly <= 0.0:
-        # Negative or zero edge -> shrink back to canary floor
-        return min(limits.canary_order_usdt, equity_usdt)
-
-    raw_notional = equity_usdt * limits.kelly_fraction * full_kelly
-    hard_cap = min(limits.kelly_max_order_usdt, equity_usdt * limits.kelly_max_order_pct)
-    return round(max(0.0, min(raw_notional, hard_cap)), 4)
+    return compute_kelly_from_returns(
+        equity_usdt=equity_usdt,
+        win_rate=win_rate,
+        avg_win_return_pct=avg_win_return_pct,
+        avg_loss_return_pct=avg_loss_return_pct,
+        canary=can,
+        limits=lim,
+    ).capped_notional_usdt
 
 
 def is_scale_up_window_cst(now_utc: datetime, limits: KellyLimits) -> bool:
@@ -156,7 +305,7 @@ class KellyGuard:
         assert self.db_path is not None
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
     def _init_db(self) -> None:
@@ -211,6 +360,16 @@ class KellyGuard:
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
 
+        if not (math.isfinite(proposed_cap_usdt) and math.isfinite(equity_usdt)):
+            return KellyUpdateDecision(
+                allowed=False,
+                previous_cap_usdt=self.current_cap_usdt,
+                proposed_cap_usdt=0.0,
+                effective_cap_usdt=self.current_cap_usdt,
+                reason="non_finite_proposed_cap_or_equity_fail_closed",
+                canary_unlocked=canary.is_unlocked(self.limits),
+            )
+
         prev_cap = self.current_cap_usdt
         unlocked = canary.is_unlocked(self.limits)
 
@@ -264,27 +423,38 @@ class KellyGuard:
         self,
         equity_usdt: float,
         win_rate: float,
-        avg_win_usdt: float,
-        avg_loss_usdt: float,
-        canary: CanaryProgress,
-        now_utc: datetime,
+        avg_win_return_pct: float | None = None,
+        avg_loss_return_pct: float | None = None,
+        canary: CanaryProgress | None = None,
+        now_utc: datetime | None = None,
+        *,
+        avg_win_r: float | None = None,
+        avg_loss_r: float | None = None,
+        risk_pct_per_r: float | None = None,
     ) -> KellyUpdateDecision:
+        can = canary or CanaryProgress(completed_trades=0, distinct_trade_days=0, four_gates_passed=False)
+        ts_utc = now_utc or datetime.now(timezone.utc)
         target = compute_quarter_kelly_cap_usdt(
             equity_usdt=equity_usdt,
             win_rate=win_rate,
-            avg_win_usdt=avg_win_usdt,
-            avg_loss_usdt=avg_loss_usdt,
-            canary=canary,
+            avg_win_return_pct=avg_win_return_pct,
+            avg_loss_return_pct=avg_loss_return_pct,
+            canary=can,
             limits=self.limits,
+            avg_win_r=avg_win_r,
+            avg_loss_r=avg_loss_r,
+            risk_pct_per_r=risk_pct_per_r,
         )
         return self.update_cap(
             proposed_cap_usdt=target,
             equity_usdt=equity_usdt,
-            now_utc=now_utc,
-            canary=canary,
+            now_utc=ts_utc,
+            canary=can,
         )
 
     def check_order_notional(self, requested_notional_usdt: float) -> tuple[bool, str]:
+        if not math.isfinite(requested_notional_usdt) or not math.isfinite(self.current_cap_usdt):
+            return False, "non_finite_order_notional_fail_closed"
         if requested_notional_usdt <= 0.0:
             return False, "non_positive_order_notional"
         if requested_notional_usdt > self.current_cap_usdt + 1e-9:

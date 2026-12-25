@@ -7,12 +7,25 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/ScalableX-OPD-RSI
-EnvironmentFile=/home/ubuntu/ScalableX-OPD-RSI/.env
+# Least privilege: prefer per-service .env.scheduler (chmod 600); falls back to .env if split file absent
+EnvironmentFile=-/home/ubuntu/ScalableX-OPD-RSI/.env.scheduler
+EnvironmentFile=-/home/ubuntu/ScalableX-OPD-RSI/.env
 ExecStart=/home/ubuntu/ScalableX-OPD-RSI/.venv/bin/python -m ops.scheduler
 Restart=always
 RestartSec=10
 StandardOutput=append:/home/ubuntu/ScalableX-OPD-RSI/storage/logs/scheduler.log
 StandardError=append:/home/ubuntu/ScalableX-OPD-RSI/storage/logs/scheduler.err.log
+
+# systemd Security Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+ReadWritePaths=/home/ubuntu/ScalableX-OPD-RSI/storage /home/ubuntu/ScalableX-OPD-RSI/rsi_core
 
 [Install]
 WantedBy=multi-user.target

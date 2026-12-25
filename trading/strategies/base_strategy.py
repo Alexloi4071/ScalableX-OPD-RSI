@@ -105,6 +105,8 @@ class RecoveryReport:
     elapsed_ms: float
     recovered_positions: list[ManagedPosition]
     immediately_expired_ttl_ids: list[str]
+    expired_resting_ids: list[str] = ()  # type: ignore[assignment]
+    stuck_recovery_ids: list[str] = ()   # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,12 @@ class PositionStateMachineStore:
     """
     Persistent FSM store backed by SQLite WAL (`positions` & `reconcile_logs`).
     Shared 100% identically between backtest, sandbox shadow paper, and live execution.
+    R4 Hardening:
+      - PRAGMA synchronous=FULL for crash durability.
+      - DB write executes BEFORE in-memory mutation (prevents memory/disk divergence).
+      - Duplicate rollout_id rejected on create_placing (no silent overwrite).
+      - Stuck-state recovery helper unblocks CANCELING/ERROR_RETRY/PLACING/expired RESTING
+        against exchange truth.
     """
 
     def __init__(self, db_path: Path | str) -> None:
@@ -129,34 +137,60 @@ class PositionStateMachineStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
-    def _upsert_position(self, pos: ManagedPosition) -> None:
+    def _insert_new_position(self, pos: ManagedPosition) -> None:
+        with self._connect() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO positions (
+                        rollout_id, symbol, state, side, entry_price, qty, notional_usdt,
+                        tp_price, sl_price, opened_ts_utc, ttl_deadline_utc,
+                        strategy_version, harness_hash, memory_hash, updated_ts_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        pos.rollout_id,
+                        pos.symbol,
+                        pos.state.value,
+                        pos.side,
+                        pos.entry_price,
+                        pos.qty,
+                        pos.notional_usdt,
+                        pos.tp_price,
+                        pos.sl_price,
+                        pos.opened_ts_utc.astimezone(timezone.utc).isoformat() if pos.opened_ts_utc else None,
+                        pos.ttl_deadline_utc.astimezone(timezone.utc).isoformat() if pos.ttl_deadline_utc else None,
+                        pos.strategy_version,
+                        pos.harness_hash,
+                        pos.memory_hash,
+                        pos.updated_ts_utc.astimezone(timezone.utc).isoformat(),
+                    ),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(f"Duplicate rollout_id={pos.rollout_id!r} already exists in positions table") from exc
+
+    def _update_position(self, pos: ManagedPosition) -> None:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO positions (
-                    rollout_id, symbol, state, side, entry_price, qty, notional_usdt,
-                    tp_price, sl_price, opened_ts_utc, ttl_deadline_utc,
-                    strategy_version, harness_hash, memory_hash, updated_ts_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(rollout_id) DO UPDATE SET
-                    state = excluded.state,
-                    entry_price = excluded.entry_price,
-                    qty = excluded.qty,
-                    notional_usdt = excluded.notional_usdt,
-                    tp_price = excluded.tp_price,
-                    sl_price = excluded.sl_price,
-                    opened_ts_utc = excluded.opened_ts_utc,
-                    ttl_deadline_utc = excluded.ttl_deadline_utc,
-                    updated_ts_utc = excluded.updated_ts_utc
+                UPDATE positions SET
+                    state = ?,
+                    entry_price = ?,
+                    qty = ?,
+                    notional_usdt = ?,
+                    tp_price = ?,
+                    sl_price = ?,
+                    opened_ts_utc = ?,
+                    ttl_deadline_utc = ?,
+                    updated_ts_utc = ?
+                WHERE rollout_id = ?
                 """,
                 (
-                    pos.rollout_id,
-                    pos.symbol,
                     pos.state.value,
-                    pos.side,
                     pos.entry_price,
                     pos.qty,
                     pos.notional_usdt,
@@ -164,10 +198,8 @@ class PositionStateMachineStore:
                     pos.sl_price,
                     pos.opened_ts_utc.astimezone(timezone.utc).isoformat() if pos.opened_ts_utc else None,
                     pos.ttl_deadline_utc.astimezone(timezone.utc).isoformat() if pos.ttl_deadline_utc else None,
-                    pos.strategy_version,
-                    pos.harness_hash,
-                    pos.memory_hash,
                     pos.updated_ts_utc.astimezone(timezone.utc).isoformat(),
+                    pos.rollout_id,
                 ),
             )
             conn.commit()
@@ -188,8 +220,12 @@ class PositionStateMachineStore:
         memory_hash: str,
         now_utc: datetime,
     ) -> ManagedPosition:
+        if rollout_id in self._positions:
+            raise ValueError(f"Duplicate rollout_id={rollout_id!r} already exists in FSM store")
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
+        if ttl_deadline_utc.tzinfo is None:
+            ttl_deadline_utc = ttl_deadline_utc.replace(tzinfo=timezone.utc)
         pos = ManagedPosition(
             rollout_id=rollout_id,
             symbol=symbol.upper().strip(),
@@ -207,8 +243,9 @@ class PositionStateMachineStore:
             memory_hash=memory_hash,
             updated_ts_utc=now_utc,
         )
+        # DB-first write so memory never diverges from WAL on write failure
+        self._insert_new_position(pos)
         self._positions[rollout_id] = pos
-        self._upsert_position(pos)
         return pos
 
     def transition(
@@ -224,30 +261,76 @@ class PositionStateMachineStore:
     ) -> ManagedPosition:
         if rollout_id not in self._positions:
             raise KeyError(f"Unknown rollout_id={rollout_id!r}")
-        pos = self._positions[rollout_id]
-        if target_state not in ALLOWED_TRANSITIONS[pos.state]:
+        cur = self._positions[rollout_id]
+        if target_state not in ALLOWED_TRANSITIONS[cur.state]:
             raise ValueError(
-                f"Illegal FSM transition for {rollout_id}: {pos.state.value} -> {target_state.value}"
+                f"Illegal FSM transition for {rollout_id}: {cur.state.value} -> {target_state.value}"
             )
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
 
-        pos.state = target_state
-        if entry_price is not None:
-            pos.entry_price = entry_price
-        if qty is not None:
-            pos.qty = qty
-        if pos.entry_price is not None and pos.qty is not None:
-            pos.notional_usdt = pos.entry_price * pos.qty
+        new_entry = entry_price if entry_price is not None else cur.entry_price
+        new_qty = qty if qty is not None else cur.qty
+        new_notional = (new_entry * new_qty) if (new_entry is not None and new_qty is not None) else cur.notional_usdt
+        new_opened = cur.opened_ts_utc
         if opened_ts_utc is not None:
-            pos.opened_ts_utc = opened_ts_utc if opened_ts_utc.tzinfo else opened_ts_utc.replace(tzinfo=timezone.utc)
+            new_opened = opened_ts_utc if opened_ts_utc.tzinfo else opened_ts_utc.replace(tzinfo=timezone.utc)
+        new_ttl = cur.ttl_deadline_utc
         if ttl_deadline_utc is not None:
-            pos.ttl_deadline_utc = (
-                ttl_deadline_utc if ttl_deadline_utc.tzinfo else ttl_deadline_utc.replace(tzinfo=timezone.utc)
-            )
-        pos.updated_ts_utc = now_utc
-        self._upsert_position(pos)
-        return pos
+            new_ttl = ttl_deadline_utc if ttl_deadline_utc.tzinfo else ttl_deadline_utc.replace(tzinfo=timezone.utc)
+
+        candidate = ManagedPosition(
+            rollout_id=cur.rollout_id,
+            symbol=cur.symbol,
+            state=target_state,
+            side=cur.side,
+            entry_price=new_entry,
+            qty=new_qty,
+            notional_usdt=new_notional,
+            tp_price=cur.tp_price,
+            sl_price=cur.sl_price,
+            opened_ts_utc=new_opened,
+            ttl_deadline_utc=new_ttl,
+            strategy_version=cur.strategy_version,
+            harness_hash=cur.harness_hash,
+            memory_hash=cur.memory_hash,
+            updated_ts_utc=now_utc,
+        )
+        # DB-first write so failed persistence never mutates in-memory FSM state
+        self._update_position(candidate)
+        self._positions[rollout_id] = candidate
+        return candidate
+
+    def update_filled_qty(self, rollout_id: str, new_qty: float, now_utc: datetime) -> ManagedPosition:
+        """Persist incremental partial fill qty update while already IN_POSITION."""
+        if rollout_id not in self._positions:
+            raise KeyError(f"Unknown rollout_id={rollout_id!r}")
+        cur = self._positions[rollout_id]
+        if cur.state != PositionState.IN_POSITION:
+            raise ValueError(f"update_filled_qty requires IN_POSITION, got {cur.state.value}")
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        new_notional = (cur.entry_price * new_qty) if cur.entry_price is not None else cur.notional_usdt
+        candidate = ManagedPosition(
+            rollout_id=cur.rollout_id,
+            symbol=cur.symbol,
+            state=cur.state,
+            side=cur.side,
+            entry_price=cur.entry_price,
+            qty=new_qty,
+            notional_usdt=new_notional,
+            tp_price=cur.tp_price,
+            sl_price=cur.sl_price,
+            opened_ts_utc=cur.opened_ts_utc,
+            ttl_deadline_utc=cur.ttl_deadline_utc,
+            strategy_version=cur.strategy_version,
+            harness_hash=cur.harness_hash,
+            memory_hash=cur.memory_hash,
+            updated_ts_utc=now_utc,
+        )
+        self._update_position(candidate)
+        self._positions[rollout_id] = candidate
+        return candidate
 
     def get(self, rollout_id: str) -> ManagedPosition | None:
         return self._positions.get(rollout_id)
@@ -287,7 +370,8 @@ class PositionStateMachineStore:
     def recover_open_positions(self, now_utc: datetime | None = None) -> RecoveryReport:
         """
         Crash / restart recovery (must complete well within 3 seconds):
-        Reloads all non-CLOSED/non-IDLE rows from SQLite WAL and flags any positions whose TTL already expired.
+        Reads SQLite WAL into a fresh map BEFORE swapping memory (atomic swap),
+        and explicitly flags expired TTLs, expired resting orders, and stuck states.
         """
         t0 = time.perf_counter()
         ref_now = now_utc or datetime.now(timezone.utc)
@@ -300,9 +384,11 @@ class PositionStateMachineStore:
                 "SELECT * FROM positions WHERE state NOT IN ('IDLE', 'CLOSED') ORDER BY updated_ts_utc ASC"
             ).fetchall()
 
+        new_map: dict[str, ManagedPosition] = {}
         recovered: list[ManagedPosition] = []
-        expired_ids: list[str] = []
-        self._positions.clear()
+        expired_ttl_ids: list[str] = []
+        expired_resting_ids: list[str] = []
+        stuck_ids: list[str] = []
 
         for row in rows:
             opened = datetime.fromisoformat(row["opened_ts_utc"]) if row["opened_ts_utc"] else None
@@ -325,18 +411,92 @@ class PositionStateMachineStore:
                 memory_hash=str(row["memory_hash"]),
                 updated_ts_utc=updated,
             )
-            self._positions[pos.rollout_id] = pos
+            new_map[pos.rollout_id] = pos
             recovered.append(pos)
             if pos.state == PositionState.IN_POSITION and pos.ttl_deadline_utc is not None:
                 if OrderGuard.is_ttl_expired(pos.ttl_deadline_utc, ref_now):
-                    expired_ids.append(pos.rollout_id)
+                    expired_ttl_ids.append(pos.rollout_id)
+            elif pos.state == PositionState.RESTING and pos.ttl_deadline_utc is not None:
+                if OrderGuard.is_ttl_expired(pos.ttl_deadline_utc, ref_now):
+                    expired_resting_ids.append(pos.rollout_id)
+            elif pos.state in (
+                PositionState.PLACING,
+                PositionState.CANCELING,
+                PositionState.ERROR_RETRY,
+                PositionState.CLOSING,
+            ):
+                stuck_ids.append(pos.rollout_id)
+
+        # Swap in-memory store ONLY after DB read succeeded completely
+        self._positions = new_map
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return RecoveryReport(
             elapsed_ms=elapsed_ms,
             recovered_positions=recovered,
-            immediately_expired_ttl_ids=expired_ids,
+            immediately_expired_ttl_ids=expired_ttl_ids,
+            expired_resting_ids=expired_resting_ids,
+            stuck_recovery_ids=stuck_ids,
         )
+
+    def resolve_recovered_stuck_states(
+        self,
+        remote_qty_by_symbol: Mapping[str, float],
+        now_utc: datetime | None = None,
+        qty_tol: float = 1e-6,
+    ) -> dict[str, list[str]]:
+        """
+        Reconcile stuck transient states (PLACING, CANCELING, ERROR_RETRY, expired RESTING, CLOSING)
+        against broker/exchange position truth so symbols are never permanently bricked after crash.
+        """
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        remote = {k.upper(): float(v) for k, v in remote_qty_by_symbol.items() if abs(float(v)) > qty_tol}
+
+        released_to_idle: list[str] = []
+        recovered_to_in_position: list[str] = []
+        needs_exit_finalization: list[str] = []
+
+        for pos in list(self.open_positions()):
+            rem_qty = remote.get(pos.symbol, 0.0)
+            if pos.state in (PositionState.PLACING, PositionState.CANCELING, PositionState.ERROR_RETRY):
+                if rem_qty > qty_tol:
+                    self.transition(
+                        pos.rollout_id,
+                        PositionState.IN_POSITION,
+                        ref_now,
+                        qty=rem_qty,
+                        opened_ts_utc=pos.opened_ts_utc or ref_now,
+                    )
+                    recovered_to_in_position.append(pos.rollout_id)
+                else:
+                    self.transition(pos.rollout_id, PositionState.IDLE, ref_now)
+                    released_to_idle.append(pos.rollout_id)
+            elif pos.state == PositionState.RESTING:
+                expired = pos.ttl_deadline_utc is not None and OrderGuard.is_ttl_expired(pos.ttl_deadline_utc, ref_now)
+                if rem_qty > qty_tol:
+                    self.transition(
+                        pos.rollout_id,
+                        PositionState.IN_POSITION,
+                        ref_now,
+                        qty=rem_qty,
+                        opened_ts_utc=pos.opened_ts_utc or ref_now,
+                    )
+                    recovered_to_in_position.append(pos.rollout_id)
+                elif expired:
+                    self.transition(pos.rollout_id, PositionState.CANCELING, ref_now)
+                    self.transition(pos.rollout_id, PositionState.IDLE, ref_now)
+                    released_to_idle.append(pos.rollout_id)
+            elif pos.state == PositionState.CLOSING:
+                if rem_qty <= qty_tol:
+                    needs_exit_finalization.append(pos.rollout_id)
+
+        return {
+            "released_to_idle": released_to_idle,
+            "recovered_to_in_position": recovered_to_in_position,
+            "needs_exit_finalization": needs_exit_finalization,
+        }
 
     def reconcile_positions(
         self,
@@ -389,7 +549,7 @@ class StrategyExecutionCoordinator:
     """
     Unified harness-enforced coordinator shared by backtest, sandbox shadow paper, and live strategies.
     Every entry MUST pass OrderGuard; every state transition persists via PositionStateMachineStore;
-    every exit MUST settle through RolloutLogger.
+    every exit MUST settle atomically through RolloutLogger BEFORE transitioning to CLOSED.
     """
 
     def __init__(
@@ -412,6 +572,9 @@ class StrategyExecutionCoordinator:
         intent: EntryOrderIntent,
         equity_usdt: float,
         now_utc: datetime,
+        *,
+        exchange_leverage: int | None = None,
+        exchange_margin_type: str | None = None,
     ) -> tuple[OrderApproval, ManagedPosition | None]:
         active = self.fsm_store.active_positions_notional()
         approval = self.order_guard.validate_entry(
@@ -423,7 +586,22 @@ class StrategyExecutionCoordinator:
         if not approval.approved:
             return approval, None
 
-        assert approval.hard_stop_price is not None and approval.ttl_deadline_utc is not None
+        assert (
+            approval.hard_stop_price is not None
+            and approval.ttl_deadline_utc is not None
+            and approval.approval_token is not None
+        )
+        consumed, consume_reason = self.order_guard.consume_approval(
+            approval.approval_token,
+            intent,
+            now_utc,
+            exchange_leverage=exchange_leverage,
+            exchange_margin_type=exchange_margin_type,
+        )
+        if not consumed:
+            self.order_guard.release_reservation(approval.approval_token)
+            return OrderApproval(approved=False, reason=consume_reason), None
+
         pos = self.fsm_store.create_placing(
             rollout_id=rollout_id,
             symbol=intent.symbol,
@@ -451,18 +629,30 @@ class StrategyExecutionCoordinator:
         fallback_funding_rate: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> RolloutRecord:
+        """
+        Atomic exit settlement (R4 P0 #17):
+          1. Only IN_POSITION or CLOSING may finalize exit (rejects ERROR_RETRY fake settlement).
+          2. Transition IN_POSITION -> CLOSING first (persisted to WAL).
+          3. Write RolloutRecord via RolloutLogger BEFORE transitioning to CLOSED.
+             If log_rollout fails, position stays in CLOSING so it can be retried cleanly.
+          4. Only after log_rollout succeeds, transition CLOSING -> CLOSED.
+        """
         if exit_reason not in VALID_EXIT_REASONS:
             raise ValueError(f"Invalid exit_reason={exit_reason!r}")
         pos = self.fsm_store.get(rollout_id)
         if pos is None:
             raise KeyError(f"Unknown rollout_id={rollout_id!r}")
+        if pos.state not in (PositionState.IN_POSITION, PositionState.CLOSING):
+            raise ValueError(
+                f"Cannot finalize_exit for {rollout_id} from state={pos.state.value} "
+                "(only IN_POSITION or CLOSING may settle)"
+            )
         if pos.state == PositionState.IN_POSITION:
-            self.fsm_store.transition(rollout_id, PositionState.CLOSING, exit_ts_utc)
-        self.fsm_store.transition(rollout_id, PositionState.CLOSED, exit_ts_utc)
+            pos = self.fsm_store.transition(rollout_id, PositionState.CLOSING, exit_ts_utc)
 
         assert pos.entry_price is not None and pos.qty is not None
         opened = pos.opened_ts_utc or pos.updated_ts_utc
-        return self.rollout_logger.log_rollout(
+        rec = self.rollout_logger.log_rollout(
             rollout_id=rollout_id,
             symbol=pos.symbol,
             side=pos.side,
@@ -479,6 +669,8 @@ class StrategyExecutionCoordinator:
             fallback_funding_rate=fallback_funding_rate,
             metadata=metadata,
         )
+        self.fsm_store.transition(rollout_id, PositionState.CLOSED, exit_ts_utc)
+        return rec
 
 
 class NautilusBaseStrategy(Strategy):

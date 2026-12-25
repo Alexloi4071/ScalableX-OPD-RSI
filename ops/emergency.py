@@ -1,0 +1,343 @@
+"""
+統一緊急處置執行器 (ops/emergency.py) — R1 Fail-Closed 核心
+
+確保系統中全部 5 條緊急路徑（/kill、/pause、Watchdog、日虧熔斷、BTC 急跌）
+全部接通真實撤單／平倉／狀態持久化與紅燈失敗警報，絕不允許假成功（Fail-Open）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from ops.notifier_discord import DiscordWebhookNotifier
+from trading.harness.correlation_guard import CorrelationGuard
+from trading.strategies.base_strategy import (
+    PositionState,
+    PositionStateMachineStore,
+    StrategyExecutionCoordinator,
+)
+
+
+@runtime_checkable
+class EmergencyBrokerProtocol(Protocol):
+    """Minimal broker/exchange contract required by R1 emergency paths."""
+
+    def cancel_all_orders(self, reason: str = "") -> list[str]: ...
+
+    def flatten_all_positions(self, reason: str = "") -> list[str]: ...
+
+    def get_open_order_count(self) -> int: ...
+
+    def get_open_position_count(self) -> int: ...
+
+
+@dataclass(frozen=True)
+class EmergencyActionResult:
+    ok: bool
+    action: str
+    reason: str
+    canceled_count: int = 0
+    flattened_count: int = 0
+    remaining_orders: int = 0
+    remaining_positions: int = 0
+    errors: tuple[str, ...] = ()
+    message: str = ""
+
+
+class SandboxFsmBrokerAdapter:
+    """
+    Concrete broker adapter backed by SQLite WAL PositionStateMachineStore (+ optional coordinator).
+    Used in Shadow Paper mode and by out-of-process control plane commands (/kill, watchdog).
+    """
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        fsm_store: PositionStateMachineStore | None = None,
+        coordinator: StrategyExecutionCoordinator | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.fsm_store = fsm_store or PositionStateMachineStore(self.db_path)
+        self.coordinator = coordinator
+
+    def _reload_if_detached(self) -> None:
+        # Always synchronize with latest SQLite WAL rows before counting/cancelling
+        self.fsm_store.recover_open_positions(datetime.now(timezone.utc))
+
+    def cancel_all_orders(self, reason: str = "") -> list[str]:
+        self._reload_if_detached()
+        now = datetime.now(timezone.utc)
+        canceled: list[str] = []
+        for pos in list(self.fsm_store.open_positions()):
+            if pos.state in (PositionState.PLACING, PositionState.RESTING, PositionState.ERROR_RETRY):
+                if pos.state in (PositionState.PLACING, PositionState.RESTING):
+                    self.fsm_store.transition(pos.rollout_id, PositionState.CANCELING, now)
+                self.fsm_store.transition(pos.rollout_id, PositionState.IDLE, now)
+                canceled.append(pos.rollout_id)
+            elif pos.state == PositionState.CANCELING:
+                self.fsm_store.transition(pos.rollout_id, PositionState.IDLE, now)
+                canceled.append(pos.rollout_id)
+        return canceled
+
+    def flatten_all_positions(self, reason: str = "") -> list[str]:
+        self._reload_if_detached()
+        now = datetime.now(timezone.utc)
+        flattened: list[str] = []
+        for pos in list(self.fsm_store.open_positions()):
+            if pos.state in (PositionState.IN_POSITION, PositionState.CLOSING):
+                if self.coordinator is not None and pos.entry_price is not None:
+                    self.coordinator.finalize_exit(
+                        rollout_id=pos.rollout_id,
+                        exit_price=pos.entry_price,
+                        exit_ts_utc=now,
+                        exit_reason="KILL_SWITCH",
+                        fee_usdt=0.0,
+                        metadata={"emergency_reason": reason},
+                    )
+                else:
+                    if pos.state == PositionState.IN_POSITION:
+                        self.fsm_store.transition(pos.rollout_id, PositionState.CLOSING, now)
+                    self.fsm_store.transition(pos.rollout_id, PositionState.CLOSED, now)
+                flattened.append(pos.symbol)
+        return flattened
+
+    def get_open_order_count(self) -> int:
+        self._reload_if_detached()
+        return sum(
+            1
+            for pos in self.fsm_store.open_positions()
+            if pos.state in (PositionState.PLACING, PositionState.RESTING, PositionState.CANCELING, PositionState.ERROR_RETRY)
+        )
+
+    def get_open_position_count(self) -> int:
+        self._reload_if_detached()
+        return sum(
+            1
+            for pos in self.fsm_store.open_positions()
+            if pos.state in (PositionState.IN_POSITION, PositionState.CLOSING)
+        )
+
+
+class EmergencyExecutor:
+    """
+    Fail-closed unified executor for /pause, /kill, Watchdog, daily-loss kill switch, and BTC crash cancel.
+    Every failure returns ok=False and dispatches a critical red-light alert to Discord #alerts.
+    """
+
+    def __init__(
+        self,
+        *,
+        broker: EmergencyBrokerProtocol,
+        correlation_guard: CorrelationGuard,
+        db_path: Path | str,
+        notifier: DiscordWebhookNotifier | None = None,
+    ) -> None:
+        if broker is None:
+            raise ValueError("EmergencyExecutor requires a non-None broker")
+        self.broker = broker
+        self.correlation_guard = correlation_guard
+        self.db_path = Path(db_path)
+        self.notifier = notifier
+
+    async def _send_red_light(self, title: str, description: str) -> None:
+        if self.notifier is not None:
+            await self.notifier.send(
+                channel="alerts",
+                title=title,
+                description=description,
+                severity="critical",
+            )
+
+    def _send_red_light_sync(self, title: str, description: str) -> None:
+        if self.notifier is not None:
+            self.notifier.send_sync(
+                channel="alerts",
+                title=title,
+                description=description,
+                severity="critical",
+            )
+
+    def is_paused(self) -> bool:
+        return self.correlation_guard.is_paused()
+
+    async def execute_pause(self, reason: str = "manual_pause") -> EmergencyActionResult:
+        now = datetime.now(timezone.utc)
+        try:
+            self.correlation_guard.set_paused(True, now_utc=now)
+            if not self.correlation_guard.is_paused():
+                raise RuntimeError("pause_state_verification_failed")
+            return EmergencyActionResult(
+                ok=True,
+                action="pause",
+                reason=reason,
+                remaining_orders=self.broker.get_open_order_count(),
+                remaining_positions=self.broker.get_open_position_count(),
+                message=f"已寫入 SQLite WAL 暫停新開倉（reason={reason}），既有持倉出場保護持續運作。",
+            )
+        except Exception as exc:
+            err = f"pause_failed: {type(exc).__name__}: {exc}"
+            await self._send_red_light("[CRITICAL 失敗] /pause 寫入暫停狀態失敗", err)
+            return EmergencyActionResult(
+                ok=False,
+                action="pause",
+                reason=reason,
+                errors=(err,),
+                message=f"暫停新開倉失敗：{err}",
+            )
+
+    async def execute_cancel_resting_buys(self, reason: str = "btc_crash") -> EmergencyActionResult:
+        errors: list[str] = []
+        canceled: list[str] = []
+        try:
+            res = self.broker.cancel_all_orders(reason)
+            if asyncio.iscoroutine(res):
+                res = await res
+            canceled = list(res or [])
+        except Exception as exc:
+            errors.append(f"cancel_all_orders_error: {type(exc).__name__}: {exc}")
+
+        try:
+            rem_orders = int(self.broker.get_open_order_count())
+        except Exception as exc:
+            rem_orders = -1
+            errors.append(f"verify_open_orders_error: {type(exc).__name__}: {exc}")
+
+        if rem_orders != 0:
+            errors.append(f"resting_orders_still_open: remaining={rem_orders}")
+
+        ok = len(errors) == 0
+        if not ok:
+            detail = "; ".join(errors)
+            await self._send_red_light(
+                f"[CRITICAL 失敗] 緊急撤單失敗 ({reason})",
+                f"撤單未完成，必須重試或人工介入：{detail}",
+            )
+            return EmergencyActionResult(
+                ok=False,
+                action="cancel_resting_buys",
+                reason=reason,
+                canceled_count=len(canceled),
+                remaining_orders=max(0, rem_orders),
+                errors=tuple(errors),
+                message=f"緊急撤單失敗：{detail}",
+            )
+
+        return EmergencyActionResult(
+            ok=True,
+            action="cancel_resting_buys",
+            reason=reason,
+            canceled_count=len(canceled),
+            remaining_orders=0,
+            message=f"已確認撤銷全部掛單（{len(canceled)} 筆，剩餘 0 筆，reason={reason}）。",
+        )
+
+    async def execute_flatten_and_cancel(
+        self,
+        reason: str = "emergency_kill",
+        *,
+        lock_kill_switch: bool = True,
+    ) -> EmergencyActionResult:
+        now = datetime.now(timezone.utc)
+        errors: list[str] = []
+        canceled: list[str] = []
+        flattened: list[str] = []
+
+        # Step 1: Persist kill-switch lock first so no new entry can race in
+        if lock_kill_switch:
+            try:
+                self.correlation_guard.force_manual_kill_lock(now, reason=reason)
+            except Exception as exc:
+                errors.append(f"kill_lock_persist_error: {type(exc).__name__}: {exc}")
+
+        # Step 2: Cancel all open orders (always attempt even if lock had an issue)
+        try:
+            c_res = self.broker.cancel_all_orders(reason)
+            if asyncio.iscoroutine(c_res):
+                c_res = await c_res
+            canceled = list(c_res or [])
+        except Exception as exc:
+            errors.append(f"cancel_all_orders_error: {type(exc).__name__}: {exc}")
+
+        # Step 3: Flatten all open positions (always attempt even if cancel failed)
+        try:
+            f_res = self.broker.flatten_all_positions(reason)
+            if asyncio.iscoroutine(f_res):
+                f_res = await f_res
+            flattened = list(f_res or [])
+        except Exception as exc:
+            errors.append(f"flatten_all_positions_error: {type(exc).__name__}: {exc}")
+
+        # Step 4: Verify post-condition (0 open orders & 0 open positions)
+        try:
+            rem_orders = int(self.broker.get_open_order_count())
+        except Exception as exc:
+            rem_orders = -1
+            errors.append(f"verify_open_orders_error: {type(exc).__name__}: {exc}")
+
+        try:
+            rem_positions = int(self.broker.get_open_position_count())
+        except Exception as exc:
+            rem_positions = -1
+            errors.append(f"verify_open_positions_error: {type(exc).__name__}: {exc}")
+
+        if rem_orders != 0:
+            errors.append(f"orders_not_cleared: remaining={rem_orders}")
+        if rem_positions != 0:
+            errors.append(f"positions_not_flattened: remaining={rem_positions}")
+
+        ok = len(errors) == 0
+        if not ok:
+            detail = "; ".join(errors)
+            await self._send_red_light(
+                f"[CRITICAL 失敗] 緊急全撤單／平倉失敗 ({reason})",
+                f"已撤單={len(canceled)}、已平倉={len(flattened)}，但存在致命錯誤或殘留倉位：{detail}",
+            )
+            return EmergencyActionResult(
+                ok=False,
+                action="flatten_and_cancel",
+                reason=reason,
+                canceled_count=len(canceled),
+                flattened_count=len(flattened),
+                remaining_orders=max(0, rem_orders),
+                remaining_positions=max(0, rem_positions),
+                errors=tuple(errors),
+                message=f"緊急撤單平倉失敗（紅燈已送出）：{detail}",
+            )
+
+        return EmergencyActionResult(
+            ok=True,
+            action="flatten_and_cancel",
+            reason=reason,
+            canceled_count=len(canceled),
+            flattened_count=len(flattened),
+            remaining_orders=0,
+            remaining_positions=0,
+            message=(
+                f"已完成全撤單（{len(canceled)} 筆）＋全平倉（{len(flattened)} 隻）"
+                f"並鎖死至翌日 08:00 CST（reason={reason}）。"
+            ),
+        )
+
+    async def execute_kill(self, reason: str = "discord_kill") -> EmergencyActionResult:
+        return await self.execute_flatten_and_cancel(reason=reason, lock_kill_switch=True)
+
+    def get_status(self, *, engine_running: bool | None = None) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        return {
+            "engine_running": engine_running,
+            "paused": self.correlation_guard.is_paused(),
+            "kill_switch_locked": self.correlation_guard.is_kill_switch_locked(now),
+            "lock_until_cst": (
+                self.correlation_guard.lock_until_cst.isoformat()
+                if self.correlation_guard.lock_until_cst
+                else None
+            ),
+            "btc_cooldown_active": self.correlation_guard.is_btc_cooldown_active(now),
+            "open_orders": self.broker.get_open_order_count(),
+            "open_positions": self.broker.get_open_position_count(),
+        }

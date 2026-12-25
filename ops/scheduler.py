@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,6 +30,7 @@ import yaml
 CST = timezone(timedelta(hours=8))
 
 JobCallable = Callable[[], Any] | Callable[[], Awaitable[Any]]
+ErrorCallback = Callable[[str, Exception], Any]
 
 
 @dataclass(frozen=True)
@@ -88,20 +91,80 @@ async def _invoke(fn: JobCallable) -> Any:
 
 @dataclass
 class PurePythonScheduler:
-    """Deterministic cross-platform asyncio scheduler supporting daily UTC/CST slots and fixed intervals."""
+    """
+    Deterministic cross-platform asyncio scheduler supporting daily UTC/CST slots and fixed intervals:
+      - Exception isolation: one failing job never kills the scheduler or blocks peer jobs.
+      - Mark-done-only-after-success: failed jobs are NOT marked completed and will retry.
+      - Persistent deduplication (state_path): survives restarts without double-firing.
+      - Missed-minute catch-up window: catches up daily slots missed by up to `catch_up_window_minutes`.
+    """
 
     daily_slots: list[DailyScheduleSlot] = field(default_factory=list)
     interval_slots: list[IntervalScheduleSlot] = field(default_factory=list)
+    state_path: Path | None = None
+    catch_up_window_minutes: int = 10
+    on_error: ErrorCallback | None = None
     _last_daily_run: dict[str, str] = field(default_factory=dict, init=False)
     _last_interval_run: dict[str, datetime] = field(default_factory=dict, init=False)
+    last_errors: dict[str, str] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        if self.state_path is not None:
+            self.state_path = Path(self.state_path)
+            self._load_state()
+
+    def _load_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        daily = data.get("last_daily_run", {})
+        if isinstance(daily, dict):
+            self._last_daily_run = {str(k): str(v) for k, v in daily.items()}
+        intervals = data.get("last_interval_run", {})
+        if isinstance(intervals, dict):
+            for k, v in intervals.items():
+                try:
+                    dt = datetime.fromisoformat(str(v))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    self._last_interval_run[str(k)] = dt.astimezone(timezone.utc)
+                except ValueError:
+                    continue
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "last_daily_run": dict(self._last_daily_run),
+            "last_interval_run": {k: v.isoformat() for k, v in self._last_interval_run.items()},
+            "last_errors": dict(self.last_errors),
+        }
+        tmp = self.state_path.with_name(f".{self.state_path.name}.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.state_path)
 
     @classmethod
     def from_config(
         cls,
         config: SchedulerConfig,
         handlers: dict[str, JobCallable],
+        *,
+        state_path: Path | str | None = None,
+        catch_up_window_minutes: int = 10,
+        on_error: ErrorCallback | None = None,
     ) -> "PurePythonScheduler":
-        sched = cls()
+        sched = cls(
+            state_path=Path(state_path) if state_path is not None else None,
+            catch_up_window_minutes=max(0, int(catch_up_window_minutes)),
+            on_error=on_error,
+        )
         daily_defs = [
             ("universe_refresh", config.universe_refresh_utc, timezone.utc),
             ("kelly_recalc", config.kelly_recalc_cst, CST),
@@ -126,31 +189,64 @@ class PurePythonScheduler:
             )
         return sched
 
+    def _is_daily_slot_due(self, slot: DailyScheduleSlot, local_now: datetime) -> bool:
+        scheduled_min = slot.hour * 60 + slot.minute
+        current_min = local_now.hour * 60 + local_now.minute
+        delta_min = current_min - scheduled_min
+        return 0 <= delta_min <= self.catch_up_window_minutes
+
     async def tick(self, now_utc: datetime | None = None) -> list[str]:
-        """Evaluate all daily and interval slots for `now_utc`; return names of triggered jobs."""
+        """Evaluate all daily and interval slots for `now_utc`; return names of succeeded jobs."""
         ts = now_utc or datetime.now(timezone.utc)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
         ts_utc = ts.astimezone(timezone.utc)
 
         triggered: list[str] = []
+        state_dirty = False
 
         for slot in self.daily_slots:
             local = ts_utc.astimezone(slot.tz)
             day_key = local.date().isoformat()
-            if local.hour == slot.hour and local.minute == slot.minute:
-                if self._last_daily_run.get(slot.name) != day_key:
-                    self._last_daily_run[slot.name] = day_key
+            if self._is_daily_slot_due(slot, local) and self._last_daily_run.get(slot.name) != day_key:
+                try:
                     await _invoke(slot.handler)
-                    triggered.append(slot.name)
+                except Exception as exc:
+                    self.last_errors[slot.name] = f"{type(exc).__name__}: {exc}"
+                    state_dirty = True
+                    if self.on_error is not None:
+                        try:
+                            self.on_error(slot.name, exc)
+                        except Exception:
+                            pass
+                    continue
+                # Mark completed ONLY AFTER handler succeeds!
+                self._last_daily_run[slot.name] = day_key
+                self.last_errors.pop(slot.name, None)
+                state_dirty = True
+                triggered.append(slot.name)
 
         for islot in self.interval_slots:
             last = self._last_interval_run.get(islot.name)
             if last is None or (ts_utc - last).total_seconds() >= islot.interval_sec:
+                try:
+                    await _invoke(islot.handler)
+                except Exception as exc:
+                    self.last_errors[islot.name] = f"{type(exc).__name__}: {exc}"
+                    state_dirty = True
+                    if self.on_error is not None:
+                        try:
+                            self.on_error(islot.name, exc)
+                        except Exception:
+                            pass
+                    continue
                 self._last_interval_run[islot.name] = ts_utc
-                await _invoke(islot.handler)
+                self.last_errors.pop(islot.name, None)
+                state_dirty = True
                 triggered.append(islot.name)
 
+        if state_dirty:
+            self._save_state()
         return triggered
 
     async def run_forever(
@@ -171,8 +267,10 @@ def build_default_scheduler(
     settings_path: Path | str = "config/settings.yaml",
     risk_limits_path: Path | str = "config/risk_limits.yaml",
     universe_path: Path | str = "config/universe.yaml",
+    *,
+    state_path: Path | str | None = None,
 ) -> PurePythonScheduler:
-    """Wire all 6 canonical UTC / UTC+8 recurring jobs into PurePythonScheduler."""
+    """Wire all 6 canonical UTC / UTC+8 recurring jobs into PurePythonScheduler with persistent state."""
     from jobs import (
         job_0310_recalc_size,
         job_0740_nudge,
@@ -186,12 +284,22 @@ def build_default_scheduler(
 
     raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
     rest_url = str(raw["binance"]["rest_base_url"])
+    logs_dir = Path(raw["paths"]["logs_dir"])
+    resolved_state = Path(state_path) if state_path is not None else (logs_dir / "scheduler_state.json")
     notifier = DiscordWebhookNotifier.from_env()
     bridge = CodexAgentBridge.from_settings(settings_path)
 
     async def _run_universe_refresh() -> None:
         u_cfg = UniverseConfig.from_yaml(universe_path)
         await refresh_universe_file(u_cfg, Path("storage/universe.json"), base_url=rest_url)
+
+    def _on_job_error(job_name: str, exc: Exception) -> None:
+        notifier.send_sync(
+            "alerts",
+            title=f"[SCHEDULER 異常隔離] {job_name} 執行失敗",
+            description=f"`{type(exc).__name__}: {exc}`（其他排程不受影響，待重試）",
+            severity="warning",
+        )
 
     handlers: dict[str, JobCallable] = {
         "universe_refresh": _run_universe_refresh,
@@ -223,7 +331,13 @@ def build_default_scheduler(
         ),
     }
     cfg = SchedulerConfig.from_settings(settings_path)
-    return PurePythonScheduler.from_config(cfg, handlers)
+    return PurePythonScheduler.from_config(
+        cfg,
+        handlers,
+        state_path=resolved_state,
+        catch_up_window_minutes=10,
+        on_error=_on_job_error,
+    )
 
 
 def main() -> None:

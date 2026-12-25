@@ -24,6 +24,7 @@ def test_chain_fsync_wal_startup_recovery_and_joint_atomic_rollback(tmp_path: Pa
     assert r0.release_id == "rel-0000"
     assert chain.head_id == "rel-0000"
 
+    passing_gate = {"selected": True, "gates": {"selector_passed": True, "split_half_positive": True}}
     r1 = chain.publish(
         parent_id="rel-0000",
         strategy_version="v1.1.0",
@@ -32,6 +33,7 @@ def test_chain_fsync_wal_startup_recovery_and_joint_atomic_rollback(tmp_path: Pa
         memory_hash="m_001",
         strategy_params={"bid_depth_atr_multiplier": 3.2, "take_profit_pct": 0.0070},
         memory_snapshot={"INDEX.md": "# Rule 1", "avoid_fomc.md": "Avoid FOMC spikes"},
+        gate_summary=passing_gate,
     )
     assert r1.release_id == "rel-0001"
 
@@ -44,6 +46,7 @@ def test_chain_fsync_wal_startup_recovery_and_joint_atomic_rollback(tmp_path: Pa
             risk_limits_hash="r_001",
             memory_hash="m_001",
             strategy_params={},
+            gate_summary=passing_gate,
         )
 
     # Record a rejection -> does NOT move head
@@ -65,6 +68,7 @@ def test_chain_fsync_wal_startup_recovery_and_joint_atomic_rollback(tmp_path: Pa
         memory_hash="m_002",
         strategy_params={"bid_depth_atr_multiplier": 3.5, "take_profit_pct": 0.0080},
         memory_snapshot={"INDEX.md": "# Rule 2"},
+        gate_summary=passing_gate,
     )
     assert r2.release_id == "rel-0002"
 

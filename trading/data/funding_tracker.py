@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,7 +21,13 @@ import aiohttp
 
 
 DEFAULT_FUNDING_INTERVAL_HOURS = 8
+ALLOWED_FUNDING_INTERVAL_HOURS = frozenset({1, 2, 4, 8})
 MS_PER_HOUR = 3_600_000
+
+
+class MissingFundingDataError(ValueError):
+    """Raised fail-closed when a position crosses a funding settlement with missing/future-only rate data."""
+
 
 FUNDING_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS funding_intervals (
@@ -28,6 +35,8 @@ CREATE TABLE IF NOT EXISTS funding_intervals (
     funding_interval_hours INTEGER NOT NULL DEFAULT 8,
     last_funding_rate REAL,
     next_funding_time_ms INTEGER,
+    rate_event_ts_ms INTEGER,
+    is_override INTEGER NOT NULL DEFAULT 0,
     updated_ts_utc TEXT NOT NULL
 );
 """
@@ -39,7 +48,17 @@ class FundingSchedule:
     funding_interval_hours: int = DEFAULT_FUNDING_INTERVAL_HOURS
     last_funding_rate: float | None = None
     next_funding_time_ms: int | None = None
+    rate_event_ts_ms: int | None = None
+    is_override: bool = False
     updated_ts_utc: str = ""
+
+
+def _validate_interval_hours(interval_hours: int) -> int:
+    if not isinstance(interval_hours, int) or isinstance(interval_hours, bool) or interval_hours not in ALLOWED_FUNDING_INTERVAL_HOURS:
+        raise ValueError(
+            f"Invalid funding interval_hours={interval_hours!r}; allowed={sorted(ALLOWED_FUNDING_INTERVAL_HOURS)}"
+        )
+    return interval_hours
 
 
 def list_funding_timestamps_ms(
@@ -51,8 +70,7 @@ def list_funding_timestamps_ms(
     Return all UTC funding settlement timestamps (ms) strictly in (entry_ts_ms, exit_ts_ms].
     Binance USDS-M settlements occur on UTC hour multiples of interval_hours (1, 2, 4, or 8).
     """
-    if interval_hours <= 0:
-        raise ValueError(f"interval_hours must be positive, got {interval_hours}")
+    _validate_interval_hours(interval_hours)
     if exit_ts_ms <= entry_ts_ms:
         return []
 
@@ -75,12 +93,20 @@ def calculate_funding_cashflow_usdt(
     entry_ts_ms: int,
     exit_ts_ms: int,
     interval_hours: int = DEFAULT_FUNDING_INTERVAL_HOURS,
-    funding_rate: float = 0.0,
+    funding_rate: float | None = None,
     rates_by_ts_ms: Mapping[int, float] | None = None,
+    *,
+    qty: float | None = None,
+    mark_prices_by_ts_ms: Mapping[int, float] | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
     """
     Calculate deterministic funding cashflow (USDT) across all crossed settlement timestamps.
 
+    R7 Fail-Closed Guarantees:
+      - If any settlement timestamp is crossed without a valid finite rate in `rates_by_ts_ms`
+        and without an explicit finite `funding_rate`, raises `MissingFundingDataError` (never 0.0!).
+      - When `qty` and `mark_prices_by_ts_ms[ts_ms]` are provided, uses true Binance USDS-M
+        settlement-time mark notional (`qty * mark_price_at_settlement`).
     Sign convention:
       - Negative value = trader PAYS funding (e.g., LONG when rate > 0)
       - Positive value = trader RECEIVES funding (e.g., LONG when rate < 0)
@@ -94,22 +120,45 @@ def calculate_funding_cashflow_usdt(
     else:
         raise ValueError(f"Unsupported side: {side!r}")
 
-    if notional_usdt < 0:
-        raise ValueError(f"notional_usdt must be non-negative, got {notional_usdt}")
+    if not math.isfinite(notional_usdt) or notional_usdt < 0:
+        raise ValueError(f"notional_usdt must be finite and non-negative, got {notional_usdt}")
+    if qty is not None and (not math.isfinite(qty) or qty <= 0.0):
+        raise ValueError(f"qty must be finite and positive when provided, got {qty}")
+    if funding_rate is not None and not math.isfinite(funding_rate):
+        raise ValueError(f"funding_rate must be finite, got {funding_rate}")
 
     settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, interval_hours)
     events: list[dict[str, Any]] = []
     total_cashflow = 0.0
 
     for ts_ms in settlement_times:
-        rate = float(rates_by_ts_ms[ts_ms]) if (rates_by_ts_ms and ts_ms in rates_by_ts_ms) else float(funding_rate)
-        cashflow = direction * notional_usdt * rate
+        if rates_by_ts_ms and ts_ms in rates_by_ts_ms:
+            rate = float(rates_by_ts_ms[ts_ms])
+            if not math.isfinite(rate):
+                raise MissingFundingDataError(f"Non-finite funding rate at ts_ms={ts_ms}: {rate}")
+        elif funding_rate is not None:
+            rate = float(funding_rate)
+        else:
+            raise MissingFundingDataError(
+                f"Missing funding rate for crossed settlement ts_ms={ts_ms} (fail-closed; refusing silent 0.0)"
+            )
+
+        if qty is not None and mark_prices_by_ts_ms and ts_ms in mark_prices_by_ts_ms:
+            mp = float(mark_prices_by_ts_ms[ts_ms])
+            if not math.isfinite(mp) or mp <= 0.0:
+                raise MissingFundingDataError(f"Invalid settlement mark price at ts_ms={ts_ms}: {mp}")
+            settlement_notional = qty * mp
+        else:
+            settlement_notional = notional_usdt
+
+        cashflow = direction * settlement_notional * rate
         total_cashflow += cashflow
         events.append(
             {
                 "settlement_ts_ms": ts_ms,
                 "interval_hours": interval_hours,
                 "funding_rate": rate,
+                "settlement_notional_usdt": settlement_notional,
                 "cashflow_usdt": cashflow,
             }
         )
@@ -130,19 +179,25 @@ class FundingTracker:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(FUNDING_TABLE_SQL)
+            # Lightweight schema migration for existing DBs created before R7
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(funding_intervals)").fetchall()}
+            if "rate_event_ts_ms" not in cols:
+                conn.execute("ALTER TABLE funding_intervals ADD COLUMN rate_event_ts_ms INTEGER")
+            if "is_override" not in cols:
+                conn.execute("ALTER TABLE funding_intervals ADD COLUMN is_override INTEGER NOT NULL DEFAULT 0")
             conn.commit()
 
     def _load_cache(self) -> None:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT symbol, funding_interval_hours, last_funding_rate, next_funding_time_ms, updated_ts_utc "
-                "FROM funding_intervals"
+                "SELECT symbol, funding_interval_hours, last_funding_rate, next_funding_time_ms, "
+                "rate_event_ts_ms, is_override, updated_ts_utc FROM funding_intervals"
             ).fetchall()
         self._cache = {
             row[0]: FundingSchedule(
@@ -150,7 +205,9 @@ class FundingTracker:
                 funding_interval_hours=int(row[1]),
                 last_funding_rate=float(row[2]) if row[2] is not None else None,
                 next_funding_time_ms=int(row[3]) if row[3] is not None else None,
-                updated_ts_utc=str(row[4]),
+                rate_event_ts_ms=int(row[4]) if row[4] is not None else None,
+                is_override=bool(int(row[5] or 0)),
+                updated_ts_utc=str(row[6]),
             )
             for row in rows
         }
@@ -159,13 +216,16 @@ class FundingTracker:
         self,
         funding_info_rows: Sequence[Mapping[str, Any]],
         now_utc: datetime | None = None,
+        *,
+        full_snapshot: bool = False,
     ) -> int:
         """
         Ingest /fapi/v1/fundingInfo overrides.
         Note: Binance returns ONLY symbols with adjusted cap/floor/interval;
-        symbols absent from this response stay at DEFAULT_FUNDING_INTERVAL_HOURS (8h).
+        symbols absent from a full snapshot are reset back to DEFAULT_FUNDING_INTERVAL_HOURS (8h).
         """
         ts_str = (now_utc or datetime.now(timezone.utc)).isoformat()
+        seen_override_syms: set[str] = set()
         updated = 0
         with self._connect() as conn:
             for item in funding_info_rows:
@@ -173,28 +233,58 @@ class FundingTracker:
                 if not sym:
                     continue
                 hrs_raw = item.get("fundingIntervalHours", DEFAULT_FUNDING_INTERVAL_HOURS)
-                hrs = int(hrs_raw) if hrs_raw is not None else DEFAULT_FUNDING_INTERVAL_HOURS
+                if hrs_raw is None:
+                    raise ValueError(f"fundingIntervalHours cannot be None for {sym}")
+                hrs = _validate_interval_hours(int(hrs_raw))
+                seen_override_syms.add(sym)
                 existing = self._cache.get(sym)
                 rate = existing.last_funding_rate if existing else None
                 next_ts = existing.next_funding_time_ms if existing else None
+                rate_ev_ts = existing.rate_event_ts_ms if existing else None
                 conn.execute(
                     """
-                    INSERT INTO funding_intervals (symbol, funding_interval_hours, last_funding_rate, next_funding_time_ms, updated_ts_utc)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO funding_intervals (
+                        symbol, funding_interval_hours, last_funding_rate,
+                        next_funding_time_ms, rate_event_ts_ms, is_override, updated_ts_utc
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?)
                     ON CONFLICT(symbol) DO UPDATE SET
                         funding_interval_hours = excluded.funding_interval_hours,
+                        is_override = 1,
                         updated_ts_utc = excluded.updated_ts_utc
                     """,
-                    (sym, hrs, rate, next_ts, ts_str),
+                    (sym, hrs, rate, next_ts, rate_ev_ts, ts_str),
                 )
                 self._cache[sym] = FundingSchedule(
                     symbol=sym,
                     funding_interval_hours=hrs,
                     last_funding_rate=rate,
                     next_funding_time_ms=next_ts,
+                    rate_event_ts_ms=rate_ev_ts,
+                    is_override=True,
                     updated_ts_utc=ts_str,
                 )
                 updated += 1
+
+            if full_snapshot:
+                for sym, sched in list(self._cache.items()):
+                    if sched.is_override and sym not in seen_override_syms:
+                        conn.execute(
+                            """
+                            UPDATE funding_intervals
+                            SET funding_interval_hours = ?, is_override = 0, updated_ts_utc = ?
+                            WHERE symbol = ?
+                            """,
+                            (DEFAULT_FUNDING_INTERVAL_HOURS, ts_str, sym),
+                        )
+                        self._cache[sym] = FundingSchedule(
+                            symbol=sym,
+                            funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS,
+                            last_funding_rate=sched.last_funding_rate,
+                            next_funding_time_ms=sched.next_funding_time_ms,
+                            rate_event_ts_ms=sched.rate_event_ts_ms,
+                            is_override=False,
+                            updated_ts_utc=ts_str,
+                        )
             conn.commit()
         return updated
 
@@ -205,7 +295,8 @@ class FundingTracker:
     ) -> FundingSchedule:
         """
         Update real-time funding rate & nextFundingTime from a Binance @markPrice WS payload.
-        Expected Binance fields: 's' (symbol), 'r' (funding rate str), 'T' (nextFundingTime ms).
+        Expected Binance fields: 's' (symbol), 'r' (funding rate str), 'T' (nextFundingTime ms), 'E' (event_time_ms).
+        Missing 'r' preserves existing stored rate (never overwrites with fake 0.0!).
         """
         sym = str(payload.get("s") or payload.get("symbol") or "").upper().strip()
         if not sym:
@@ -213,24 +304,39 @@ class FundingTracker:
 
         rate_raw = payload.get("r", payload.get("fundingRate", payload.get("funding_rate")))
         next_raw = payload.get("T", payload.get("nextFundingTime", payload.get("next_funding_time_ms")))
-        rate = float(rate_raw) if rate_raw is not None and rate_raw != "" else None
+        ev_ts_raw = payload.get("E", payload.get("event_time_ms"))
+
+        rate: float | None = None
+        if rate_raw is not None and rate_raw != "":
+            r_val = float(rate_raw)
+            if not math.isfinite(r_val):
+                raise ValueError(f"Non-finite funding rate in markPrice payload for {sym}: {rate_raw!r}")
+            rate = r_val
         next_ts = int(next_raw) if next_raw is not None else None
+        ev_ts = int(ev_ts_raw) if ev_ts_raw is not None and int(ev_ts_raw) > 0 else None
         ts_str = (now_utc or datetime.now(timezone.utc)).isoformat()
 
         existing = self._cache.get(sym)
         hrs = existing.funding_interval_hours if existing else DEFAULT_FUNDING_INTERVAL_HOURS
+        is_ovr = existing.is_override if existing else False
 
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO funding_intervals (symbol, funding_interval_hours, last_funding_rate, next_funding_time_ms, updated_ts_utc)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO funding_intervals (
+                    symbol, funding_interval_hours, last_funding_rate,
+                    next_funding_time_ms, rate_event_ts_ms, is_override, updated_ts_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     last_funding_rate = COALESCE(excluded.last_funding_rate, funding_intervals.last_funding_rate),
                     next_funding_time_ms = COALESCE(excluded.next_funding_time_ms, funding_intervals.next_funding_time_ms),
+                    rate_event_ts_ms = CASE
+                        WHEN excluded.last_funding_rate IS NOT NULL THEN excluded.rate_event_ts_ms
+                        ELSE funding_intervals.rate_event_ts_ms
+                    END,
                     updated_ts_utc = excluded.updated_ts_utc
                 """,
-                (sym, hrs, rate, next_ts, ts_str),
+                (sym, hrs, rate, next_ts, ev_ts, 1 if is_ovr else 0, ts_str),
             )
             conn.commit()
 
@@ -239,6 +345,8 @@ class FundingTracker:
             funding_interval_hours=hrs,
             last_funding_rate=rate if rate is not None else (existing.last_funding_rate if existing else None),
             next_funding_time_ms=next_ts if next_ts is not None else (existing.next_funding_time_ms if existing else None),
+            rate_event_ts_ms=ev_ts if rate is not None else (existing.rate_event_ts_ms if existing else None),
+            is_override=is_ovr,
             updated_ts_utc=ts_str,
         )
         self._cache[sym] = sched
@@ -263,18 +371,43 @@ class FundingTracker:
         exit_ts_ms: int,
         rates_by_ts_ms: Mapping[int, float] | None = None,
         fallback_rate: float | None = None,
+        *,
+        qty: float | None = None,
+        mark_prices_by_ts_ms: Mapping[int, float] | None = None,
     ) -> tuple[float, list[dict[str, Any]]]:
-        """Compute funding cashflow using the symbol's tracked interval (default 8h) and rate."""
+        """
+        Compute funding cashflow using the symbol's tracked interval (default 8h) and rate.
+        Fail-closed (raises MissingFundingDataError) if any settlement timestamp is crossed without
+        a valid non-future rate (refuses silent 0.0 fallback and refuses future-rate lookahead backfill).
+        """
         sched = self.get_schedule(symbol)
-        rate = fallback_rate if fallback_rate is not None else (sched.last_funding_rate or 0.0)
+        settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, sched.funding_interval_hours)
+        if not settlement_times:
+            return 0.0, []
+
+        effective_fallback: float | None = fallback_rate
+        if effective_fallback is None and sched.last_funding_rate is not None:
+            # Guard against future-rate lookahead backfill when markPrice carried an explicit event timestamp
+            if sched.rate_event_ts_ms is not None and any(
+                (not rates_by_ts_ms or ts not in rates_by_ts_ms) and sched.rate_event_ts_ms > ts + 60_000
+                for ts in settlement_times
+            ):
+                raise MissingFundingDataError(
+                    f"Refusing future-rate backfill for {symbol}: tracked rate observed at "
+                    f"{sched.rate_event_ts_ms} is strictly after settlement {settlement_times}"
+                )
+            effective_fallback = sched.last_funding_rate
+
         return calculate_funding_cashflow_usdt(
             notional_usdt=notional_usdt,
             side=side,
             entry_ts_ms=entry_ts_ms,
             exit_ts_ms=exit_ts_ms,
             interval_hours=sched.funding_interval_hours,
-            funding_rate=rate,
+            funding_rate=effective_fallback,
             rates_by_ts_ms=rates_by_ts_ms,
+            qty=qty,
+            mark_prices_by_ts_ms=mark_prices_by_ts_ms,
         )
 
     async def refresh_from_rest(
@@ -283,7 +416,7 @@ class FundingTracker:
         proxy_url: str | None = None,
         session: aiohttp.ClientSession | None = None,
     ) -> int:
-        """Fetch /fapi/v1/fundingInfo from Binance USDS-M and update SQLite overrides."""
+        """Fetch /fapi/v1/fundingInfo from Binance USDS-M and update SQLite overrides (clearing stale ones)."""
         own_session = session is None
         if own_session:
             session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
@@ -295,7 +428,7 @@ class FundingTracker:
                 rows = await resp.json()
             if not isinstance(rows, list):
                 raise ValueError(f"Expected list from /fapi/v1/fundingInfo, got {type(rows).__name__}")
-            return self.apply_funding_info(rows)
+            return self.apply_funding_info(rows, full_snapshot=True)
         finally:
             if own_session:
                 await session.close()

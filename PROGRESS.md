@@ -143,55 +143,62 @@
 | **Phase 2** | `trading/harness/` 全套守衛＋單元測試、`base_strategy.py`（完整 FSM 與 3 秒恢復）、`run_sandbox.py`（`StrictSandboxExecutionClient` 做法 A＋實時非同步 250ms 延遲層與單元測試）、`supervisor.py`、`watchdog.py`、完整 `notifier_discord.py`（30 項 `pytest` 全部通過） | 4–5 天 | **已完成並已提交** |
 | **Phase 3** | `rsi_core/` 統計與版本鏈（1:1 移植 `statistics`/`selectors`、四道門檻＋6h 雙尺度 `judge`、自寫恢復與原子回滾 `chain`、`rules`）、`run_backtest.py`、`deep_bid_strategy.py`、以 70% 探索集 43,200 根真實 1m K 線插針統計定案第一份 `rsi_core/PLAN.md`（`EXP-20261224-01`）與 `rsi_core/templates/PLAN.md`（38 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
 | **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、5 個 `jobs/job_*.py`、`ops/scheduler.py`、Bad 單全閉環與雙版日報演練（52 項 `pytest` 全部通過） | 3–4 天 | **已完成並已提交** |
-| **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`ops/systemd/*.service`、`README.md` 與全套 55 項 `pytest` 全部通過（零警告）→ **已推送至 GitHub，就緒等待拉回本地 Windows 實測驗證 → 遷移 GCP 東京 Ubuntu** | 2 天（不含觀察期） | **程式碼交付完成（待本地 Windows 實跑驗證）** |
+| **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`ops/systemd/*.service`、`README.md` 基礎落地 | 2 天 | **程式碼交付完成** |
+| **審計修復 R0–R10** | 針對第三方完整審計報告（`AUDIT_b571d3d_2026-12-25`）逐階段 Red→Green 修復：R0 證據保全、R1 緊急路徑真動作、R2 單一引擎＋合併後 `pytest` 閘門＋一次性按鈕 nonce、R3 硬風控 fail-closed（NaN/並發預留/意圖 token/BTC 新鮮度/持久熔斷）、R4 共享 `ModeAExecutionSimulator`（排隊＋部分成交＋全鏈路 250ms＋尾段 MTM＋FSM 原子結算）、R5 Agent 真分支＋路徑/env 白名單＋預算檔案鎖、R6 Gate/Chain/Registry 不可變、R7 數據可信＋Testnet URL 嚴格解析、R8 無量綱凱利＋`PLAN.md` 盲測誠實核驗、R9 拍板選項 A（`1x` 逐倉永續，真錢仍鎖）、R10 排程隔離/持久去重/補跑＋`invalid` 隔離＋03:10 真四道門＋備份白名單/引擎鎖＋systemd 加固（全量 106 項對抗測試全綠） | — | **R0–R10 單元與離線整合已完成（待實機驗證）** |
 
 ---
 
-## 5. 分類全部驗收標準（A – F 類）
+## 5. 分類全部驗收標準（A – F 類：嚴格區分「單元／離線已證」vs「待實機驗證」）
+
+> **誠實分層原則**：以下 `[x]` 僅代表**程式碼與自動化單元／離線整合測試（106 項）已實證通過**；凡涉及主網長時錄盤、真實 Codex/Discord/Binance API、Windows/GCP 上雲或 7 日全自動運行者，一律維持 **`[ ]`（待實機驗證）**，絕不把單元測試等同實機驗收。
 
 ### A. 環境與數據類
 
-* \[x\] **A1**：`probe_env.py` 在 Linux remote devbox 成功回報 `nautilus_trader==1.231.0` 精確 API 簽名（`SandboxExecutionClient` / `FillModel` / `FundingRateUpdate` / `SimulatedExchange`）與 Binance 連通性，並輸出 `storage/phase1_probe_report.json`。
-* \[ \] **A2**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。（實機運行項，待 Windows / GCP 驗證）
-* \[x\] **A3**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 僅覆蓋異動幣種、其餘預設 8h ＋ `@markPrice` `nextFundingTime`」規則，並通過 `test_funding_settlement.py`。
+* \[x\] **A1（離線已證）**：`probe_env.py` 在 Linux remote devbox 回報 `nautilus_trader==1.231.0` 精確 API 簽名，並輸出 `storage/phase1_probe_report.json`。
+* \[ \] **A2（待實機驗證）**：`live_recorder.py` 在非受限環境連續運行 48 小時零崩潰、滿 23 小時完成雙連線無縫切換無漏包，產出的 Parquet 可被 DuckDB 與 `BacktestNode` 正常讀取。（缺欄位不偽造 `0.0`、失敗保留 buffer、SUBSCRIBE 錯誤與 gap 標記已於 R7 單元驗證；48h 實盤錄製尚未執行）
+* \[x\] **A3（離線已證）**：`funding_tracker.py` 正確套用「`/fapi/v1/fundingInfo` 異動覆蓋＋全量清除舊覆寫＋預設 8h」、缺費率 fail-closed、拒絕未來費率回填、按結算標記價計息（R7 單元驗證通過）。
 
 ### B. 硬風控與安全類（Harness）
 
-* \[x\] **B1（盤中棘輪）**：`test_kelly_ratchet.py` 驗證非 `03:00–03:59` 時段任何調高倉位上限請求 100% 被攔截。
-* \[x\] **B2（防共振鎖）**：`test_correlation_guard.py` 驗證第 4 隻幣開單被拒、總曝險超 `$250U` 被拒、BTC 5m 跌超 `2%` 立即全撤買單並冷卻 30m。
-* \[x\] **B3（單日熔斷）**：模擬當日虧損達 `-$30U`，立即平倉撤單、鎖死至翌日 08:00 並發送 Discord 紅燈警報。
-* \[x\] **B4（權限隔離）**：Codex CLI 無法繞過 Git 分支與人工審批使 `trading/harness/` 或 `config/risk_limits.yaml` 生效於運行進程。
+* \[x\] **B1（盤中棘輪＋無量綱凱利，離線已證）**：`test_kelly_ratchet.py` 與 `test_r8_kelly_and_plan.py` 驗證非 `03:00–03:59` 升倉 100% 攔截、無量綱 $f_{\text{notional}}^* = p/L - q/W$ 中段實測與歷史倉位不變性。
+* \[x\] **B2（防共振鎖，離線已證）**：`test_correlation_guard.py` 與 `test_r3_fail_closed_guards.py` 驗證並發／resting 曝險預留、BTC 斷線阻擋、BTC 急跌持久化冷卻與真撤單重試。
+* \[x\] **B3（單日熔斷，離線已證）**：`test_r1_emergency_paths.py` 與 `test_r3_fail_closed_guards.py` 驗證日虧達 `-$30U` 及重啟後鎖定狀態均觸發真撤單＋平倉＋失敗紅燈，不假成功。
+* \[x\] **B4（權限隔離，離線已證）**：`test_r5_agent_permissions_and_budget.py` 透過真實 Git 倉庫測試驗證 Codex 無法直改 `main` 或唯讀 `harness/`，子進程 env 白名單屏蔽所有密鑰。
 
 ### C. 撮合與回放一致性類
 
-* \[x\] **C1（做法 A 嚴格撮合）**：以 Nautilus 1.231.0 `StrictSandboxExecutionClient` 實測驗證：買單觸價不成交、嚴格穿價才以限價成交，且實時非同步 250ms 延遲、費率與動態 Funding 正確扣減。
-* \[ \] **C2（邏輯零漂移）**：同一段 24h 主網 L2 數據在 `run_backtest.py` 與影子錄製比對中，進出場邏輯與手續費計算一致。（實機運行項，待 24h 主網錄盤後對拍）
-* \[x\] **C3（斷網自癒與完整 FSM）**：強制終止 `run_sandbox.py` 後 3 秒內重啟，能從 SQLite（WAL）完整恢復所有未結狀態（含 `CANCELING`/`ERROR_RETRY`/`IN_POSITION`）的止損線與 TTL 倒數，10 秒對帳正常運作。
+* \[x\] **C1（做法 A 嚴格撮合，離線已證）**：`trading/execution/mode_a_simulator.py` 落地排隊深度＋部分成交、入場／撤單／出場全鏈路 `250 ms` 延遲、靜置過期與尾段 MTM 結算（R4 單元驗證通過）。
+* \[ \] **C2（邏輯零漂移，程式已對齊、實盤 24h 待實機驗證）**：`run_backtest.py` 與 `run_sandbox.py` 已共用同一份 `ModeAExecutionSimulator` 並通過離線零漂移單元測試（`test_r4_honest_matching_and_fsm.py`）；24h 主網實盤錄製對拍尚未執行。
+* \[x\] **C3（斷網自癒與完整 FSM，離線已證）**：`test_r4_honest_matching_and_fsm.py` 驗證 `synchronous=FULL` DB 先寫、原子 `finalize_exit`、卡死狀態（`CANCELING`/`CLOSING`/`ERROR_RETRY`）恢復與標記價止損。
 
 ### D. OPD × RSI 雙迴圈與統計判定類
 
-* \[x\] **D1（6h 時間桶配對、防截斷尺度與四道門檻）**：`test_paired_gate.py` 驗證以不重疊 6h 時間桶與獨立 `judge_bucket_scale_usdt = 3.00` 進 `PairedIntervalSelector` 能拒絕肥尾誤判與 `Crossed Ends` 體制漂移，強制執行四道加量門檻＋前後兩半各自為正，並輸出輔助 `symbol × UTC day` 診斷拆解。
-* \[x\] **D2（1.0R 精準分桶與防跨版污染）**：單筆淨虧 `> $0.50U` 自動歸檔至 `bad` 並觸發復盤；`batch_from_one_release` 攔截跨 `strategy_version` / `harness_hash` / `memory_hash` 混批；`uncertain` 結果僅標記 `[x] uncertain` 並列入 `07:53` 日報待人工檢視，絕不自動改動系統。
-* \[x\] **D3（反算與零差異自查）**：`07:40` `whip.py` 能抓出逾期、3 日無進展、未復盤 Bad 單、PnL 與帳本權益偏差 `> $0.05U`，以及改參數後回放「零差異」異常。
-* \[x\] **D4（自寫鏈條恢復與原子回滾）**：`test_chain_recovery.py` 驗證模擬重啟後能從 `rsi_core/commits.jsonl` 完整恢復 `head`，且回滾時策略、設定與記憶同步還原。
+* \[x\] **D1（6h 時間桶配對與四道門檻，離線已證）**：`test_paired_gate.py` 與 `test_r6_gate_chain_registry_immutability.py` 隔離驗證全部 4 道加量門檻（各道單獨破壞均被攔）、移除 1-bucket `WinLoss` 弱路徑、驗證輸入有限性與任務唯一性。
+* \[x\] **D2（1.0R 精準分桶與防跨版污染，離線已證）**：`rollout_logger.py` Append-Only＋保留 Maker 返佣、`rules.py` 納入 `risk_limits_hash` 與有限延遲校驗、`job_bad_rollout_review.py` 對反覆 `invalid` 進行冷卻與隔離。
+* \[x\] **D3（反算與零差異自查，離線已證）**：`07:40` `whip.py` 檢出 5 項硬異常並產出每日備忘錄。
+* \[x\] **D4（自寫鏈條恢復與原子回滾，離線已證）**：`test_r6_gate_chain_registry_immutability.py` 驗證 `publish` 強制四道門＋磁碟重算 hash、`rollback` 先還原後寫 WAL、WAL 斷鏈與重複 ID 偵測。
 
 ### E. 運維、Discord 控制台與 Codex 預算熔斷類
 
-* \[x\] **E1（4 頻道與指令）**：`/status`、`/pause`、`/kill`、`/registry` 嚴格校驗管理員 ID 回應；`/kill` 立即撤單鎖死引擎；Bot 斷線時無狀態 Webhook 警報仍正常送達。
-* \[x\] **E2（一鍵批准自動重啟閉環）**：點擊 Discord `[批准合併並重啟]` → 自動跑完 `pytest`（失敗即攔截）→ 合併分支 → `supervisor.py` 優雅重啟交易進程。
-* \[x\] **E3（Codex 無頭呼叫、中轉相容、MCP 禁令與預算熔斷）**：`test_diagnosis_budget.py` 與 `test_agent_bridge_mock.py` 驗證：停用 MCP 與 config 隔離由 `settings.yaml` 控制不打斷中轉設定、Schema 失敗重試 1 次再判 `invalid`、美元記 `"unrecorded"`、超過 `max_daily_tokens=300000` 或 `max_daily_calls=10` 即使重啟腳本仍拒絕呼叫。
+* \[x\] **E1（4 頻道與指令，離線 Mock 已證）**：`test_r1_emergency_paths.py` 與 `test_r2_single_engine_and_gate.py` 驗證 `/status` 修復、`/kill` 與 `/pause` 接真撤單平倉、未綁定 callback fail-closed、未授權全指令攔截、審批按鈕一次性 nonce＋過期。
+* \[x\] **E2（一鍵批准自動重啟閉環，離線真 Git 已證）**：`test_r2_single_engine_and_gate.py` 驗證單一引擎鎖（systemd/supervisor 二選一）、合併後樹跑 `pytest` 才准提交、`dirty tree` 與分支白名單檢查。
+* \[x\] **E3（Codex 預算與契約，離線 Mock 已證）**：`test_r5_agent_permissions_and_budget.py` 驗證失敗記帳、系統時鐘防日期偽造、跨進程檔案鎖、零用量 fail-closed、`uncertain` 禁帶記憶規則。
 
-### F. 上雲遷移與 24/7 穩定度類
+### F. 上雲遷移與 24/7 穩定度類（全屬待實機驗證）
 
-* \[ \] **F1（Windows 先行驗證 → 無縫上雲與 90 天遷移）**：`backup_state.py` 已通過線上 SQLite WAL 熱備份與 SHA-256 校驗還原測試；待拉回本地 Windows 實跑 `probe_env.py --test-codex-exec` 與 `supervisor.py`，穩定後遷移至 GCP 東京 Ubuntu（`asia-northeast1`）。
-* \[ \] **F2（連續 7 日全自動）**：連續 7 天零人工介入正常產出 `03:10` / `07:40` / `07:53`（雙版日報）/ `08:05` 任務。（待 GCP 東京上線觀察）
+* \[ \] **F1（Windows 先行驗證 → 無縫上雲與 90 天遷移，待實機驗證）**：`backup_state.py` 已通過白名單、引擎鎖、覆寫確認、HMAC 與 SHA-256 測試，5 份 `ops/systemd/*.service` 已完成加固且 recorder 零密鑰；待拉回本地 Windows 實跑 `probe_env.py --test-codex-exec` 與 `supervisor.py`，穩定後遷移至 GCP 東京 Ubuntu（`asia-northeast1`）。
+* \[ \] **F2（連續 7 日全自動，待實機驗證）**：`ops/scheduler.py` 已完成例外隔離、持久去重與補跑，且 `job_0310_recalc_size.py` 已改由 `registry.json` 自動檢查四道門檻；尚未於實機完成連續 7 日全自動觀察。
 
 ---
 
-## 6. 下一步操作（本地 Windows 實跑驗證 → GCP 東京部署）
+## 6. 下一步操作（真錢放行前硬閘門）
 
-全專案 Phase 1–5 程式碼與 55 項防回歸單元測試已全部完成並推送至 `Alexloi4071/ScalableX-OPD-RSI` (`main`)。後續請依 [README.md](./README.md) 執行：
+R0–R10 審計修復（106 項單元與離線整合測試全綠）與 R9 產品決策（選項 A：`1x` 逐倉 USDS-M 永續）已完成。**真錢仍維持鎖定（`live_capital_unlocked: false`）**，後續順序嚴格為：
 
-1. **本地 Windows 10/11 先行驗證**：加入 `storage/` 防毒排除 → 執行 `.\init_project.ps1` → 填妥 `.env`（主網唯讀 Key + Discord 4 Webhook + Bot）→ 跑 `codex exec --help` 與 `uv run python scripts/probe_env.py --test-codex-exec` 鎖定 `config/settings.yaml` 中轉/停用 MCP 旗標 → 實測主網 WS 錄盤與 Discord `[批准合併並重啟]`。
-2. **遷移至 GCP 東京（`asia-northeast1`）Ubuntu 24.04 LTS**：安裝 `ops/systemd/nautilus-rsi-*.service` 啟動第 0 天 24/7 錄盤＋影子盤＋純 Python 排程，連續穩定 7 日後進入 40 筆 / 10 天金絲雀驗證期。
+1. **人工檢視並決定提交推送**：確認本機 R1–R10 全部變更無誤後，由使用者核准再 `git commit` / `git push`。
+2. **本地 Windows 10/11 先行實機驗證**：跑 `.\init_project.ps1`、填 `.env`（`chmod 600` / 依服務最小分發）、實測 `codex exec --help` 與 `probe_env.py --test-codex-exec`、實測主網 WS 錄盤與 Discord `/status` `/pause` `/kill`。
+3. **遷移至 GCP 東京（`asia-northeast1`）跑 14 天 0 元主網真實 L2 錄盤＋7 日全自動（F2）**：安裝加固版 5 份 `ops/systemd/nautilus-rsi-*.service`。
+4. **策略邊際驗證（`EXP-02`）**：因 `EXP-20261224-01` 已在 R8 kline 盲測誠實標記 `rejected_on_kline_blind_screen`，須以 14 日自錄主網真實 L2＋強平流設計新實驗並通過盲測與四道加量門檻。
+5. **微額金絲雀驗證**：通過 `run_testnet_check.py` 後，方可以 `\$20U` 單筆跑滿 40 筆／10 日驗證，絕不跳步。
+
 

@@ -8,6 +8,23 @@ account:
   leverage: 1
   margin_type: "ISOLATED"
 
+# R9 產品形態決策門（2026-12-25 使用者正式拍板選項 A）
+product_authorization:
+  decision: "OPTION_A_USDS_M_PERPETUAL_1X_ISOLATED"
+  product_type: "BINANCE_USDS_M_PERPETUAL"
+  approved_by_user: true
+  approved_date: "2026-12-25"
+  acknowledged_risks:
+    - "dynamic_funding_rate_1h_to_8h"
+    - "mark_price_basis_and_liquidation_mechanism"
+    - "not_equivalent_to_spot"
+  live_capital_unlocked: false
+  live_capital_blocked_until:
+    - "r10_ops_complete"
+    - "14d_mainnet_l2_recorded"
+    - "exp02_blind_and_4gates_passed"
+    - "canary_40_trades_10_days_verified"
+
 position_sizing:
   # 金絲雀驗證期硬限制（前期設計鎖定）
   canary_order_usdt: 20.0         # 2% 本金

@@ -12,10 +12,11 @@ from trading.harness.kelly_guard import CST, KellyGuard, KellyLimits
 from trading.harness.order_guard import EntryOrderIntent, OrderGuard, OrderGuardLimits, compute_harness_hash
 
 
-def test_max_3_symbols_and_250_usdt_exposure_cap() -> None:
+def test_max_3_symbols_and_250_usdt_exposure_cap(tmp_path: Path) -> None:
     limits = CorrelationLimits.from_yaml("config/risk_limits.yaml")
-    guard = CorrelationGuard(limits)
+    guard = CorrelationGuard(limits, db_path=tmp_path / "corr.db")
     now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+    guard.record_btc_price(95_000.0, now)
 
     # 3 open symbols -> 4th symbol MUST be rejected
     active = {"WIFUSDT": 20.0, "SOLUSDT": 20.0, "DOGEUSDT": 20.0}
@@ -34,9 +35,9 @@ def test_max_3_symbols_and_250_usdt_exposure_cap() -> None:
     assert ok.allowed is True
 
 
-def test_btc_5m_and_15m_crash_cancels_buys_and_enforces_30m_cooldown() -> None:
+def test_btc_5m_and_15m_crash_cancels_buys_and_enforces_30m_cooldown(tmp_path: Path) -> None:
     limits = CorrelationLimits.from_yaml("config/risk_limits.yaml")
-    guard = CorrelationGuard(limits)
+    guard = CorrelationGuard(limits, db_path=tmp_path / "btc1.db")
     t0 = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
 
     # 5m drop > 2.0% (100,000 -> 97,500 = -2.5%)
@@ -52,12 +53,14 @@ def test_btc_5m_and_15m_crash_cancels_buys_and_enforces_30m_cooldown() -> None:
     assert blocked.allowed is False
     assert "btc_crash_cooldown" in blocked.reason
 
-    # Unblocked after 30m cooldown expires (t0 + 3m + 30m = t0 + 33m)
-    allowed = guard.check_new_entry("WIFUSDT", 20.0, {}, 1000.0, t0 + timedelta(minutes=34))
+    # Unblocked after 30m cooldown expires (t0 + 3m + 30m = t0 + 33m) with fresh BTC feed
+    t_after = t0 + timedelta(minutes=34)
+    guard.record_btc_price(97_600.0, t_after)
+    allowed = guard.check_new_entry("WIFUSDT", 20.0, {}, 1000.0, t_after)
     assert allowed.allowed is True
 
     # Separate test for 15m drop > 3.5% without 5m exceeding 2.0%
-    guard2 = CorrelationGuard(limits)
+    guard2 = CorrelationGuard(limits, db_path=tmp_path / "btc2.db")
     guard2.record_btc_price(100_000.0, t0)
     guard2.record_btc_price(98_200.0, t0 + timedelta(minutes=6))   # -1.8%
     r_15m = guard2.record_btc_price(96_300.0, t0 + timedelta(minutes=12))  # 5m drop=1.93%, 15m drop=3.7%
@@ -91,15 +94,17 @@ def test_daily_loss_minus_30_locks_until_next_08_cst_and_persists_across_restart
     assert chk_locked.allowed is False
     assert "daily_kill_switch_locked" in chk_locked.reason
 
-    # At 08:00 CST next day -> unlocked
+    # At 08:00 CST next day -> unlocked (with fresh BTC feed)
     at_unlock = datetime(2026, 12, 25, 8, 0, tzinfo=CST).astimezone(timezone.utc)
+    reloaded.record_btc_price(95_000.0, at_unlock)
     chk_open = reloaded.check_new_entry("WIFUSDT", 20.0, {}, 1000.0, at_unlock)
     assert chk_open.allowed is True
 
 
-def test_order_guard_enforces_1x_isolated_post_only_and_harness_hash() -> None:
-    og = OrderGuard.from_config("config/risk_limits.yaml")
+def test_order_guard_enforces_1x_isolated_post_only_and_harness_hash(tmp_path: Path) -> None:
+    og = OrderGuard.from_config("config/risk_limits.yaml", db_path=tmp_path / "og.db")
     now = datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+    og.correlation_guard.record_btc_price(95_000.0, now)
 
     # Reject 2x leverage
     bad_lev = og.validate_entry(

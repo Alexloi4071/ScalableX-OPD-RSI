@@ -17,27 +17,45 @@ from trading.nodes.run_sandbox import write_heartbeat
 def test_supervisor_blocks_merge_when_pytest_fails_and_approves_when_pytest_passes(tmp_path: Path) -> None:
     calls: list[list[str]] = []
 
-    # Case 1: pytest fails -> MUST abort merge and MUST NOT restart
+    # Case 1: post-merge pytest fails -> MUST run git merge --abort and MUST NOT commit or restart
     def runner_fail(cmd: Any, _cwd: Path) -> CommandOutcome:
-        calls.append(list(cmd))
-        return CommandOutcome(returncode=1, stdout="1 failed", stderr="")
+        cmd_list = list(cmd)
+        calls.append(cmd_list)
+        if "pytest" in " ".join(cmd_list):
+            return CommandOutcome(returncode=1, stdout="1 failed", stderr="")
+        return CommandOutcome(returncode=0, stdout="", stderr="")
 
-    sup_fail = EngineSupervisor(tmp_path, engine_cmd=[sys.executable, "-c", "import time; time.sleep(5)"], command_runner=runner_fail)
+    sup_fail = EngineSupervisor(
+        tmp_path,
+        engine_cmd=[sys.executable, "-c", "import time; time.sleep(5)"],
+        command_runner=runner_fail,
+        pid_lock_path=tmp_path / "fail.pid.lock",
+        engine_log_path=tmp_path / "fail.log",
+    )
     res_fail = sup_fail.approve_merge_and_restart("fix/bad-patch", perform_restart=True)
     assert res_fail.ok is False
     assert res_fail.stage_failed == "pytest"
     assert res_fail.merged is False
     assert res_fail.restarted is False
-    assert len(calls) == 1  # Never ran git checkout / merge
+    # Verify exact sequence: status -> checkout -> merge --no-commit -> pytest -> merge --abort (NO commit!)
+    assert any("merge" in c and "--no-commit" in c for c in calls)
+    assert any("merge" in c and "--abort" in c for c in calls)
+    assert not any("commit" in c for c in calls)
 
-    # Case 2: pytest passes -> merges branch and gracefully restarts managed process
+    # Case 2: post-merge pytest passes -> commits merge and gracefully restarts single managed process
     calls.clear()
 
     def runner_ok(cmd: Any, _cwd: Path) -> CommandOutcome:
         calls.append(list(cmd))
-        return CommandOutcome(returncode=0, stdout="all passed", stderr="")
+        return CommandOutcome(returncode=0, stdout="", stderr="")
 
-    sup_ok = EngineSupervisor(tmp_path, engine_cmd=[sys.executable, "-c", "import time; time.sleep(30)"], command_runner=runner_ok)
+    sup_ok = EngineSupervisor(
+        tmp_path,
+        engine_cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
+        command_runner=runner_ok,
+        pid_lock_path=tmp_path / "ok.pid.lock",
+        engine_log_path=tmp_path / "ok.log",
+    )
     pid1 = sup_ok.start_engine()
     assert sup_ok.is_running() is True
     try:
@@ -48,7 +66,7 @@ def test_supervisor_blocks_merge_when_pytest_fails_and_approves_when_pytest_pass
         assert res_ok.restarted is True
         pid2 = sup_ok.pid
         assert pid2 is not None and pid2 != pid1
-        assert any("merge" in c for c in calls)
+        assert any("commit" in c for c in calls)
     finally:
         sup_ok.stop_engine()
         assert sup_ok.is_running() is False
@@ -112,7 +130,7 @@ async def test_discord_controller_enforces_admin_id_and_handles_commands(tmp_pat
     assert unauth.ok is False and unauth.authorized is False
     assert events == []
 
-    # Authorized admin executes /status, /pause, /kill, /registry, and approve
+    # Authorized admin executes /status, /pause, /kill, /registry, and nonce-gated approve
     st = await ctrl.handle_status("999999")
     assert st.ok is True and "1000.0" in st.message
 
@@ -125,5 +143,6 @@ async def test_discord_controller_enforces_admin_id_and_handles_commands(tmp_pat
     rg = await ctrl.handle_registry("999999")
     assert rg.ok is True and "EXP-20261224-01" in rg.message
 
-    ap = await ctrl.handle_approve_branch("999999", "fix/harness-01")
+    ticket = ctrl.issue_approval_ticket("fix/harness-01")
+    ap = await ctrl.handle_approve_branch("999999", "fix/harness-01", nonce=ticket.nonce)
     assert ap.ok is True and "approve:fix/harness-01" in events

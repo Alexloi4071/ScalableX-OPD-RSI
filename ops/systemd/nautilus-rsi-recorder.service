@@ -1,5 +1,5 @@
 [Unit]
-Description=nautilus-binance-rsi Mainnet L2 Live Recorder (24/7)
+Description=nautilus-binance-rsi Mainnet L2 Live Recorder (24/7, Public WS Only — Zero Secrets)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,12 +7,23 @@ Wants=network-online.target
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/ScalableX-OPD-RSI
-EnvironmentFile=/home/ubuntu/ScalableX-OPD-RSI/.env
+# Public market streams require ZERO API keys or Discord tokens — intentionally NO EnvironmentFile!
 ExecStart=/home/ubuntu/ScalableX-OPD-RSI/.venv/bin/python -m trading.data.live_recorder
 Restart=always
 RestartSec=5
 StandardOutput=append:/home/ubuntu/ScalableX-OPD-RSI/storage/logs/recorder.log
 StandardError=append:/home/ubuntu/ScalableX-OPD-RSI/storage/logs/recorder.err.log
+
+# systemd Security Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+UMask=0077
+ReadWritePaths=/home/ubuntu/ScalableX-OPD-RSI/storage
 
 [Install]
 WantedBy=multi-user.target

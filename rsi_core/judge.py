@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import fmean
@@ -38,9 +39,11 @@ DEFAULT_CONCENTRATION_WARN_SHARE = 0.60
 
 
 def to_unit(pnl_usdt: float, scale_usdt: float) -> float:
-    """Map PnL (USDT) to [0.0, 1.0] where 0.5 = break-even so betting interval bounds hold."""
-    if scale_usdt <= 0.0:
-        raise ValueError(f"scale_usdt must be > 0, got {scale_usdt}")
+    """Map finite PnL (USDT) to [0.0, 1.0] where 0.5 = break-even so betting interval bounds hold."""
+    if not math.isfinite(pnl_usdt):
+        raise ValueError(f"pnl_usdt must be finite, got {pnl_usdt}")
+    if not math.isfinite(scale_usdt) or scale_usdt <= 0.0:
+        raise ValueError(f"scale_usdt must be finite > 0, got {scale_usdt}")
     return min(1.0, max(0.0, 0.5 + pnl_usdt / (2.0 * scale_usdt)))
 
 
@@ -67,6 +70,21 @@ class GateEvaluationOutcome:
     zero_diff_anomaly: bool = False
 
 
+def _filter_locked_rollouts(
+    rollouts: Sequence[Mapping[str, Any]],
+    locked_set: frozenset[str],
+) -> list[Mapping[str, Any]]:
+    filtered: list[Mapping[str, Any]] = []
+    for r in rollouts:
+        bid = str(r["bucket_window_id"])
+        if bid in locked_set:
+            pnl = float(r["net_pnl_usdt"])
+            if not math.isfinite(pnl):
+                raise ValueError(f"Rollout net_pnl_usdt must be finite, got {pnl} in bucket {bid}")
+            filtered.append(r)
+    return filtered
+
+
 def aggregate_rollouts_by_bucket(
     rollouts: Sequence[Mapping[str, Any]],
     locked_bucket_ids: Sequence[str],
@@ -76,7 +94,10 @@ def aggregate_rollouts_by_bucket(
     for r in rollouts:
         bid = str(r["bucket_window_id"])
         if bid in totals:
-            totals[bid] += float(r["net_pnl_usdt"])
+            pnl = float(r["net_pnl_usdt"])
+            if not math.isfinite(pnl):
+                raise ValueError(f"Rollout net_pnl_usdt must be finite, got {pnl} in bucket {bid}")
+            totals[bid] += pnl
     return totals
 
 
@@ -162,10 +183,10 @@ def judge_paired_rollouts(
 ) -> GateEvaluationOutcome:
     """
     Unified paired evaluation gate enforcing ALL locked criteria:
-      - Pre-locked bucket task order & count
-      - Replay latency >= real latency
+      - Pre-locked bucket task order & count (rollouts outside locked_bucket_ids are strictly excluded!)
+      - Replay latency >= real latency (finite non-negative)
       - Primary 6h portfolio time-bucket scoring with judge_bucket_scale_usdt (default $3.00)
-      - llm-honing selectors (WinLoss / PairedInterval / NoRegression + Crossed Ends rejection)
+      - llm-honing selectors (strengthened WinLoss / PairedInterval / NoRegression + Crossed Ends rejection)
       - Four mandatory promotion gates:
           (1) Mean PnL per rollout not worse (for improve)
           (2) Worst single rollout not worse
@@ -182,9 +203,14 @@ def judge_paired_rollouts(
 
     task_ids = tuple(locked_bucket_ids)
     check_paired_tasks_locked(task_ids, task_ids)
+    locked_set = frozenset(task_ids)
 
-    cand_buckets = aggregate_rollouts_by_bucket(cand_rollouts, task_ids)
-    inc_buckets = aggregate_rollouts_by_bucket(inc_rollouts, task_ids)
+    # Strictly filter rollouts to pre-locked buckets BEFORE computing any gate metrics!
+    scoped_cand = _filter_locked_rollouts(cand_rollouts, locked_set)
+    scoped_inc = _filter_locked_rollouts(inc_rollouts, locked_set)
+
+    cand_buckets = aggregate_rollouts_by_bucket(scoped_cand, task_ids)
+    inc_buckets = aggregate_rollouts_by_bucket(scoped_inc, task_ids)
     zero_diff = detect_zero_diff_anomaly(cand_buckets, inc_buckets)
 
     cand_scores = tuple(to_unit(cand_buckets[t], bucket_scale_usdt) for t in task_ids)
@@ -217,9 +243,9 @@ def judge_paired_rollouts(
     else:
         selector_ok = (wl_dec.outcome == "select" or pi_dec.outcome == "select") and not crossed_ends
 
-    # Gate metrics in USDT
-    cand_pnls = [float(r["net_pnl_usdt"]) for r in cand_rollouts] or [0.0]
-    inc_pnls = [float(r["net_pnl_usdt"]) for r in inc_rollouts] or [0.0]
+    # Gate metrics strictly from locked-bucket scoped rollouts in USDT
+    cand_pnls = [float(r["net_pnl_usdt"]) for r in scoped_cand] or [0.0]
+    inc_pnls = [float(r["net_pnl_usdt"]) for r in scoped_inc] or [0.0]
 
     cand_total = sum(cand_buckets.values())
     inc_total = sum(inc_buckets.values())
@@ -229,8 +255,8 @@ def judge_paired_rollouts(
     worst_rollout_cand = min(cand_pnls)
     worst_rollout_inc = min(inc_pnls)
 
-    cand_days = _daily_pnls_from_rollouts(cand_rollouts) or {"empty": 0.0}
-    inc_days = _daily_pnls_from_rollouts(inc_rollouts) or {"empty": 0.0}
+    cand_days = _daily_pnls_from_rollouts(scoped_cand) or {"empty": 0.0}
+    inc_days = _daily_pnls_from_rollouts(scoped_inc) or {"empty": 0.0}
     worst_day_cand = min(cand_days.values())
     worst_day_inc = min(inc_days.values())
 
@@ -278,7 +304,7 @@ def judge_paired_rollouts(
         reasons.append("zero_diff_anomaly_candidate_identical_to_incumbent")
 
     selected = all(gates.values())
-    sym_diag = build_symbol_utc_day_diagnostic(cand_rollouts, inc_rollouts)
+    sym_diag = build_symbol_utc_day_diagnostic(scoped_cand, scoped_inc)
 
     return GateEvaluationOutcome(
         selected=selected,

@@ -186,6 +186,7 @@ def test_fsm_crash_recovery_under_3s_and_10s_reconciliation(tmp_path: Path) -> N
 
     store = PositionStateMachineStore(db_path)
     og = OrderGuard.from_config("config/risk_limits.yaml", db_path=db_path)
+    og.correlation_guard.record_btc_price(95_000.0, now)
     rl = RolloutLogger(db_path=db_path, rollouts_dir=rollouts_dir)
     coord = StrategyExecutionCoordinator(og, store, rl, strategy_version="v1.0.0", memory_hash="mem1")
 

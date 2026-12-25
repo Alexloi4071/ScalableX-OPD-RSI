@@ -69,11 +69,17 @@ class StrictSandboxSettings:
         s = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
         r = yaml.safe_load(Path(risk_limits_path).read_text(encoding="utf-8"))
         sim = s["execution_sim"]
+        prob_fill = float(sim["prob_fill_on_limit"])
+        latency_ms = float(sim["simulated_latency_ms"])
+        if prob_fill != 0.0:
+            raise ValueError(f"Mode A forbids prob_fill_on_limit != 0.0 (got {prob_fill})")
+        if latency_ms < 250.0:
+            raise ValueError(f"Mode A requires simulated_latency_ms >= 250.0 (got {latency_ms})")
         return cls(
             starting_balance_usdt=float(r["account"]["initial_equity_usdt"]),
             default_leverage=Decimal(str(r["account"]["leverage"])),
-            prob_fill_on_limit=float(sim["prob_fill_on_limit"]),
-            simulated_latency_ms=float(sim["simulated_latency_ms"]),
+            prob_fill_on_limit=prob_fill,
+            simulated_latency_ms=latency_ms,
             reconcile_interval_sec=float(s["binance"]["reconcile_interval_sec"]),
         )
 
@@ -377,57 +383,123 @@ async def run_shadow_paper_daemon(
     )
     logic = DeepBidStrategyLogic(params=params, coordinator=coordinator)
 
+    from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
+    from ops.notifier_discord import DiscordWebhookNotifier
+
+    notifier = DiscordWebhookNotifier.from_env()
+    broker_adapter = SandboxFsmBrokerAdapter(db_path=db_path, fsm_store=fsm_store, coordinator=coordinator)
+    emergency_executor = EmergencyExecutor(
+        broker=broker_adapter,
+        correlation_guard=corr,
+        db_path=db_path,
+        notifier=notifier,
+    )
+
+    from trading.execution.mode_a_simulator import ModeAExecutionSimulator, ReplayEvent
+
+    boot_now = datetime.now(timezone.utc)
+    # Resolve any stuck transient FSM states (CANCELING / ERROR_RETRY / PLACING / expired RESTING)
+    fsm_store.resolve_recovered_stuck_states(remote_qty_by_symbol=fsm_store.active_in_position_qty(), now_utc=boot_now)
+
+    # R1 post-restart locked flatten confirmation: if kill switch is already locked on boot, flatten & cancel!
+    if corr.is_kill_switch_locked(boot_now):
+        await emergency_executor.execute_flatten_and_cancel(
+            reason="startup_already_locked_reconfirm",
+            lock_kill_switch=True,
+        )
+
     if symbols:
         target_syms, bench_syms = [s.upper() for s in symbols], ["BTCUSDT"]
     else:
         target_syms, bench_syms = _load_symbols_for_cli(None, settings_path)
 
-    best_bid_by_sym: dict[str, float] = {}
+    def _schedule_emergency(coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(coro)
+        except RuntimeError:
+            asyncio.run(coro)
+
+    def _on_sim_btc_crash(reason: str) -> None:
+        if broker_adapter.get_open_order_count() > 0:
+            _schedule_emergency(emergency_executor.execute_cancel_resting_buys(reason))
+
+    def _on_sim_kill_switch(reason: str) -> None:
+        _schedule_emergency(
+            emergency_executor.execute_flatten_and_cancel(reason=reason, lock_kill_switch=True)
+        )
+
+    strict_cfg = StrictSandboxSettings.from_yaml(settings_path, risk_limits_path)
+    simulator = ModeAExecutionSimulator(
+        params=params,
+        logic=logic,
+        coordinator=coordinator,
+        fsm_store=fsm_store,
+        order_guard=order_guard,
+        simulated_latency_ms=strict_cfg.simulated_latency_ms,
+        maker_fee_rate=float(sim["maker_fee_rate"]),
+        taker_fee_rate=float(sim["taker_fee_rate"]),
+        initial_equity_usdt=kelly.current_equity_usdt,
+        order_notional_usdt=None,  # dynamically tracks KellyGuard.current_cap_usdt
+        on_btc_crash_cb=_on_sim_btc_crash,
+        on_kill_switch_cb=_on_sim_kill_switch,
+    )
+    simulator.sync_recovered_exchange_positions(fsm_store.active_in_position_qty())
+
     candle_state: dict[str, dict[str, Any]] = {}
-    daily_realized_pnl = 0.0
     events_processed = 0
+    last_ws_event_mono = 0.0
     reconcile_count = 0
     heartbeat_path = Path(paths["logs_dir"]) / "engine_heartbeat.json"
 
     def _on_ws_event(ev: ParsedStreamEvent) -> None:
-        nonlocal events_processed, daily_realized_pnl
+        nonlocal events_processed, last_ws_event_mono
         events_processed += 1
+        last_ws_event_mono = time.monotonic()
         now_dt = datetime.fromtimestamp(ev.event_time_ms / 1000.0, tz=timezone.utc)
         sym = ev.symbol.upper()
         rec = ev.record
 
         if ev.stream_type == "mark_price":
             tracker.apply_mark_price_event(rec, now_utc=now_dt)
+            mp = float(rec.get("mark_price") or 0.0)
+            if mp > 0.0:
+                simulator.process_event(ReplayEvent(now_dt, "mark_price", sym, {"mark_price": mp}))
             return
 
         if ev.stream_type == "force_order":
             notional = float(rec.get("notional_usdt") or 0.0)
             side = str(rec.get("side", "")).upper()
-            if notional > 0:
-                logic.on_force_order(sym, side, notional, now_dt)
+            if notional > 0.0:
+                simulator.process_event(
+                    ReplayEvent(now_dt, "force_order", sym, {"side": side, "notional_usdt": notional})
+                )
             return
 
         if ev.stream_type == "depth20":
             best_bid = float(rec.get("best_bid_price") or 0.0)
             top5_notional = float(rec.get("top5_bid_notional_usdt") or 0.0)
-            if best_bid > 0:
-                best_bid_by_sym[sym] = best_bid
-                logic.on_depth_snapshot(sym, top5_notional, now_dt)
+            if best_bid > 0.0:
+                payload: dict[str, Any] = {
+                    "best_bid": best_bid,
+                    "top5_bid_notional_usdt": top5_notional,
+                }
+                if rec.get("bids"):
+                    payload["bids"] = rec["bids"]
+                simulator.process_event(ReplayEvent(now_dt, "depth", sym, payload))
             return
 
         if ev.stream_type == "agg_trade":
             px = float(rec.get("price") or 0.0)
-            notional = float(rec.get("notional_usdt") or 0.0)
+            qty = float(rec.get("qty") or 0.0)
+            if qty <= 0.0 and px > 0.0:
+                notional = float(rec.get("notional_usdt") or 0.0)
+                qty = notional / px if notional > 0.0 else 0.0
             is_bm = bool(rec.get("is_buyer_maker", False))
-            if px <= 0:
+            if px <= 0.0:
                 return
             if sym == "BTCUSDT":
-                btc_res = corr.record_btc_price(px, now_dt)
-                if btc_res.triggered and btc_res.cancel_all_resting_buys:
-                    for pos in list(fsm_store.open_positions()):
-                        if pos.state in (PositionState.PLACING, PositionState.RESTING):
-                            fsm_store.transition(pos.rollout_id, PositionState.CANCELING, now_dt)
-                            fsm_store.transition(pos.rollout_id, PositionState.IDLE, now_dt)
+                simulator.process_event(ReplayEvent(now_dt, "btc_price", "BTCUSDT", {"price": px}))
                 return
 
             # Build causal 1-minute bar for RollingATR
@@ -440,58 +512,20 @@ async def run_shadow_paper_daemon(
                 bar["l"] = min(bar["l"], px)
                 bar["c"] = px
             else:
-                logic.on_bar(sym, bar["h"], bar["l"], bar["c"])
+                simulator.process_event(
+                    ReplayEvent(now_dt, "bar", sym, {"high": bar["h"], "low": bar["l"], "close": bar["c"]})
+                )
                 candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
 
-            logic.on_agg_trade(sym, is_bm, notional, now_dt)
-
-            # Evaluate Mode A strict trade-through fills & triple-barrier exits for active positions
-            for pos in list(fsm_store.open_positions()):
-                if pos.symbol != sym:
-                    continue
-                if pos.state == PositionState.RESTING and pos.entry_price is not None and px < pos.entry_price:
-                    fsm_store.transition(
-                        pos.rollout_id,
-                        PositionState.IN_POSITION,
+            if qty > 0.0:
+                simulator.process_event(
+                    ReplayEvent(
                         now_dt,
-                        entry_price=pos.entry_price,
-                        opened_ts_utc=now_dt,
+                        "agg_trade",
+                        sym,
+                        {"price": px, "qty": qty, "is_buyer_maker": is_bm},
                     )
-                elif pos.state == PositionState.IN_POSITION:
-                    decision = evaluate_triple_barrier_exit(pos, last_trade_price=px, now_utc=now_dt, params=params)
-                    if decision.should_exit and decision.exit_reason and decision.exit_price is not None:
-                        fee = (
-                            (pos.notional_usdt or 0.0) * params.maker_fee_rate
-                            + (decision.exit_price * (pos.qty or 0.0))
-                            * (params.maker_fee_rate if decision.is_maker else params.taker_fee_rate)
-                        )
-                        rec = coordinator.finalize_exit(
-                            rollout_id=pos.rollout_id,
-                            exit_price=decision.exit_price,
-                            exit_ts_utc=now_dt,
-                            exit_reason=decision.exit_reason,
-                            fee_usdt=fee,
-                        )
-                        daily_realized_pnl += rec.net_pnl_usdt
-                        kelly.current_equity_usdt = round(kelly.current_equity_usdt + rec.net_pnl_usdt, 6)
-                        corr.evaluate_daily_loss(
-                            daily_realized_pnl_usdt=daily_realized_pnl,
-                            unrealized_pnl_usdt=0.0,
-                            equity_usdt=kelly.current_equity_usdt,
-                            now_utc=now_dt,
-                        )
-
-            # Evaluate new entry if flat on this symbol
-            if sym in best_bid_by_sym and sym not in fsm_store.active_positions_notional():
-                _, approval, pos = logic.evaluate_entry(
-                    symbol=sym,
-                    best_bid=best_bid_by_sym[sym],
-                    equity_usdt=kelly.current_equity_usdt,
-                    order_notional_usdt=kelly.current_cap_usdt,
-                    now_utc=now_dt,
                 )
-                if approval and approval.approved and pos is not None:
-                    fsm_store.transition(pos.rollout_id, PositionState.RESTING, now_dt)
 
     rec_cfg = RecorderConfig(
         ws_public_url=str(b_cfg["ws_public_url"]),
@@ -515,13 +549,59 @@ async def run_shadow_paper_daemon(
         nonlocal reconcile_count
         while not stop_event.is_set():
             now_dt = datetime.now(timezone.utc)
-            local_qty = fsm_store.active_in_position_qty()
-            fsm_store.reconcile_positions(remote_qty_by_symbol=local_qty, now_utc=now_dt)
+            # Advance time-based resting expiries, cancel completions, and TTL exits
+            simulator.on_timer(now_dt)
+
+            # Periodically evaluate realized + unrealized daily loss kill switch (even while positions stay open)
+            ks_live = corr.evaluate_daily_loss(
+                daily_realized_pnl_usdt=corr.current_daily_realized_pnl(now_dt),
+                unrealized_pnl_usdt=simulator.compute_unrealized_pnl(),
+                equity_usdt=kelly.current_equity_usdt,
+                now_utc=now_dt,
+            )
+            if ks_live.flatten_all_and_cancel and (
+                broker_adapter.get_open_order_count() > 0 or broker_adapter.get_open_position_count() > 0
+            ):
+                await emergency_executor.execute_flatten_and_cancel(
+                    reason=ks_live.reason,
+                    lock_kill_switch=True,
+                )
+            # If kill switch became locked externally (e.g. Discord /kill), enforce flatten immediately
+            elif corr.is_kill_switch_locked(now_dt) and (
+                broker_adapter.get_open_order_count() > 0 or broker_adapter.get_open_position_count() > 0
+            ):
+                await emergency_executor.execute_flatten_and_cancel(
+                    reason="external_kill_switch_enforced",
+                    lock_kill_switch=True,
+                )
+
+            # R4 P0 #16: Real reconciliation against independent simulated exchange ledger (NEVER local vs local!)
+            reconcile_rep = fsm_store.reconcile_positions(
+                remote_qty_by_symbol=simulator.exchange_positions_qty(),
+                now_utc=now_dt,
+            )
             reconcile_count += 1
+            if reconcile_rep.drift_detected:
+                notifier.send_sync(
+                    "alerts",
+                    title="⚠️ 10s 對帳偵測到倉位漂移 (Reconcile Drift)",
+                    description=(
+                        f"phantom={reconcile_rep.phantom_remote_symbols}, "
+                        f"missing={reconcile_rep.missing_remote_symbols}, "
+                        f"mismatch={reconcile_rep.qty_mismatch_symbols}"
+                    ),
+                    color=0xE74C3C,
+                )
+
+            ws_live = last_ws_event_mono > 0.0 and (time.monotonic() - last_ws_event_mono) <= 30.0
             write_heartbeat(
                 heartbeat_path,
                 extra={
                     "mode": "sandbox_mode_a",
+                    "ws_connected": ws_live,
+                    "paused": corr.is_paused(),
+                    "kill_switch_locked": corr.is_kill_switch_locked(now_dt),
+                    "reconcile_drift": reconcile_rep.drift_detected,
                     "equity_usdt": kelly.current_equity_usdt,
                     "allowed_cap_usdt": kelly.current_cap_usdt,
                     "open_positions": len(fsm_store.open_positions()),
@@ -533,6 +613,13 @@ async def run_shadow_paper_daemon(
                 await asyncio.wait_for(stop_event.wait(), timeout=reconcile_sec)
             except asyncio.TimeoutError:
                 continue
+
+    import os
+
+    from ops.supervisor import acquire_single_engine_pid_lock, release_single_engine_pid_lock
+
+    pid_lock_path = Path(paths["logs_dir"]) / "engine.pid.lock"
+    acquire_single_engine_pid_lock(pid_lock_path, os.getpid())
 
     rec_task = asyncio.create_task(recorder.run())
     hb_task = asyncio.create_task(_heartbeat_and_reconcile_loop())
@@ -547,6 +634,8 @@ async def run_shadow_paper_daemon(
         recorder.stop()
         await asyncio.gather(rec_task, hb_task, return_exceptions=True)
         raise
+    finally:
+        release_single_engine_pid_lock(pid_lock_path, expected_pid=os.getpid())
 
     return {
         "symbols": target_syms,

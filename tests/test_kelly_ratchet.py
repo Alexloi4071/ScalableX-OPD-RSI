@@ -32,8 +32,8 @@ def test_canary_lock_enforces_20_usdt_until_40_trades_10_days_and_gates() -> Non
     cap1 = compute_quarter_kelly_cap_usdt(
         equity_usdt=1000.0,
         win_rate=0.65,
-        avg_win_usdt=1.0,
-        avg_loss_usdt=0.5,
+        avg_win_return_pct=0.02,
+        avg_loss_return_pct=0.01,
         canary=CanaryProgress(completed_trades=39, distinct_trade_days=10, four_gates_passed=True),
         limits=limits,
     )
@@ -43,8 +43,8 @@ def test_canary_lock_enforces_20_usdt_until_40_trades_10_days_and_gates() -> Non
     cap2 = compute_quarter_kelly_cap_usdt(
         equity_usdt=1000.0,
         win_rate=0.65,
-        avg_win_usdt=1.0,
-        avg_loss_usdt=0.5,
+        avg_win_return_pct=0.02,
+        avg_loss_return_pct=0.01,
         canary=CanaryProgress(completed_trades=40, distinct_trade_days=9, four_gates_passed=True),
         limits=limits,
     )
@@ -54,19 +54,30 @@ def test_canary_lock_enforces_20_usdt_until_40_trades_10_days_and_gates() -> Non
     cap3 = compute_quarter_kelly_cap_usdt(
         equity_usdt=1000.0,
         win_rate=0.65,
-        avg_win_usdt=1.0,
-        avg_loss_usdt=0.5,
+        avg_win_return_pct=0.02,
+        avg_loss_return_pct=0.01,
         canary=CanaryProgress(completed_trades=40, distinct_trade_days=10, four_gates_passed=False),
         limits=limits,
     )
     assert cap3 == pytest.approx(20.0)
 
+    # Unlocked with mid-range edge (W=L=2.5%, p=50.2%) -> 1/4 Kelly = $40.00 (strictly between $20 and $80)
+    cap_mid = compute_quarter_kelly_cap_usdt(
+        equity_usdt=1000.0,
+        win_rate=0.502,
+        avg_win_return_pct=0.025,
+        avg_loss_return_pct=0.025,
+        canary=CanaryProgress(completed_trades=40, distinct_trade_days=10, four_gates_passed=True),
+        limits=limits,
+    )
+    assert cap_mid == pytest.approx(40.0)
+
     # Unlocked with strong edge -> 1/4 Kelly hard-capped at $80U (8% of $1000)
     cap_unlocked = compute_quarter_kelly_cap_usdt(
         equity_usdt=1000.0,
         win_rate=0.65,
-        avg_win_usdt=1.0,
-        avg_loss_usdt=0.5,
+        avg_win_return_pct=0.02,
+        avg_loss_return_pct=0.01,
         canary=CanaryProgress(completed_trades=40, distinct_trade_days=10, four_gates_passed=True),
         limits=limits,
     )

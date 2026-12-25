@@ -160,25 +160,27 @@ def test_forbidden_terms_blocks_before_spending_budget(tmp_path: Path):
 
 def test_budget_hard_breaker_persists_across_restarts_for_tokens_and_calls(tmp_path: Path):
     budget_file = tmp_path / "budget_summary.json"
+    day = ["2026-12-25"]
 
     # 1. Token cap (300,000) enforced across a brand-new BudgetLedger instance (simulated restart)
-    ledger1 = BudgetLedger(path=budget_file, max_daily_tokens=300_000, max_daily_calls=10)
-    ledger1.record_usage(tokens=300_000, calls=2, date_cst="2026-12-25")
+    ledger1 = BudgetLedger(path=budget_file, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: day[0])
+    ledger1.record_usage(tokens=300_000, calls=2)
 
-    restarted_ledger = BudgetLedger(path=budget_file, max_daily_tokens=300_000, max_daily_calls=10)
+    restarted_ledger = BudgetLedger(path=budget_file, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: day[0])
     with pytest.raises(BudgetExceededError, match="daily_token_cap_reached"):
-        restarted_ledger.assert_within_budget(date_cst="2026-12-25")
+        restarted_ledger.assert_within_budget()
 
-    # Next UTC+8 date rolls over cleanly
-    assert restarted_ledger.assert_within_budget(date_cst="2026-12-26").total_tokens == 0
+    # Next UTC+8 system clock date rolls over cleanly (while preserving prior day's record)
+    day[0] = "2026-12-26"
+    assert restarted_ledger.assert_within_budget().total_tokens == 0
 
     # 2. Call cap (10) enforced across restart
     budget_file_calls = tmp_path / "budget_calls.json"
-    ledger_c1 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10)
+    ledger_c1 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: "2026-12-25")
     for _ in range(10):
-        ledger_c1.record_usage(tokens=1_000, calls=1, date_cst="2026-12-25")
+        ledger_c1.record_usage(tokens=1_000, calls=1)
 
-    ledger_c2 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10)
+    ledger_c2 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: "2026-12-25")
     with pytest.raises(BudgetExceededError, match="daily_call_cap_reached"):
-        ledger_c2.assert_within_budget(date_cst="2026-12-25")
-    assert ledger_c2.load("2026-12-25").total_usd == "unrecorded"
+        ledger_c2.assert_within_budget()
+    assert ledger_c2.load().total_usd == "unrecorded"

@@ -54,6 +54,23 @@ class EvaluationResult:
             len(self.task_ids) == len(self.candidate_scores) == len(self.incumbent_scores),
             "task_ids, candidate_scores, and incumbent_scores must have equal length",
         )
+        require(
+            all(isinstance(t, str) and t.strip() != "" for t in self.task_ids),
+            "all task_ids must be non-empty strings",
+        )
+        require(
+            len(set(self.task_ids)) == len(self.task_ids),
+            "task_ids must be unique (duplicate buckets cannot be double-counted)",
+        )
+        for idx, (c_score, i_score) in enumerate(zip(self.candidate_scores, self.incumbent_scores, strict=True)):
+            require(
+                math.isfinite(c_score) and 0.0 <= c_score <= 1.0,
+                f"candidate_scores[{idx}]={c_score!r} must be finite and in [0, 1]",
+            )
+            require(
+                math.isfinite(i_score) and 0.0 <= i_score <= 1.0,
+                f"incumbent_scores[{idx}]={i_score!r} must be finite and in [0, 1]",
+            )
 
     @property
     def candidate_mean(self) -> float:
@@ -66,12 +83,13 @@ class EvaluationResult:
 
 @dataclass(frozen=True)
 class SelectionDecision:
-    """Result returned by a selector policy."""
+    """Result returned by a selector policy, bound to the evaluated candidate_id when provided."""
 
     outcome: str  # "select" | "reject"
     policy: str
     reason: str
     metrics: Mapping[str, float] = field(default_factory=dict)
+    candidate_id: str | None = None
 
 
 GATE_METRIC_NAMES = (

@@ -161,22 +161,57 @@ class LiquidationPulseDetector:
         )
 
 
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from typing import Mapping
+
+
+@dataclass(frozen=True)
+class SymbolPrecision:
+    """Exchange tickSize / stepSize filter for a trading symbol."""
+
+    tick_size: Decimal = Decimal("0.0001")
+    step_size: Decimal = Decimal("0.0001")
+    min_notional_usdt: float = 5.0
+
+
+def align_price_down(price: float, tick_size: Decimal) -> float:
+    if tick_size <= 0:
+        raise ValueError(f"tick_size must be positive, got {tick_size}")
+    steps = (Decimal(str(price)) / tick_size).to_integral_value(rounding=ROUND_FLOOR)
+    return float(max(Decimal("1"), steps) * tick_size)
+
+
+def align_price_up(price: float, tick_size: Decimal) -> float:
+    if tick_size <= 0:
+        raise ValueError(f"tick_size must be positive, got {tick_size}")
+    steps = (Decimal(str(price)) / tick_size).to_integral_value(rounding=ROUND_CEILING)
+    return float(max(Decimal("1"), steps) * tick_size)
+
+
+def align_qty_down(qty: float, step_size: Decimal) -> float:
+    if step_size <= 0:
+        raise ValueError(f"step_size must be positive, got {step_size}")
+    steps = (Decimal(str(qty)) / step_size).to_integral_value(rounding=ROUND_FLOOR)
+    return float(max(Decimal("0"), steps) * step_size)
+
+
 def compute_deep_bid_limit_price(
     best_bid: float,
     atr: float,
     params: DeepBidStrategyParams,
     price_precision: int = 4,
+    tick_size: Decimal | None = None,
 ) -> float:
-    """Compute a Post-Only BUY limit price strictly below best_bid by k * ATR."""
+    """Compute a Post-Only BUY limit price strictly below best_bid by k * ATR, aligned to tick_size."""
     if best_bid <= 0.0 or atr <= 0.0:
         raise ValueError(f"best_bid ({best_bid}) and atr ({atr}) must be positive")
-    tick = 10.0 ** (-price_precision)
+    tick_d = tick_size if tick_size is not None else Decimal("10") ** (-price_precision)
     raw = best_bid - params.bid_depth_atr_multiplier * atr
-    # Floor to price precision and guarantee strictly below best_bid for Post-Only GTX
-    rounded = round(raw, price_precision)
-    if rounded >= best_bid:
-        rounded = round(best_bid - tick, price_precision)
-    return max(tick, rounded)
+    aligned = align_price_down(raw, tick_d)
+    best_bid_d = Decimal(str(best_bid))
+    if Decimal(str(aligned)) >= best_bid_d:
+        aligned = align_price_down(float(best_bid_d - tick_d), tick_d)
+    return max(float(tick_d), aligned)
 
 
 def evaluate_triple_barrier_exit(
@@ -186,11 +221,13 @@ def evaluate_triple_barrier_exit(
     now_utc: datetime,
     params: DeepBidStrategyParams,
     strict_mode_a_tp: bool = True,
+    allow_tp: bool = True,
 ) -> ExitDecision:
     """
     Evaluate Triple-Barrier exit conditions for an open LONG position:
-      1. Upper barrier (TAKE_PROFIT): under Mode A strict fill, trade_px > tp_price fills Maker at tp_price.
-      2. Lower barrier (HARD_STOP): last_trade_price <= sl_price -> Market IOC with penalty slippage.
+      1. Lower barrier (HARD_STOP): last_trade_price <= sl_price -> Market IOC with penalty slippage.
+      2. Upper barrier (TAKE_PROFIT): under Mode A strict fill, trade_px > tp_price fills Maker at tp_price
+         (disabled on mark_price ticks via allow_tp=False so Maker TP never fills without a trade).
       3. Vertical barrier (TTL_FLATTEN): now_utc >= ttl_deadline_utc -> Market IOC with penalty slippage.
     """
     if pos.state != PositionState.IN_POSITION:
@@ -210,7 +247,7 @@ def evaluate_triple_barrier_exit(
         )
 
     # 2. Upper barrier (Maker Take-Profit)
-    if pos.tp_price is not None:
+    if allow_tp and pos.tp_price is not None:
         tp_hit = (last_trade_price > pos.tp_price) if strict_mode_a_tp else (last_trade_price >= pos.tp_price)
         if tp_hit:
             return ExitDecision(
@@ -244,15 +281,29 @@ class DeepBidStrategyLogic:
         params: DeepBidStrategyParams,
         coordinator: StrategyExecutionCoordinator,
         price_precision_by_symbol: dict[str, int] | None = None,
+        symbol_precision_map: Mapping[str, SymbolPrecision] | None = None,
     ) -> None:
         self.params = params
         self.coordinator = coordinator
         self.price_precision_by_symbol = {
             k.upper(): int(v) for k, v in (price_precision_by_symbol or {}).items()
         }
+        self.symbol_precision_map: dict[str, SymbolPrecision] = {
+            k.upper(): v for k, v in (symbol_precision_map or {}).items()
+        }
         self._detectors: dict[str, LiquidationPulseDetector] = {}
         self._atrs: dict[str, RollingATR] = {}
         self._seq = 0
+
+    def _precision_for(self, symbol: str) -> SymbolPrecision:
+        sym = symbol.upper()
+        if sym in self.symbol_precision_map:
+            return self.symbol_precision_map[sym]
+        p_prec = self.price_precision_by_symbol.get(sym, 4)
+        return SymbolPrecision(
+            tick_size=Decimal("10") ** (-p_prec),
+            step_size=Decimal("0.0001"),
+        )
 
     def _detector(self, symbol: str) -> LiquidationPulseDetector:
         sym = symbol.upper()
@@ -296,11 +347,21 @@ class DeepBidStrategyLogic:
         if not atr_est.ready or atr_est.value <= 0.0:
             return pulse, None, None
 
-        p_prec = self.price_precision_by_symbol.get(sym, 4)
-        limit_px = compute_deep_bid_limit_price(best_bid, atr_est.value, self.params, price_precision=p_prec)
-        # Floor qty to 4 decimals so rounding up never breaches KellyGuard notional cap
-        qty = int((order_notional_usdt / limit_px) * 10_000) / 10_000.0
-        tp_px = round(limit_px * (1.0 + self.params.take_profit_pct), p_prec)
+        spec = self._precision_for(sym)
+        limit_px = compute_deep_bid_limit_price(
+            best_bid,
+            atr_est.value,
+            self.params,
+            tick_size=spec.tick_size,
+        )
+        # Floor qty strictly to symbol step_size so rounding never breaches KellyGuard cap
+        qty = align_qty_down(order_notional_usdt / limit_px, spec.step_size)
+        if qty <= 0.0:
+            return pulse, OrderApproval(approved=False, reason="qty_rounded_to_zero_by_step_size"), None
+
+        tp_px = align_price_up(limit_px * (1.0 + self.params.take_profit_pct), spec.tick_size)
+        if tp_px <= limit_px:
+            tp_px = float(Decimal(str(limit_px)) + spec.tick_size)
 
         self._seq += 1
         rollout_id = f"{self.params.strategy_version}-{sym}-{int(now_utc.timestamp())}-{self._seq:04d}"
@@ -315,6 +376,7 @@ class DeepBidStrategyLogic:
             ttl_minutes=self.params.ttl_minutes,
             hard_stop_pct=self.params.hard_stop_pct,
             take_profit_price=tp_px,
+            price_tick_size=float(spec.tick_size),
         )
         approval, pos = self.coordinator.request_entry(
             rollout_id=rollout_id,
@@ -334,10 +396,12 @@ class DeepBidStrategy(NautilusBaseStrategy):
         params: DeepBidStrategyParams,
         coordinator: StrategyExecutionCoordinator,
         price_precision_by_symbol: dict[str, int] | None = None,
+        symbol_precision_map: Mapping[str, SymbolPrecision] | None = None,
     ) -> None:
         super().__init__(config=config, coordinator=coordinator)
         self.logic = DeepBidStrategyLogic(
             params=params,
             coordinator=coordinator,
             price_precision_by_symbol=price_precision_by_symbol,
+            symbol_precision_map=symbol_precision_map,
         )

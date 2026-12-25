@@ -62,11 +62,14 @@ def test_dual_signal_liquidation_pulse_force_order_and_agg_sell_depth_drop() -> 
 
 
 def test_mode_a_nautilus_backtest_engine_config() -> None:
+    from nautilus_trader.model.identifiers import Venue
+
     engine = build_mode_a_backtest_engine(starting_balance_usdt=1000.0, simulated_latency_ms=250.0)
     try:
-        venue = list(engine.kernel.cache.accounts())[0] if engine.kernel.cache.accounts() else None
-        assert engine is not None
-        assert venue is not None or True  # venue instantiated cleanly with Mode A FillModel & L2_MBP
+        venues = engine.list_venues()
+        assert Venue("BINANCE") in venues
+        with pytest.raises(ValueError, match="simulated_latency_ms"):
+            build_mode_a_backtest_engine(starting_balance_usdt=1000.0, simulated_latency_ms=50.0)
     finally:
         engine.dispose()
 
@@ -87,6 +90,8 @@ def _build_synthetic_multi_bucket_events() -> tuple[list[ReplayEvent], list[str]
     # One clean liquidation wick + rebound inside each of the 4 6h buckets
     for b_idx in range(4):
         t = base_day + timedelta(hours=b_idx * 6, minutes=20)
+        # Fresh BTCUSDT benchmark tick (fail-closed BTC freshness requirement)
+        events.append(ReplayEvent(t, "btc_price", "BTCUSDT", {"price": 95_000.0}))
         # Depth best_bid = 0.2000
         events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": 0.2000, "top5_bid_notional_usdt": 150_000.0}))
         # Force order triggers deep bid placement (k=3.0 -> limit=0.1940, k=2.5 -> limit=0.1950)

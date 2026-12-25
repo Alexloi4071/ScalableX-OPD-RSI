@@ -72,11 +72,9 @@ def test_project_codex_home_isolation_and_mcp_ban(tmp_path: Path):
     cmd = bridge.build_exec_command(schema_path=tmp_path / "s.json", workdir=tmp_path)
     assert "-c" in cmd and "mcp_servers={}" in cmd
 
-    # Actively rejects any flag trying to attach an MCP server
-    bad_cfg = CodexBridgeConfig(disable_mcp=True, extra_exec_args=("--mcp-config", "evil.json"))
-    bad_bridge = CodexAgentBridge(config=bad_cfg, budget=BudgetLedger(path=tmp_path / "budget2.json"))
+    # Actively rejects any flag trying to attach an MCP server (at config construction time)
     with pytest.raises(CodexBridgeError, match="MCP attachment is forbidden"):
-        bad_bridge.build_exec_command(schema_path=tmp_path / "s.json", workdir=tmp_path)
+        CodexBridgeConfig(disable_mcp=True, extra_exec_args=("--mcp-config", "evil.json"))
 
 
 def test_mock_headless_codex_exec_parses_ndjson_and_bills_budget(tmp_path: Path):
@@ -117,7 +115,6 @@ def test_mock_headless_codex_exec_parses_ndjson_and_bills_budget(tmp_path: Path)
     res = bridge.diagnose_bad_rollout(
         episode_id="R-MOCK-1",
         rollout_facts={"rollout_id": "R-MOCK-1", "symbol": "WIFUSDT", "net_pnl_usdt": -0.71},
-        date_cst="2026-12-25",
     )
 
     assert res.status == "ok"
@@ -128,7 +125,7 @@ def test_mock_headless_codex_exec_parses_ndjson_and_bills_budget(tmp_path: Path)
     assert len(recorded_cmds) == 1
     assert "--ignore-user-config" not in recorded_cmds[0]
 
-    state = bridge.budget.load("2026-12-25")
+    state = bridge.budget.load()
     assert state.total_calls == 1
     assert state.total_tokens == 2710
     assert state.total_usd == "unrecorded"
@@ -147,6 +144,17 @@ def test_ndjson_rejects_tool_calls_in_read_only_mode():
 
 
 def test_propose_patch_blocks_main_and_mode_a_exports_bundle(tmp_path: Path):
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo), check=True, capture_output=True)
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
     called_sandbox: list[str] = []
 
     def mock_runner(cmd, prompt, cwd, env, timeout):
@@ -163,21 +171,19 @@ def test_propose_patch_blocks_main_and_mode_a_exports_bundle(tmp_path: Path):
         budget=BudgetLedger(path=tmp_path / "b.json"),
         subprocess_runner=mock_runner,
     )
-    with pytest.raises(CodexBridgeError, match="protected branch"):
+    with pytest.raises(CodexBridgeError, match="protected"):
         bridge.propose_patch_on_branch(
             branch_name="main",
-            repo_dir=tmp_path,
+            repo_dir=repo,
             task_prompt="fix guard",
             schema_json_text="{}",
-            date_cst="2026-12-25",
         )
 
     reply = bridge.propose_patch_on_branch(
         branch_name="fix/harness-spread-guard",
-        repo_dir=tmp_path,
+        repo_dir=repo,
         task_prompt="fix guard",
         schema_json_text="{}",
-        date_cst="2026-12-25",
     )
     assert reply.total_tokens == 150
     assert called_sandbox == ["workspace-write"]

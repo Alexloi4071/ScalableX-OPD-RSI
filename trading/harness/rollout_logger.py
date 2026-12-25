@@ -60,11 +60,13 @@ CREATE TABLE IF NOT EXISTS rollouts (
     entry_ts_utc TEXT NOT NULL,
     exit_ts_utc TEXT NOT NULL,
     exit_reason TEXT NOT NULL,
+    notional_usdt REAL,
     gross_pnl_usdt REAL NOT NULL,
     fee_usdt REAL NOT NULL,
     funding_usdt REAL NOT NULL,
     funding_interval_hours INTEGER NOT NULL DEFAULT 8,
     net_pnl_usdt REAL NOT NULL,
+    return_pct REAL,
     r_multiple REAL NOT NULL,
     bucket TEXT NOT NULL,
     reviewed INTEGER NOT NULL DEFAULT 0,
@@ -84,16 +86,29 @@ CREATE TABLE IF NOT EXISTS reconcile_logs (
 """
 
 
+def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
+    if "notional_usdt" not in cols:
+        conn.execute("ALTER TABLE rollouts ADD COLUMN notional_usdt REAL")
+    if "return_pct" not in cols:
+        conn.execute("ALTER TABLE rollouts ADD COLUMN return_pct REAL")
+    if "review_attempts" not in cols:
+        conn.execute("ALTER TABLE rollouts ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0")
+    if "last_review_attempt_utc" not in cols:
+        conn.execute("ALTER TABLE rollouts ADD COLUMN last_review_attempt_utc TEXT")
+
+
 def init_state_db(db_path: Path | str) -> Path:
     """Initialize all 5 canonical SQLite WAL tables defined in GEMINI.md §6.1."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         conn.execute(ACCOUNT_STATE_TABLE_SQL)
         conn.execute(POSITIONS_TABLE_SQL)
         conn.execute(ROLLOUTS_TABLE_SQL)
+        _ensure_rollout_columns(conn)
         conn.execute(FUNDING_TABLE_SQL)
         conn.execute(RECONCILE_LOGS_TABLE_SQL)
         conn.commit()
@@ -166,7 +181,7 @@ class RolloutLogger:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
         return conn
 
     def log_rollout(
@@ -186,16 +201,34 @@ class RolloutLogger:
         harness_hash: str,
         memory_hash: str,
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
+        mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
         override_funding_usdt: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> RolloutRecord:
+        import math
+
+        if not rollout_id or not rollout_id.strip():
+            raise ValueError("rollout_id must be non-empty")
         if exit_reason not in VALID_EXIT_REASONS:
             raise ValueError(f"Invalid exit_reason {exit_reason!r}; allowed={sorted(VALID_EXIT_REASONS)}")
+        if not (
+            math.isfinite(entry_price)
+            and math.isfinite(exit_price)
+            and math.isfinite(qty)
+            and math.isfinite(fee_usdt)
+        ):
+            raise ValueError("entry_price, exit_price, qty, and fee_usdt must all be finite")
+        if entry_price <= 0.0 or exit_price <= 0.0 or qty <= 0.0:
+            raise ValueError("entry_price, exit_price, and qty must be strictly positive")
+        if override_funding_usdt is not None and not math.isfinite(override_funding_usdt):
+            raise ValueError(f"override_funding_usdt must be finite, got {override_funding_usdt}")
         if entry_ts_utc.tzinfo is None:
             entry_ts_utc = entry_ts_utc.replace(tzinfo=timezone.utc)
         if exit_ts_utc.tzinfo is None:
             exit_ts_utc = exit_ts_utc.replace(tzinfo=timezone.utc)
+        if exit_ts_utc < entry_ts_utc:
+            raise ValueError("exit_ts_utc cannot be earlier than entry_ts_utc")
 
         sym = symbol.upper().strip()
         notional_usdt = entry_price * qty
@@ -222,10 +255,12 @@ class RolloutLogger:
                 exit_ts_ms=exit_ms,
                 rates_by_ts_ms=funding_rates_by_ts_ms,
                 fallback_rate=fallback_funding_rate,
+                qty=qty,
+                mark_prices_by_ts_ms=mark_prices_by_ts_ms,
             )
 
-        # fee_usdt is a positive cost; funding_usdt is signed cashflow (<0 paid, >0 received)
-        net_pnl_usdt = gross_pnl_usdt - abs(fee_usdt) + funding_usdt
+        # Signed fee_usdt: positive = fee paid; negative = Maker rebate credited (NEVER abs(fee)!)
+        net_pnl_usdt = gross_pnl_usdt - fee_usdt + funding_usdt
         r_multiple = net_pnl_usdt / self.loss_unit_r_usdt if self.loss_unit_r_usdt > 0 else 0.0
         bad_threshold_usdt = -(self.loss_unit_r_usdt * self.bad_rollout_threshold_r)
         bucket = "bad" if net_pnl_usdt < bad_threshold_usdt - 1e-12 else "good"
@@ -248,7 +283,7 @@ class RolloutLogger:
             qty=qty,
             notional_usdt=notional_usdt,
             gross_pnl_usdt=gross_pnl_usdt,
-            fee_usdt=abs(fee_usdt),
+            fee_usdt=float(fee_usdt),
             funding_usdt=funding_usdt,
             funding_interval_hours=interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS,
             net_pnl_usdt=net_pnl_usdt,
@@ -262,58 +297,131 @@ class RolloutLogger:
             metadata=dict(metadata or {}),
         )
 
-        # 1. Write to SQLite WAL
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO rollouts (
-                    rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, symbol,
-                    entry_ts_utc, exit_ts_utc, exit_reason, gross_pnl_usdt, fee_usdt,
-                    funding_usdt, funding_interval_hours, net_pnl_usdt, r_multiple,
-                    bucket, reviewed, strategy_version, harness_hash, memory_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.rollout_id,
-                    record.trade_date_cst,
-                    record.trade_date_utc,
-                    record.bucket_window_id,
-                    record.symbol,
-                    record.entry_ts_utc,
-                    record.exit_ts_utc,
-                    record.exit_reason,
-                    record.gross_pnl_usdt,
-                    record.fee_usdt,
-                    record.funding_usdt,
-                    record.funding_interval_hours,
-                    record.net_pnl_usdt,
-                    record.r_multiple,
-                    record.bucket,
-                    record.reviewed,
-                    record.strategy_version,
-                    record.harness_hash,
-                    record.memory_hash,
-                ),
-            )
-            conn.commit()
-
-        # 2. Atomically write JSON file under storage/rollouts/YYYY-MM-DD/{rollout_id}.json
+        # Stage JSON temp file BEFORE DB insert, then append-only INSERT into SQLite, then atomic rename
         day_dir = self.rollouts_dir / record.trade_date_cst
         day_dir.mkdir(parents=True, exist_ok=True)
         final_json = day_dir / f"{record.rollout_id}.json"
         tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
-        tmp_json.write_text(json.dumps(asdict(record), indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp_json, final_json)
+        with open(tmp_json, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(asdict(record), indent=2, ensure_ascii=False))
+            fh.flush()
+            os.fsync(fh.fileno())
 
+        try:
+            with self._connect() as conn:
+                _ensure_rollout_columns(conn)
+                return_pct = (record.net_pnl_usdt / record.notional_usdt) if record.notional_usdt > 0.0 else 0.0
+                conn.execute(
+                    """
+                    INSERT INTO rollouts (
+                        rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, symbol,
+                        entry_ts_utc, exit_ts_utc, exit_reason, notional_usdt, gross_pnl_usdt, fee_usdt,
+                        funding_usdt, funding_interval_hours, net_pnl_usdt, return_pct, r_multiple,
+                        bucket, reviewed, strategy_version, harness_hash, memory_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.rollout_id,
+                        record.trade_date_cst,
+                        record.trade_date_utc,
+                        record.bucket_window_id,
+                        record.symbol,
+                        record.entry_ts_utc,
+                        record.exit_ts_utc,
+                        record.exit_reason,
+                        record.notional_usdt,
+                        record.gross_pnl_usdt,
+                        record.fee_usdt,
+                        record.funding_usdt,
+                        record.funding_interval_hours,
+                        record.net_pnl_usdt,
+                        return_pct,
+                        record.r_multiple,
+                        record.bucket,
+                        record.reviewed,
+                        record.strategy_version,
+                        record.harness_hash,
+                        record.memory_hash,
+                    ),
+                )
+                conn.commit()
+        except sqlite3.IntegrityError as exc:
+            tmp_json.unlink(missing_ok=True)
+            raise ValueError(
+                f"Duplicate rollout_id={record.rollout_id!r} already exists (rollouts table is append-only)"
+            ) from exc
+        except Exception:
+            tmp_json.unlink(missing_ok=True)
+            raise
+
+        os.replace(tmp_json, final_json)
         return record
 
-    def list_unreviewed_bad_rollouts(self) -> list[dict[str, Any]]:
+    def list_unreviewed_bad_rollouts(
+        self,
+        *,
+        now_utc: datetime | None = None,
+        retry_cooldown_sec: float = 0.0,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
+            _ensure_rollout_columns(conn)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM rollouts WHERE bucket = 'bad' AND reviewed = 0 ORDER BY exit_ts_utc ASC"
             ).fetchall()
-        return [dict(r) for r in rows]
+        items = [dict(r) for r in rows]
+        if retry_cooldown_sec <= 0.0:
+            return items
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        if ref_utc.tzinfo is None:
+            ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+        eligible: list[dict[str, Any]] = []
+        for row in items:
+            last_raw = row.get("last_review_attempt_utc")
+            if last_raw:
+                try:
+                    last_dt = datetime.fromisoformat(str(last_raw))
+                    if last_dt.tzinfo is None:
+                        last_dt = last_dt.replace(tzinfo=timezone.utc)
+                    if (ref_utc - last_dt).total_seconds() < retry_cooldown_sec:
+                        continue
+                except ValueError:
+                    pass
+            eligible.append(row)
+        return eligible
+
+    def record_invalid_review_attempt(
+        self,
+        rollout_id: str,
+        *,
+        now_utc: datetime | None = None,
+        max_invalid_attempts: int = 2,
+    ) -> tuple[int, bool]:
+        """Increment invalid attempt counter; quarantine (reviewed=-1) once attempts >= max_invalid_attempts."""
+        ts_utc = now_utc or datetime.now(timezone.utc)
+        if ts_utc.tzinfo is None:
+            ts_utc = ts_utc.replace(tzinfo=timezone.utc)
+        ts_str = ts_utc.astimezone(timezone.utc).isoformat()
+        with self._connect() as conn:
+            _ensure_rollout_columns(conn)
+            row = conn.execute(
+                "SELECT review_attempts FROM rollouts WHERE rollout_id = ?",
+                (rollout_id,),
+            ).fetchone()
+            prev = int(row[0]) if (row is not None and row[0] is not None) else 0
+            attempts = prev + 1
+            quarantined = attempts >= max(1, int(max_invalid_attempts))
+            new_reviewed = -1 if quarantined else 0
+            conn.execute(
+                """
+                UPDATE rollouts
+                SET review_attempts = ?, last_review_attempt_utc = ?, reviewed = ?
+                WHERE rollout_id = ?
+                """,
+                (attempts, ts_str, new_reviewed, rollout_id),
+            )
+            conn.commit()
+        return attempts, quarantined
 
     def mark_reviewed(self, rollout_id: str) -> None:
         with self._connect() as conn:

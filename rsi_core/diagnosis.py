@@ -198,7 +198,12 @@ class Diagnosis:
 class AnswerSchema:
     """Strict local JSON Schema checker for structured diagnosis replies."""
 
-    def __init__(self, text: str = DEFAULT_DIAGNOSIS_SCHEMA_TEXT) -> None:
+    def __init__(
+        self,
+        text: str = DEFAULT_DIAGNOSIS_SCHEMA_TEXT,
+        *,
+        min_actionable_confidence: float = 0.50,
+    ) -> None:
         try:
             schema = json.loads(text)
         except json.JSONDecodeError as exc:
@@ -213,9 +218,10 @@ class AnswerSchema:
             raise DiagnosisContractError("Schema must require cause, confidence, and explanation")
         self.text = text
         self.schema: Mapping[str, object] = schema
+        self.min_actionable_confidence = float(min_actionable_confidence)
 
     def parse(self, reply: str, episode_id: str) -> tuple[Diagnosis | None, str | None]:
-        """Parse and validate a reply against schema; returns (Diagnosis, None) or (None, error)."""
+        """Parse and validate a reply against schema + semantic contract rules."""
         cleaned = reply.strip()
         if not cleaned:
             return None, "reply is empty"
@@ -232,15 +238,30 @@ class AnswerSchema:
         explanation = str(obj["explanation"]).strip()
         if not explanation:
             return None, "answer.explanation must not be blank whitespace"
+        cause = obj["cause"]
+        confidence = float(obj["confidence"])
         rec_action = str(obj.get("recommended_action", "")).strip()
         mem_rule = obj.get("memory_rule")
         if mem_rule is not None:
             mem_rule = {k: str(v).strip() for k, v in mem_rule.items()}
+
+        # R5 semantic contract enforcement:
+        # 1. uncertain MUST abstain completely (never emit a memory_rule)
+        if cause == "uncertain" and mem_rule is not None:
+            return None, "answer.memory_rule must be null/omitted when cause is 'uncertain'"
+        # 2. Actionable causes (algorithm/model/harness) require sufficient confidence; else abstain as uncertain
+        if cause != "uncertain" and confidence < self.min_actionable_confidence:
+            return (
+                None,
+                f"answer.confidence ({confidence:.2f}) below min_actionable_confidence "
+                f"({self.min_actionable_confidence:.2f}) for actionable cause={cause!r}; use 'uncertain' instead",
+            )
+
         try:
             diag = Diagnosis(
                 episode_id=episode_id,
-                cause=obj["cause"],
-                confidence=float(obj["confidence"]),
+                cause=cause,
+                confidence=confidence,
                 explanation=explanation,
                 recommended_action=rec_action,
                 memory_rule=mem_rule,
@@ -248,6 +269,32 @@ class AnswerSchema:
             return diag, None
         except DiagnosisContractError as exc:
             return None, str(exc)
+
+
+_SENSITIVE_ENV_VARS = (
+    "BINANCE_API_KEY",
+    "BINANCE_API_SECRET",
+    "DISCORD_BOT_TOKEN",
+    "DISCORD_WEBHOOK_DAILY",
+    "DISCORD_WEBHOOK_ALERTS",
+    "DISCORD_WEBHOOK_ROLLOUTS",
+    "DISCORD_WEBHOOK_INFRA",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "AWS_SECRET_ACCESS_KEY",
+)
+
+
+def default_secret_forbidden_terms() -> tuple[str, ...]:
+    """Return active secret values from environment (len >= 8) so they can never leak into prompts/bundles."""
+    terms: list[str] = []
+    for key in _SENSITIVE_ENV_VARS:
+        val = os.environ.get(key, "").strip()
+        if len(val) >= 8:
+            terms.append(val)
+    return tuple(dict.fromkeys(terms))
 
 
 def check_forbidden_terms(text: str, forbidden_terms: Sequence[str]) -> list[str]:
@@ -281,14 +328,68 @@ class BudgetState:
         }
 
 
+import contextlib
+import threading
+
+_BUDGET_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_BUDGET_LOCKS_GUARD = threading.Lock()
+
+
+def _get_thread_lock(lock_key: str) -> threading.Lock:
+    with _BUDGET_LOCKS_GUARD:
+        lk = _BUDGET_THREAD_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.Lock()
+            _BUDGET_THREAD_LOCKS[lock_key] = lk
+        return lk
+
+
+@contextlib.contextmanager
+def _exclusive_file_lock(path: Path):
+    """Cross-thread and cross-process exclusive file lock for atomic budget updates."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f".{path.name}.lock")
+    tlock = _get_thread_lock(str(lock_path.resolve()))
+    with tlock:
+        fh = open(lock_path, "a+b")
+        try:
+            try:
+                import fcntl  # POSIX
+
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            except ImportError:
+                import msvcrt  # Windows
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+        finally:
+            try:
+                try:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except ImportError:
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            finally:
+                fh.close()
+
+
 class BudgetLedger:
     """
     Cross-restart persistent daily Codex budget hard breaker backed by storage/budget_summary.json.
 
-    Enforces:
-      - total_usd is ALWAYS "unrecorded" (rechargeable relay API has no fixed price table).
-      - Hard stop when total_tokens >= max_daily_tokens (300,000) or total_calls >= max_daily_calls (10).
-      - Failed schema retries are recorded immediately so restarts cannot bypass the cap.
+    R5 Unbypassable Hardening:
+      - Authoritative CST date comes from system clock (`clock_fn`), NEVER spoofable by caller `date_cst`.
+      - Per-date totals are retained in `days` map so alternating dates can NEVER wipe another day's usage.
+      - Cross-thread + cross-process exclusive file lock + fsync eliminates concurrent lost updates.
+      - Failed calls (subprocess error, timeout, malformed NDJSON, missing usage) are STILL billed via
+        `record_failed_call()` so repeated failures cannot bypass `max_daily_calls` or `max_daily_tokens`.
+      - Single-call token ceiling (`max_tokens_per_call`) prevents one oversized prompt from blowing cap.
+      - `total_usd` is ALWAYS `"unrecorded"`.
     """
 
     def __init__(
@@ -296,12 +397,19 @@ class BudgetLedger:
         path: Path | str = "storage/budget_summary.json",
         max_daily_tokens: int = 300_000,
         max_daily_calls: int = 10,
+        *,
+        max_tokens_per_call: int = 60_000,
+        failed_call_token_penalty: int = 2_000,
+        clock_fn: Callable[[], str] | None = None,
     ) -> None:
-        if max_daily_tokens <= 0 or max_daily_calls <= 0:
+        if max_daily_tokens <= 0 or max_daily_calls <= 0 or max_tokens_per_call <= 0:
             raise ValueError("Budget limits must be positive integers")
         self.path = Path(path)
         self.max_daily_tokens = int(max_daily_tokens)
         self.max_daily_calls = int(max_daily_calls)
+        self.max_tokens_per_call = int(max_tokens_per_call)
+        self.failed_call_token_penalty = max(1, int(failed_call_token_penalty))
+        self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
 
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "BudgetLedger":
@@ -312,36 +420,84 @@ class BudgetLedger:
             path=paths.get("budget_summary_file", "storage/budget_summary.json"),
             max_daily_tokens=int(cb.get("max_daily_tokens", 300_000)),
             max_daily_calls=int(cb.get("max_daily_calls", 10)),
+            max_tokens_per_call=int(cb.get("max_tokens_per_call", 60_000)),
         )
 
-    @staticmethod
-    def _today_cst(date_cst: str | None = None) -> str:
-        return date_cst or dt.datetime.now(CST).date().isoformat()
+    def _today_cst(self, _ignored_caller_date_cst: str | None = None) -> str:
+        """Authoritative CST date from system clock (ignores caller override to prevent date-spoofing reset)."""
+        return self._clock_fn()
+
+    def _read_raw_unlocked(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return {"days": {}}
+        raw = self.path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {"days": {}}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {"days": {}}
+        days = data.get("days")
+        if not isinstance(days, dict):
+            days = {}
+            legacy_date = data.get("date_cst")
+            if isinstance(legacy_date, str) and legacy_date:
+                days[legacy_date] = {
+                    "total_calls": int(data.get("total_calls", 0)),
+                    "total_tokens": int(data.get("total_tokens", 0)),
+                    "unrecorded_retries": int(data.get("unrecorded_retries", 0)),
+                }
+        data["days"] = days
+        return data
+
+    def _state_for_day(self, data: dict[str, Any], day: str) -> BudgetState:
+        entry = data.get("days", {}).get(day)
+        if not isinstance(entry, dict):
+            return BudgetState(date_cst=day)
+        return BudgetState(
+            date_cst=day,
+            total_calls=int(entry.get("total_calls", 0)),
+            total_tokens=int(entry.get("total_tokens", 0)),
+            total_usd="unrecorded",
+            unrecorded_retries=int(entry.get("unrecorded_retries", 0)),
+        )
+
+    def _write_unlocked(self, data: dict[str, Any], active_state: BudgetState) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        days = dict(data.get("days", {}))
+        days[active_state.date_cst] = {
+            "total_calls": active_state.total_calls,
+            "total_tokens": active_state.total_tokens,
+            "unrecorded_retries": active_state.unrecorded_retries,
+        }
+        # Retain up to 60 most recent CST dates so file stays compact while blocking date-spoof resets
+        if len(days) > 60:
+            for old_key in sorted(days)[:-60]:
+                days.pop(old_key, None)
+        payload = {
+            **active_state.to_dict(),
+            "days": days,
+        }
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.path)
 
     def load(self, date_cst: str | None = None) -> BudgetState:
         today = self._today_cst(date_cst)
-        if not self.path.exists():
-            return BudgetState(date_cst=today)
-        raw = self.path.read_text(encoding="utf-8").strip()
-        if not raw:
-            return BudgetState(date_cst=today)
-        data = json.loads(raw)
-        if data.get("date_cst") != today:
-            # New UTC+8 trading day -> fresh daily ledger
-            return BudgetState(date_cst=today)
-        return BudgetState(
-            date_cst=today,
-            total_calls=int(data.get("total_calls", 0)),
-            total_tokens=int(data.get("total_tokens", 0)),
-            total_usd="unrecorded",
-            unrecorded_retries=int(data.get("unrecorded_retries", 0)),
-        )
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            return self._state_for_day(data, today)
 
-    def _save(self, state: BudgetState) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.tmp")
-        tmp.write_text(json.dumps(state.to_dict(), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+    def check_prompt_size(self, prompt_text: str) -> int:
+        """Fail-closed pre-call single-prompt token ceiling check."""
+        est_tokens = max(1, len(prompt_text) // 3)
+        if est_tokens > self.max_tokens_per_call:
+            raise BudgetExceededError(
+                f"Single-call prompt estimate ({est_tokens} tokens) exceeds max_tokens_per_call ({self.max_tokens_per_call})"
+            )
+        return est_tokens
 
     def can_call(self, date_cst: str | None = None) -> tuple[bool, str, BudgetState]:
         state = self.load(date_cst=date_cst)
@@ -373,16 +529,24 @@ class BudgetLedger:
         is_retry: bool = False,
         date_cst: str | None = None,
     ) -> BudgetState:
-        state = self.load(date_cst=date_cst)
-        updated = BudgetState(
-            date_cst=state.date_cst,
-            total_calls=state.total_calls + max(0, int(calls)),
-            total_tokens=state.total_tokens + max(0, int(tokens)),
-            total_usd="unrecorded",
-            unrecorded_retries=state.unrecorded_retries + (1 if is_retry else 0),
-        )
-        self._save(updated)
-        return updated
+        today = self._today_cst(date_cst)
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            state = self._state_for_day(data, today)
+            updated = BudgetState(
+                date_cst=today,
+                total_calls=state.total_calls + max(0, int(calls)),
+                total_tokens=state.total_tokens + max(0, int(tokens)),
+                total_usd="unrecorded",
+                unrecorded_retries=state.unrecorded_retries + (1 if is_retry else 0),
+            )
+            self._write_unlocked(data, updated)
+            return updated
+
+    def record_failed_call(self, *, prompt_text: str = "", date_cst: str | None = None) -> BudgetState:
+        """Bill failed / timed-out / malformed calls immediately so failures can NEVER bypass budget."""
+        est = max(self.failed_call_token_penalty, len(prompt_text) // 3)
+        return self.record_usage(tokens=est, calls=1, is_retry=True, date_cst=date_cst)
 
 
 @dataclass(frozen=True)
@@ -430,9 +594,10 @@ def run_structured_diagnosis(
 ) -> DiagnosisResult:
     """
     Execute a single bad-rollout diagnosis with:
-      - pre-call forbidden_terms leak detection
-      - pre-call cross-restart budget hard breaker
-      - local JSON Schema validation
+      - pre-call forbidden_terms (+ automatic env secret) leak detection
+      - pre-call single-prompt token cap & cross-restart budget hard breaker
+      - failure billing if invoker raises an exception
+      - local JSON Schema + semantic contract validation
       - retry once with validation error feedback, else mark status="invalid"
       - full prompt/schema/input SHA-256 audit trail and cost_usd="unrecorded"
     """
@@ -442,9 +607,12 @@ def run_structured_diagnosis(
     payload_str = canonical(dict(episode_payload))
     full_prompt = prompt_instruction.strip() + "\n\n" + payload_str
 
-    leaked = check_forbidden_terms(full_prompt, forbidden_terms)
+    all_forbidden = tuple(dict.fromkeys([*default_secret_forbidden_terms(), *forbidden_terms]))
+    leaked = check_forbidden_terms(full_prompt, all_forbidden)
     if leaked:
-        raise DiagnosisContractError(f"Request contains forbidden terms (leak blocked): {leaked}")
+        raise DiagnosisContractError("Request contains forbidden terms or secrets (leak blocked)")
+
+    budget.check_prompt_size(full_prompt)
 
     prompt_digest = sha256(prompt_instruction.strip())
     schema_digest = sha256(ans_schema.text)
@@ -460,15 +628,20 @@ def run_structured_diagnosis(
     for attempt in range(1, max_attempts + 1):
         # Strictly check persistent budget BEFORE every call (including retries)
         budget.assert_within_budget(date_cst=date_cst)
-        reply = invoker(current_prompt, ans_schema.text)
+        try:
+            reply = invoker(current_prompt, ans_schema.text)
+        except Exception:
+            budget.record_failed_call(prompt_text=current_prompt, date_cst=date_cst)
+            raise
         total_in += max(0, int(reply.input_tokens))
         total_out += max(0, int(reply.output_tokens))
         last_raw = reply.text
 
         parsed, err = ans_schema.parse(reply.text, episode_id)
         is_retry_attempt = attempt > 1
+        billed_tokens = reply.total_tokens if reply.total_tokens > 0 else budget.failed_call_token_penalty
         budget.record_usage(
-            tokens=reply.total_tokens,
+            tokens=billed_tokens,
             calls=1,
             is_retry=is_retry_attempt or (parsed is None and attempt < max_attempts),
             date_cst=date_cst,

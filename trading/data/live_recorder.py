@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import time
@@ -44,6 +45,33 @@ MAX_SUBSCRIBE_BATCH_SIZE = 100
 DEFAULT_PING_INTERVAL_SEC = 180.0   # Binance sends ping every 3 minutes
 DEFAULT_PING_TIMEOUT_SEC = 600.0    # Binance disconnects if no pong within 10 minutes
 DEFAULT_MAX_MSG_PER_SEC = 8.0       # Safely below Binance 10 incoming msg/s limit
+
+
+def _parse_finite_float(val: Any) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_positive_float(val: Any) -> float | None:
+    num = _parse_finite_float(val)
+    if num is None or num <= 0.0:
+        return None
+    return num
+
+
+def _parse_positive_int(val: Any) -> int | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
 
 
 @dataclass(frozen=True)
@@ -118,14 +146,22 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
     """
     Parse either combined-stream envelope ({"stream": ..., "data": ...})
     or raw event JSON from Binance USDS-M WebSocket into a normalized ParsedStreamEvent.
-    Returns None for subscribe ACK / control frames.
+    Returns None for subscribe ACK / control frames or malformed events (never fabricates 0.0).
     """
-    msg = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+    if isinstance(raw, (str, bytes)):
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+    else:
+        msg = raw
     if not isinstance(msg, dict):
         return None
 
-    # Ignore SUBSCRIBE / UNSUBSCRIBE ACKs: {"result": null, "id": 1}
-    if "result" in msg and "id" in msg and "data" not in msg and "e" not in msg:
+    # Ignore SUBSCRIBE / UNSUBSCRIBE ACKs & control errors (errors handled by DualConnectionEndpoint)
+    if ("result" in msg and "id" in msg and "data" not in msg and "e" not in msg) or (
+        "code" in msg and "data" not in msg and "e" not in msg
+    ):
         return None
 
     stream_name = str(msg.get("stream", ""))
@@ -137,20 +173,48 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
 
     # 1. Partial Book Depth (@depth20@100ms) -> e="depthUpdate"
     if "depth20" in stream_name or event_type == "depthUpdate":
-        sym = str(data.get("s", "")).upper()
+        sym = str(data.get("s", "")).upper().strip()
         if not sym and stream_name:
-            sym = stream_name.split("@", 1)[0].upper()
-        event_ts = int(data.get("E", 0))
-        tx_ts = int(data.get("T", event_ts))
-        update_id = int(data.get("u", 0))
-        bids = data.get("b", [])
-        asks = data.get("a", [])
-        best_bid_px = float(bids[0][0]) if bids else 0.0
-        best_bid_qty = float(bids[0][1]) if bids else 0.0
-        best_ask_px = float(asks[0][0]) if asks else 0.0
-        best_ask_qty = float(asks[0][1]) if asks else 0.0
-        top5_bid_notional = sum(float(p) * float(q) for p, q in bids[:5])
-        top5_ask_notional = sum(float(p) * float(q) for p, q in asks[:5])
+            sym = stream_name.split("@", 1)[0].upper().strip()
+        event_ts = _parse_positive_int(data.get("E"))
+        if not sym or event_ts is None:
+            return None
+        tx_ts = _parse_positive_int(data.get("T")) or event_ts
+        update_id = int(data.get("u", 0) or 0)
+        raw_bids = data.get("b", [])
+        raw_asks = data.get("a", [])
+        if not isinstance(raw_bids, list) or not isinstance(raw_asks, list):
+            return None
+
+        parsed_bids: list[tuple[float, float]] = []
+        for level in raw_bids:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                return None
+            px = _parse_positive_float(level[0])
+            qty = _parse_finite_float(level[1])
+            if px is None or qty is None or qty < 0.0:
+                return None
+            parsed_bids.append((px, qty))
+
+        parsed_asks: list[tuple[float, float]] = []
+        for level in raw_asks:
+            if not isinstance(level, (list, tuple)) or len(level) < 2:
+                return None
+            px = _parse_positive_float(level[0])
+            qty = _parse_finite_float(level[1])
+            if px is None or qty is None or qty < 0.0:
+                return None
+            parsed_asks.append((px, qty))
+
+        if not parsed_bids and not parsed_asks:
+            return None
+
+        best_bid_px = parsed_bids[0][0] if parsed_bids else None
+        best_bid_qty = parsed_bids[0][1] if parsed_bids else None
+        best_ask_px = parsed_asks[0][0] if parsed_asks else None
+        best_ask_qty = parsed_asks[0][1] if parsed_asks else None
+        top5_bid_notional = sum(p * q for p, q in parsed_bids[:5])
+        top5_ask_notional = sum(p * q for p, q in parsed_asks[:5])
         return ParsedStreamEvent(
             stream_type="depth20",
             symbol=sym,
@@ -167,19 +231,21 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
                 "best_ask_qty": best_ask_qty,
                 "top5_bid_notional_usdt": top5_bid_notional,
                 "top5_ask_notional_usdt": top5_ask_notional,
-                "bids_json": json.dumps(bids, separators=(",", ":")),
-                "asks_json": json.dumps(asks, separators=(",", ":")),
+                "bids_json": json.dumps(raw_bids, separators=(",", ":")),
+                "asks_json": json.dumps(raw_asks, separators=(",", ":")),
             },
         )
 
     # 2. Aggregate Trade (@aggTrade) -> e="aggTrade"
     if "aggTrade" in stream_name or event_type == "aggTrade":
-        sym = str(data.get("s", "")).upper()
-        agg_id = int(data.get("a", 0))
-        event_ts = int(data.get("E", 0))
-        trade_ts = int(data.get("T", event_ts))
-        price = float(data.get("p", 0.0))
-        qty = float(data.get("q", 0.0))
+        sym = str(data.get("s", "")).upper().strip()
+        event_ts = _parse_positive_int(data.get("E"))
+        price = _parse_positive_float(data.get("p"))
+        qty = _parse_positive_float(data.get("q"))
+        if not sym or event_ts is None or price is None or qty is None:
+            return None
+        agg_id = int(data.get("a", 0) or 0)
+        trade_ts = _parse_positive_int(data.get("T")) or event_ts
         is_buyer_maker = bool(data.get("m", False))
         return ParsedStreamEvent(
             stream_type="agg_trade",
@@ -200,12 +266,27 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
 
     # 3. Mark Price & Funding Rate (@markPrice@1s) -> e="markPriceUpdate"
     if "markPrice" in stream_name or event_type == "markPriceUpdate":
-        sym = str(data.get("s", "")).upper()
-        event_ts = int(data.get("E", 0))
-        mark_price = float(data.get("p", 0.0))
-        index_price = float(data.get("i", 0.0))
-        funding_rate = float(data.get("r", 0.0)) if data.get("r") not in (None, "") else 0.0
-        next_funding_ms = int(data.get("T", 0))
+        sym = str(data.get("s", "")).upper().strip()
+        event_ts = _parse_positive_int(data.get("E"))
+        mark_price = _parse_positive_float(data.get("p"))
+        if not sym or event_ts is None or mark_price is None:
+            return None
+        raw_index = data.get("i")
+        if raw_index in (None, ""):
+            index_price: float | None = None
+        else:
+            index_price = _parse_positive_float(raw_index)
+            if index_price is None:
+                return None
+        raw_rate = data.get("r")
+        if raw_rate in (None, ""):
+            # Missing funding rate MUST remain None (never fabricate 0.0!)
+            funding_rate: float | None = None
+        else:
+            funding_rate = _parse_finite_float(raw_rate)
+            if funding_rate is None:
+                return None
+        next_funding_ms = int(data.get("T", 0) or 0)
         return ParsedStreamEvent(
             stream_type="mark_price",
             symbol=sym,
@@ -224,14 +305,22 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
     # 4. Liquidation Snapshot (!forceOrder@arr) -> e="forceOrder"
     if "forceOrder" in stream_name or event_type == "forceOrder":
         order = data.get("o", {}) if isinstance(data.get("o"), dict) else {}
-        sym = str(order.get("s", "")).upper()
-        event_ts = int(data.get("E", 0))
-        trade_ts = int(order.get("T", event_ts))
-        side = str(order.get("S", "")).upper()
-        price = float(order.get("p", 0.0))
-        avg_price = float(order.get("ap", price))
-        qty = float(order.get("q", 0.0))
-        filled_qty = float(order.get("z", order.get("l", 0.0)))
+        sym = str(order.get("s", "")).upper().strip()
+        event_ts = _parse_positive_int(data.get("E"))
+        side = str(order.get("S", "")).upper().strip()
+        price = _parse_positive_float(order.get("p"))
+        qty = _parse_positive_float(order.get("q"))
+        if not sym or event_ts is None or side not in ("BUY", "SELL") or price is None or qty is None:
+            return None
+        trade_ts = _parse_positive_int(order.get("T")) or event_ts
+        raw_avg = order.get("ap")
+        avg_price = price if raw_avg in (None, "") else _parse_positive_float(raw_avg)
+        if avg_price is None:
+            return None
+        raw_filled = order.get("z", order.get("l"))
+        filled_qty = 0.0 if raw_filled in (None, "") else _parse_finite_float(raw_filled)
+        if filled_qty is None or filled_qty < 0.0:
+            return None
         status = str(order.get("X", ""))
         return ParsedStreamEvent(
             stream_type="force_order",
@@ -299,22 +388,36 @@ class ParquetBufferWriter:
         return sum(len(rows) for rows in self._buffers.values())
 
     def flush(self) -> list[Path]:
-        """Atomically write all buffered rows to Zstd Parquet files and clear buffers."""
+        """Atomically write all buffered rows to Zstd Parquet files; preserve buffer on write failure."""
         written: list[Path] = []
         now_ms = int(time.time() * 1000)
         keys = list(self._buffers.keys())
         for stream_type, date_str in keys:
-            rows = self._buffers.pop((stream_type, date_str), [])
-            if not rows:
+            buf = self._buffers.get((stream_type, date_str))
+            if not buf:
                 continue
+            rows = list(buf)
+            flushed_count = len(rows)
             self._seq += 1
             part_dir = self.live_root / stream_type / f"date={date_str}"
             part_dir.mkdir(parents=True, exist_ok=True)
             final_path = part_dir / f"part-{now_ms}-{self._seq:06d}.parquet"
             tmp_path = part_dir / f".part-{now_ms}-{self._seq:06d}.parquet.tmp"
             table = pa.Table.from_pylist(rows)
-            pq.write_table(table, tmp_path, compression="zstd")
-            os.replace(tmp_path, final_path)
+            try:
+                pq.write_table(table, tmp_path, compression="zstd")
+                os.replace(tmp_path, final_path)
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                raise
+            # Only remove flushed rows AFTER atomic replace succeeds!
+            del buf[:flushed_count]
+            if not buf:
+                self._buffers.pop((stream_type, date_str), None)
             written.append(final_path)
         return written
 
@@ -359,13 +462,14 @@ class RecorderConfig:
 
 ConnectFn = Callable[[str], Coroutine[Any, Any, Any]]
 EventCallback = Callable[[ParsedStreamEvent], None]
+GapCallback = Callable[[dict[str, Any]], None]
 
 
 class DualConnectionEndpoint:
     """
     Manages a single Binance routed WS endpoint (/public/stream or /market/stream)
-    with JSON SUBSCRIBE rate-limiting, 3m ping/10m pong keepalive, and 23h seamless
-    dual-connection rolling handoff (connect standby -> confirm first data -> close old).
+    with JSON SUBSCRIBE rate-limiting, ACK/error verification, 3m ping/10m pong keepalive,
+    disconnect gap marker recording, and 23h seamless dual-connection rolling handoff.
     """
 
     def __init__(
@@ -377,6 +481,8 @@ class DualConnectionEndpoint:
         config: RecorderConfig,
         dedup: DedupWindow | None = None,
         connect_fn: ConnectFn | None = None,
+        on_gap: GapCallback | None = None,
+        gap_log_path: Path | str | None = None,
     ) -> None:
         self.name = name
         self.url = url
@@ -385,10 +491,14 @@ class DualConnectionEndpoint:
         self.config = config
         self.dedup = dedup or DedupWindow()
         self._connect_fn = connect_fn or self._default_connect
+        self._on_gap = on_gap
+        self._gap_log_path = Path(gap_log_path) if gap_log_path is not None else None
 
         self.handoff_count = 0
         self.messages_received = 0
         self.duplicates_dropped = 0
+        self.confirmed_subscribe_ids: set[int] = set()
+        self.gap_events: list[dict[str, Any]] = []
         self._stop_event = asyncio.Event()
 
     async def _default_connect(self, url: str) -> Any:
@@ -409,7 +519,50 @@ class DualConnectionEndpoint:
                 await asyncio.sleep(min_gap)
             await ws.send(json.dumps(msg))
 
+    def _record_gap(self, reason: str, connected_duration_sec: float | None = None) -> dict[str, Any]:
+        gap = {
+            "endpoint": self.name,
+            "url": self.url,
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+            "connected_duration_sec": connected_duration_sec,
+        }
+        self.gap_events.append(gap)
+        if self._on_gap is not None:
+            self._on_gap(gap)
+        if self._gap_log_path is not None:
+            self._gap_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._gap_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(gap, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        return gap
+
+    def _inspect_control_frame(self, raw: str | bytes) -> bool:
+        """Inspect control/ACK frames; raise RuntimeError on Binance SUBSCRIBE errors."""
+        try:
+            msg = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(msg, dict):
+            return False
+        if "data" in msg or "e" in msg:
+            return False
+        if "code" in msg:
+            raise RuntimeError(f"[{self.name}] WS SUBSCRIBE/control error: {msg}")
+        if "id" in msg and "result" in msg:
+            if msg["result"] is not None:
+                raise RuntimeError(f"[{self.name}] WS SUBSCRIBE non-null error result: {msg}")
+            try:
+                self.confirmed_subscribe_ids.add(int(msg["id"]))
+            except (TypeError, ValueError):
+                pass
+            return True
+        return False
+
     def _dispatch_raw(self, raw: str | bytes) -> ParsedStreamEvent | None:
+        if self._inspect_control_frame(raw):
+            return None
         ev = parse_ws_message(raw)
         if ev is None:
             return None
@@ -429,6 +582,8 @@ class DualConnectionEndpoint:
             while time.monotonic() < deadline and not self._stop_event.is_set():
                 remain = max(0.05, deadline - time.monotonic())
                 raw = await asyncio.wait_for(standby.recv(), timeout=remain)
+                if self._inspect_control_frame(raw):
+                    continue
                 ev = parse_ws_message(raw)
                 if ev is not None:
                     return standby, ev
@@ -448,6 +603,7 @@ class DualConnectionEndpoint:
         reconnect_sec = self.config.ws_reconnect_hours * 3600.0
         req_seq = 1
         active_ws: Any | None = None
+        connected_at: float | None = None
 
         try:
             while not self._stop_event.is_set():
@@ -460,7 +616,7 @@ class DualConnectionEndpoint:
 
                     while not self._stop_event.is_set():
                         # Check 23h rolling reconnect trigger
-                        if time.monotonic() - connected_at >= reconnect_sec:
+                        if connected_at is not None and time.monotonic() - connected_at >= reconnect_sec:
                             standby_ws, first_ev = await self._open_and_confirm_standby(start_id=req_seq)
                             req_seq += 10
                             if first_ev is not None and self.dedup.mark_if_new(first_ev.dedup_key):
@@ -481,18 +637,29 @@ class DualConnectionEndpoint:
                         except asyncio.TimeoutError:
                             continue
                         except StopAsyncIteration:
+                            dur = (time.monotonic() - connected_at) if connected_at is not None else None
+                            self._record_gap("ws_stream_eof", connected_duration_sec=dur)
+                            try:
+                                await active_ws.close()
+                            except Exception:
+                                pass
+                            active_ws = None
+                            connected_at = None
                             break
                         self._dispatch_raw(raw)
 
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception as exc:
+                    dur = (time.monotonic() - connected_at) if connected_at is not None else None
+                    self._record_gap(f"{type(exc).__name__}: {exc}", connected_duration_sec=dur)
                     if active_ws is not None:
                         try:
                             await active_ws.close()
                         except Exception:
                             pass
                         active_ws = None
+                    connected_at = None
                     if self._stop_event.is_set():
                         break
                     await asyncio.sleep(self.config.reconnect_backoff_sec)
@@ -519,6 +686,8 @@ class LiveMarketRecorder:
         benchmark_symbols: Sequence[str] = ("BTCUSDT",),
         on_event_hook: EventCallback | None = None,
         connect_fn: ConnectFn | None = None,
+        on_gap: GapCallback | None = None,
+        gap_log_path: Path | str | None = None,
     ) -> None:
         self.config = config or RecorderConfig()
         self.writer = ParquetBufferWriter(catalog_dir, retention_days=self.config.data_retention_days)
@@ -537,6 +706,8 @@ class LiveMarketRecorder:
             config=self.config,
             dedup=self.dedup,
             connect_fn=connect_fn,
+            on_gap=on_gap,
+            gap_log_path=gap_log_path,
         )
         self.market_endpoint = DualConnectionEndpoint(
             name="market",
@@ -546,6 +717,8 @@ class LiveMarketRecorder:
             config=self.config,
             dedup=self.dedup,
             connect_fn=connect_fn,
+            on_gap=on_gap,
+            gap_log_path=gap_log_path,
         )
         self._stop_event = asyncio.Event()
 
