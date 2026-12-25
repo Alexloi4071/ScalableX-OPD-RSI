@@ -316,3 +316,26 @@ async def test_pure_python_scheduler_utc_and_cst_slots_with_dedup():
     assert "whip_nudge" in await sched.tick(t_0740)
     assert "daily_report" in await sched.tick(t_0753)
     assert "infra_watch" in await sched.tick(t_0805_next)
+
+
+@pytest.mark.asyncio
+async def test_send_sync_inside_running_event_loop_and_default_scheduler():
+    from ops.notifier_discord import DiscordWebhookNotifier
+    from ops.scheduler import build_default_scheduler
+
+    # Must NOT raise RuntimeError: asyncio.run() cannot be called from a running event loop
+    notifier = DiscordWebhookNotifier(webhooks={})
+    res = notifier.send_sync("alerts", title="Loop safety check", description="ok")
+    assert res.skipped is True
+
+    sched = build_default_scheduler()
+    names = {s.name for s in sched.daily_slots} | {s.name for s in sched.interval_slots}
+    assert names == {
+        "universe_refresh",
+        "kelly_recalc",
+        "whip_nudge",
+        "daily_report",
+        "infra_watch",
+        "bad_rollout_review",
+    }
+

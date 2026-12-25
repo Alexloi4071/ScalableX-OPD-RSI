@@ -112,21 +112,22 @@ def run_job(
     )
 
     if notifier is not None and not decision.allowed:
-        asyncio.run(
-            notifier.send(
-                "alerts",
-                title="03:10 凱利倉位升倉被棘輪攔截",
-                description=f"原因：`{decision.reason}`",
-                severity="warning",
-                fields=[
-                    {"name": "當前權益", "value": f"${summary.equity_usdt:.2f} USDT", "inline": True},
-                    {"name": "有效上限", "value": f"${decision.effective_cap_usdt:.2f} USDT", "inline": True},
-                ],
-            )
+        notifier.send_sync(
+            "alerts",
+            title="03:10 凱利倉位升倉被棘輪攔截",
+            description=f"原因：`{decision.reason}`",
+            severity="warning",
+            fields=[
+                {"name": "當前權益", "value": f"${summary.equity_usdt:.2f} USDT", "inline": True},
+                {"name": "有效上限", "value": f"${decision.effective_cap_usdt:.2f} USDT", "inline": True},
+            ],
         )
     return summary
 
 
 if __name__ == "__main__":
-    res = run_job()
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    res = run_job(notifier=DiscordWebhookNotifier.from_env())
     print(res)

@@ -252,6 +252,14 @@ class PositionStateMachineStore:
     def get(self, rollout_id: str) -> ManagedPosition | None:
         return self._positions.get(rollout_id)
 
+    def open_positions(self) -> list[ManagedPosition]:
+        """Return all non-IDLE, non-CLOSED positions currently managed by the FSM."""
+        return [
+            pos
+            for pos in self._positions.values()
+            if pos.state not in (PositionState.IDLE, PositionState.CLOSED)
+        ]
+
     def active_positions_notional(self) -> dict[str, float]:
         """Return notional exposure by symbol for all live/resting/pending positions."""
         active_states = {

@@ -165,3 +165,95 @@ class PurePythonScheduler:
                 await asyncio.wait_for(stop.wait(), timeout=poll_interval_sec)
             except asyncio.TimeoutError:
                 continue
+
+
+def build_default_scheduler(
+    settings_path: Path | str = "config/settings.yaml",
+    risk_limits_path: Path | str = "config/risk_limits.yaml",
+    universe_path: Path | str = "config/universe.yaml",
+) -> PurePythonScheduler:
+    """Wire all 6 canonical UTC / UTC+8 recurring jobs into PurePythonScheduler."""
+    from jobs import (
+        job_0310_recalc_size,
+        job_0740_nudge,
+        job_0753_daily_report,
+        job_bad_rollout_review,
+        job_infra_watch,
+    )
+    from ops.notifier_discord import DiscordWebhookNotifier
+    from rsi_core.agent_bridge import CodexAgentBridge
+    from trading.data.universe_selector import UniverseConfig, refresh_universe_file
+
+    raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+    rest_url = str(raw["binance"]["rest_base_url"])
+    notifier = DiscordWebhookNotifier.from_env()
+    bridge = CodexAgentBridge.from_settings(settings_path)
+
+    async def _run_universe_refresh() -> None:
+        u_cfg = UniverseConfig.from_yaml(universe_path)
+        await refresh_universe_file(u_cfg, Path("storage/universe.json"), base_url=rest_url)
+
+    handlers: dict[str, JobCallable] = {
+        "universe_refresh": _run_universe_refresh,
+        "kelly_recalc": lambda: job_0310_recalc_size.run_job(
+            settings_path=settings_path,
+            risk_limits_path=risk_limits_path,
+            notifier=notifier,
+        ),
+        "whip_nudge": lambda: job_0740_nudge.run_job(
+            settings_path=settings_path,
+            risk_limits_path=risk_limits_path,
+            notifier=notifier,
+        ),
+        "daily_report": lambda: job_0753_daily_report.run_job(
+            settings_path=settings_path,
+            risk_limits_path=risk_limits_path,
+            bridge=bridge,
+            notifier=notifier,
+        ),
+        "infra_watch": lambda: job_infra_watch.run_job(
+            settings_path=settings_path,
+            notifier=notifier,
+        ),
+        "bad_rollout_review": lambda: job_bad_rollout_review.run_job(
+            bridge=bridge,
+            settings_path=settings_path,
+            risk_limits_path=risk_limits_path,
+            notifier=notifier,
+        ),
+    }
+    cfg = SchedulerConfig.from_settings(settings_path)
+    return PurePythonScheduler.from_config(cfg, handlers)
+
+
+def main() -> None:
+    import argparse
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="nautilus-binance-rsi Pure-Python Scheduler Daemon")
+    parser.add_argument("--settings", default="config/settings.yaml")
+    parser.add_argument("--risk-limits", default="config/risk_limits.yaml")
+    parser.add_argument("--poll-sec", type=float, default=15.0)
+    parser.add_argument("--run-once-check", action="store_true", help="Run a single scheduler tick and exit")
+    args = parser.parse_args()
+
+    sched = build_default_scheduler(settings_path=args.settings, risk_limits_path=args.risk_limits)
+    if args.run_once_check:
+        fired = asyncio.run(sched.tick())
+        print(f"[scheduler] Single check complete. Triggered jobs: {fired}")
+        return
+
+    print(
+        "[scheduler] Starting pure-Python scheduler (00:05 UTC, 03:10 / 07:40 / 07:53 / 08:05 CST, 5m bad-rollout scan)"
+    )
+    try:
+        asyncio.run(sched.run_forever(poll_interval_sec=args.poll_sec))
+    except KeyboardInterrupt:
+        print("[scheduler] Interrupted by user.")
+
+
+if __name__ == "__main__":
+    main()
+

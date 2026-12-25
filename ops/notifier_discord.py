@@ -220,6 +220,36 @@ class DiscordWebhookNotifier:
             if own_session:
                 await session.close()
 
+    def send_sync(
+        self,
+        channel: str,
+        title: str,
+        description: str,
+        severity: str = "info",
+        fields: Sequence[Mapping[str, Any]] | None = None,
+        content: str | None = None,
+    ) -> NotificationResult:
+        """
+        Event-loop-safe synchronous wrapper around send().
+        Works both from standalone CLI jobs and when invoked inside a running asyncio loop (e.g. scheduler.py).
+        """
+        coro = self.send(
+            channel=channel,
+            title=title,
+            description=description,
+            severity=severity,
+            fields=fields,
+            content=content,
+        )
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(coro)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+
     @staticmethod
     async def _parse_retry_after(resp: aiohttp.ClientResponse) -> float:
         header_val = resp.headers.get("Retry-After")
@@ -427,3 +457,51 @@ class DiscordControlBot(discord.Client):
 
     async def setup_hook(self) -> None:
         await self.tree.sync(guild=self.guild_obj)
+
+
+def main() -> None:
+    import argparse
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Discord 4-channel Webhook tester and interactive control Bot")
+    parser.add_argument("--test-webhooks", action="store_true", help="Send connectivity test to configured webhooks")
+    args = parser.parse_args()
+
+    notifier = DiscordWebhookNotifier.from_env()
+    if args.test_webhooks:
+        async def _ping_all() -> None:
+            for ch in CHANNEL_ENV_MAP:
+                res = await notifier.send(
+                    ch,
+                    title=f"nautilus-binance-rsi Webhook 連通測試 ({ch})",
+                    description="系統初始化連通測試訊息（來自 ops/notifier_discord.py）。",
+                    severity="info",
+                )
+                print(f"[{ch}] ok={res.ok} skipped={res.skipped} status={res.status_code} reason={res.reason}")
+
+        asyncio.run(_ping_all())
+        return
+
+    token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
+    guild_id = os.environ.get("DISCORD_GUILD_ID", "").strip()
+    admin_id = os.environ.get("DISCORD_ADMIN_USER_ID", "").strip()
+    if not token or not guild_id or not admin_id:
+        raise SystemExit("Missing DISCORD_BOT_TOKEN, DISCORD_GUILD_ID, or DISCORD_ADMIN_USER_ID in .env")
+
+    from ops.supervisor import EngineSupervisor
+
+    supervisor = EngineSupervisor(repo_dir=Path("."))
+    controller = DiscordControlController(
+        admin_user_id=admin_id,
+        on_status=lambda: {"engine_running": supervisor.is_engine_running(), "status": "ok"},
+        on_approve_branch=lambda br: supervisor.approve_merge_and_restart(br),
+    )
+    bot = DiscordControlBot(controller=controller, guild_id=guild_id)
+    bot.run(token)
+
+
+if __name__ == "__main__":
+    main()
+

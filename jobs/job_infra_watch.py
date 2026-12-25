@@ -39,28 +39,27 @@ def run_job(
     if notifier is not None:
         for res in results:
             if res.is_baseline:
-                asyncio.run(
-                    notifier.send(
-                        "infra",
-                        title=f"Infra Watch 基線已建立：{res.name}",
-                        description=f"已建立首份快照 `{res.snapshot_path}`，來源：{res.url}",
-                        severity="info",
-                    )
+                notifier.send_sync(
+                    "infra",
+                    title=f"Infra Watch 基線已建立：{res.name}",
+                    description=f"已建立首份快照 `{res.snapshot_path}`，來源：{res.url}",
+                    severity="info",
                 )
             elif res.added_lines:
                 preview = "\n".join(f"+ {line}" for line in res.added_lines[:15])
-                asyncio.run(
-                    notifier.send(
-                        "infra",
-                        title=f"Binance 平台變更偵測（新增 {len(res.added_lines)} 行）",
-                        description=f"來源：{res.url}\n```diff\n{preview[:3500]}\n```",
-                        severity="warning",
-                    )
+                notifier.send_sync(
+                    "infra",
+                    title=f"Binance 平台變更偵測（新增 {len(res.added_lines)} 行）",
+                    description=f"來源：{res.url}\n```diff\n{preview[:3500]}\n```",
+                    severity="warning",
                 )
     return results
 
 
 if __name__ == "__main__":
-    out = run_job()
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    out = run_job(notifier=DiscordWebhookNotifier.from_env())
     for item in out:
         print(item.name, "baseline" if item.is_baseline else f"{len(item.added_lines)} added")

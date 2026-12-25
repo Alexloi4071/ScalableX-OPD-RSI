@@ -116,13 +116,11 @@ def run_job(
                 )
             )
             if notifier is not None:
-                asyncio.run(
-                    notifier.send(
-                        "alerts",
-                        title="Codex 每日預算熔斷，暫停 Bad Rollout 自動復盤",
-                        description=f"Rollout `{rid}` 延後復盤：{exc}",
-                        severity="warning",
-                    )
+                notifier.send_sync(
+                    "alerts",
+                    title="Codex 每日預算熔斷，暫停 Bad Rollout 自動復盤",
+                    description=f"Rollout `{rid}` 延後復盤：{exc}",
+                    severity="warning",
                 )
             break
 
@@ -139,13 +137,11 @@ def run_job(
                 )
             )
             if notifier is not None:
-                asyncio.run(
-                    notifier.send(
-                        "rollouts",
-                        title=f"Bad Rollout 復盤 Schema 失敗（invalid）：{rid}",
-                        description="重試 1 次後仍未通過 Schema，未對系統做任何改動。",
-                        severity="warning",
-                    )
+                notifier.send_sync(
+                    "rollouts",
+                    title=f"Bad Rollout 復盤 Schema 失敗（invalid）：{rid}",
+                    description="重試 1 次後仍未通過 Schema，未對系統做任何改動。",
+                    severity="warning",
                 )
             continue
 
@@ -218,24 +214,25 @@ def run_job(
         if notifier is not None:
             channel = "alerts" if diag.cause == "harness" else "rollouts"
             severity = "warning" if diag.cause in ("harness", "uncertain") else "info"
-            asyncio.run(
-                notifier.send(
-                    channel,
-                    title=f"Bad Rollout 復盤完成：{rid} [{diag.cause}]",
-                    description=diag.explanation[:1000],
-                    severity=severity,
-                    fields=[
-                        {"name": "標的", "value": str(row["symbol"]), "inline": True},
-                        {"name": "淨虧損", "value": f"{float(row['net_pnl_usdt']):+.4f} USDT", "inline": True},
-                        {"name": "處理結果", "value": action_taken, "inline": False},
-                    ],
-                )
+            notifier.send_sync(
+                channel,
+                title=f"Bad Rollout 復盤完成：{rid} [{diag.cause}]",
+                description=diag.explanation[:1000],
+                severity=severity,
+                fields=[
+                    {"name": "標的", "value": str(row["symbol"]), "inline": True},
+                    {"name": "淨虧損", "value": f"{float(row['net_pnl_usdt']):+.4f} USDT", "inline": True},
+                    {"name": "處理結果", "value": action_taken, "inline": False},
+                ],
             )
 
     return outcomes
 
 
 if __name__ == "__main__":
+    from dotenv import load_dotenv
+
+    load_dotenv()
     bridge = CodexAgentBridge.from_settings()
-    results = run_job(bridge=bridge)
+    results = run_job(bridge=bridge, notifier=DiscordWebhookNotifier.from_env())
     print(f"Reviewed {len(results)} bad rollout(s).")

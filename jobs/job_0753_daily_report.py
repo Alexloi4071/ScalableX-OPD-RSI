@@ -286,14 +286,12 @@ def run_job(
     severity = "warning" if (uncertain_items or overdue_exps or metrics["kill_switch_locked"]) else "info"
 
     if notifier is not None:
-        asyncio.run(
-            notifier.send(
-                "daily",
-                title=title,
-                description=headline,
-                severity=severity,
-                fields=discord_fields,
-            )
+        notifier.send_sync(
+            "daily",
+            title=title,
+            description=headline,
+            severity=severity,
+            fields=discord_fields,
         )
 
     return DailyReportOutput(
@@ -310,5 +308,8 @@ def run_job(
 
 
 if __name__ == "__main__":
-    out = run_job()
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    out = run_job(notifier=DiscordWebhookNotifier.from_env())
     print(f"Daily audit written to {out.audit_report_path}")

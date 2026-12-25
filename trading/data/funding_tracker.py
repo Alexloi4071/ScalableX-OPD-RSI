@@ -211,8 +211,8 @@ class FundingTracker:
         if not sym:
             raise ValueError("markPrice payload missing symbol ('s')")
 
-        rate_raw = payload.get("r", payload.get("fundingRate"))
-        next_raw = payload.get("T", payload.get("nextFundingTime"))
+        rate_raw = payload.get("r", payload.get("fundingRate", payload.get("funding_rate")))
+        next_raw = payload.get("T", payload.get("nextFundingTime", payload.get("next_funding_time_ms")))
         rate = float(rate_raw) if rate_raw is not None and rate_raw != "" else None
         next_ts = int(next_raw) if next_raw is not None else None
         ts_str = (now_utc or datetime.now(timezone.utc)).isoformat()

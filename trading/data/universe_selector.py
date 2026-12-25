@@ -268,3 +268,24 @@ def save_universe_snapshot(result: UniverseSelectionResult, output_path: Path | 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
     return path
+
+
+async def refresh_universe_file(
+    config: UniverseConfig,
+    output_path: Path | str = "storage/universe.json",
+    *,
+    base_url: str = "https://fapi.binance.com",
+    proxy_url: str | None = None,
+) -> UniverseSelectionResult:
+    """Fetch live Binance USDS-M universe and save snapshot atomically to disk."""
+    import os
+
+    effective_proxy = proxy_url or (os.environ.get("BINANCE_PROXY_URL", "").strip() or None)
+    result = await fetch_and_select_universe(
+        config=config,
+        rest_base_url=base_url,
+        proxy_url=effective_proxy,
+    )
+    save_universe_snapshot(result, output_path)
+    return result
+

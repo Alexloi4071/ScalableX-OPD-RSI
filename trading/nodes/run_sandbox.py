@@ -304,3 +304,289 @@ def write_heartbeat(heartbeat_path: Path | str, extra: dict[str, Any] | None = N
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+async def run_shadow_paper_daemon(
+    *,
+    settings_path: Path | str = "config/settings.yaml",
+    risk_limits_path: Path | str = "config/risk_limits.yaml",
+    symbols: list[str] | None = None,
+    duration_sec: float | None = None,
+) -> dict[str, Any]:
+    """
+    Boot the $1,000U Mode A Shadow Paper engine:
+      1. Recover any unfinished WAL FSM positions in < 3s.
+      2. Wire FundingTracker, KellyGuard, CorrelationGuard, OrderGuard, RolloutLogger, DeepBidStrategyLogic.
+      3. Stream live mainnet WS (/public/stream + /market/stream) to drive real-time strategy & BTC crash guard.
+      4. Emit periodic heartbeats and 10-second reconciliation logs.
+    """
+    from rsi_core.memory import compute_memory_hash
+    from trading.data.funding_tracker import FundingTracker
+    from trading.data.live_recorder import (
+        LiveMarketRecorder,
+        ParsedStreamEvent,
+        RecorderConfig,
+        _load_symbols_for_cli,
+    )
+    from trading.harness.correlation_guard import CorrelationGuard, CorrelationLimits
+    from trading.harness.kelly_guard import KellyGuard, KellyLimits
+    from trading.harness.order_guard import OrderGuard
+    from trading.harness.rollout_logger import RolloutLogger, init_state_db
+    from trading.strategies.base_strategy import (
+        PositionState,
+        PositionStateMachineStore,
+        StrategyExecutionCoordinator,
+    )
+    from trading.strategies.deep_bid_strategy import DeepBidStrategyLogic, evaluate_triple_barrier_exit
+    from trading.strategies.strategy_config import DeepBidStrategyParams
+
+    s_raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+    r_raw = yaml.safe_load(Path(risk_limits_path).read_text(encoding="utf-8"))
+    paths = s_raw["paths"]
+    sim = s_raw["execution_sim"]
+    b_cfg = s_raw["binance"]
+
+    db_path = init_state_db(paths["state_db"])
+    tracker = FundingTracker(db_path)
+    order_guard = OrderGuard.from_config(risk_limits_path=risk_limits_path, db_path=db_path)
+    kelly = order_guard.kelly_guard
+    corr = order_guard.correlation_guard
+    rollout_logger = RolloutLogger(
+        db_path=db_path,
+        rollouts_dir=paths["rollouts_dir"],
+        funding_tracker=tracker,
+        loss_unit_r_usdt=float(r_raw["rollout_and_loss_budget"]["loss_unit_r_usdt"]),
+        bad_rollout_threshold_r=float(r_raw["rollout_and_loss_budget"]["bad_rollout_threshold_r"]),
+        bucket_hours=int(s_raw["pairing"]["bucket_hours"]),
+    )
+    fsm_store = PositionStateMachineStore(db_path)
+    recovery = fsm_store.recover_open_positions(datetime.now(timezone.utc))
+
+    params = DeepBidStrategyParams(
+        maker_fee_rate=float(sim["maker_fee_rate"]),
+        taker_fee_rate=float(sim["taker_fee_rate"]),
+        stop_loss_penalty_slippage=float(sim["stop_loss_penalty_slippage"]),
+    )
+    mem_hash = compute_memory_hash(paths["memory_dir"])
+    coordinator = StrategyExecutionCoordinator(
+        order_guard=order_guard,
+        fsm_store=fsm_store,
+        rollout_logger=rollout_logger,
+        strategy_version=params.strategy_version,
+        memory_hash=mem_hash,
+    )
+    logic = DeepBidStrategyLogic(params=params, coordinator=coordinator)
+
+    if symbols:
+        target_syms, bench_syms = [s.upper() for s in symbols], ["BTCUSDT"]
+    else:
+        target_syms, bench_syms = _load_symbols_for_cli(None, settings_path)
+
+    best_bid_by_sym: dict[str, float] = {}
+    candle_state: dict[str, dict[str, Any]] = {}
+    daily_realized_pnl = 0.0
+    events_processed = 0
+    reconcile_count = 0
+    heartbeat_path = Path(paths["logs_dir"]) / "engine_heartbeat.json"
+
+    def _on_ws_event(ev: ParsedStreamEvent) -> None:
+        nonlocal events_processed, daily_realized_pnl
+        events_processed += 1
+        now_dt = datetime.fromtimestamp(ev.event_time_ms / 1000.0, tz=timezone.utc)
+        sym = ev.symbol.upper()
+        rec = ev.record
+
+        if ev.stream_type == "mark_price":
+            tracker.apply_mark_price_event(rec, now_utc=now_dt)
+            return
+
+        if ev.stream_type == "force_order":
+            notional = float(rec.get("notional_usdt") or 0.0)
+            side = str(rec.get("side", "")).upper()
+            if notional > 0:
+                logic.on_force_order(sym, side, notional, now_dt)
+            return
+
+        if ev.stream_type == "depth20":
+            best_bid = float(rec.get("best_bid_price") or 0.0)
+            top5_notional = float(rec.get("top5_bid_notional_usdt") or 0.0)
+            if best_bid > 0:
+                best_bid_by_sym[sym] = best_bid
+                logic.on_depth_snapshot(sym, top5_notional, now_dt)
+            return
+
+        if ev.stream_type == "agg_trade":
+            px = float(rec.get("price") or 0.0)
+            notional = float(rec.get("notional_usdt") or 0.0)
+            is_bm = bool(rec.get("is_buyer_maker", False))
+            if px <= 0:
+                return
+            if sym == "BTCUSDT":
+                btc_res = corr.record_btc_price(px, now_dt)
+                if btc_res.triggered and btc_res.cancel_all_resting_buys:
+                    for pos in list(fsm_store.open_positions()):
+                        if pos.state in (PositionState.PLACING, PositionState.RESTING):
+                            fsm_store.transition(pos.rollout_id, PositionState.CANCELING, now_dt)
+                            fsm_store.transition(pos.rollout_id, PositionState.IDLE, now_dt)
+                return
+
+            # Build causal 1-minute bar for RollingATR
+            minute_bucket = ev.event_time_ms // 60_000
+            bar = candle_state.get(sym)
+            if bar is None:
+                candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
+            elif bar["m"] == minute_bucket:
+                bar["h"] = max(bar["h"], px)
+                bar["l"] = min(bar["l"], px)
+                bar["c"] = px
+            else:
+                logic.on_bar(sym, bar["h"], bar["l"], bar["c"])
+                candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
+
+            logic.on_agg_trade(sym, is_bm, notional, now_dt)
+
+            # Evaluate Mode A strict trade-through fills & triple-barrier exits for active positions
+            for pos in list(fsm_store.open_positions()):
+                if pos.symbol != sym:
+                    continue
+                if pos.state == PositionState.RESTING and pos.entry_price is not None and px < pos.entry_price:
+                    fsm_store.transition(
+                        pos.rollout_id,
+                        PositionState.IN_POSITION,
+                        now_dt,
+                        entry_price=pos.entry_price,
+                        opened_ts_utc=now_dt,
+                    )
+                elif pos.state == PositionState.IN_POSITION:
+                    decision = evaluate_triple_barrier_exit(pos, last_trade_price=px, now_utc=now_dt, params=params)
+                    if decision.should_exit and decision.exit_reason and decision.exit_price is not None:
+                        fee = (
+                            (pos.notional_usdt or 0.0) * params.maker_fee_rate
+                            + (decision.exit_price * (pos.qty or 0.0))
+                            * (params.maker_fee_rate if decision.is_maker else params.taker_fee_rate)
+                        )
+                        rec = coordinator.finalize_exit(
+                            rollout_id=pos.rollout_id,
+                            exit_price=decision.exit_price,
+                            exit_ts_utc=now_dt,
+                            exit_reason=decision.exit_reason,
+                            fee_usdt=fee,
+                        )
+                        daily_realized_pnl += rec.net_pnl_usdt
+                        kelly.current_equity_usdt = round(kelly.current_equity_usdt + rec.net_pnl_usdt, 6)
+                        corr.evaluate_daily_loss(
+                            daily_realized_pnl_usdt=daily_realized_pnl,
+                            unrealized_pnl_usdt=0.0,
+                            equity_usdt=kelly.current_equity_usdt,
+                            now_utc=now_dt,
+                        )
+
+            # Evaluate new entry if flat on this symbol
+            if sym in best_bid_by_sym and sym not in fsm_store.active_positions_notional():
+                _, approval, pos = logic.evaluate_entry(
+                    symbol=sym,
+                    best_bid=best_bid_by_sym[sym],
+                    equity_usdt=kelly.current_equity_usdt,
+                    order_notional_usdt=kelly.current_cap_usdt,
+                    now_utc=now_dt,
+                )
+                if approval and approval.approved and pos is not None:
+                    fsm_store.transition(pos.rollout_id, PositionState.RESTING, now_dt)
+
+    rec_cfg = RecorderConfig(
+        ws_public_url=str(b_cfg["ws_public_url"]),
+        ws_market_url=str(b_cfg["ws_market_url"]),
+        ws_reconnect_hours=float(b_cfg["ws_reconnect_hours"]),
+        parquet_flush_interval_sec=float(b_cfg["parquet_flush_interval_sec"]),
+        data_retention_days=int(b_cfg["data_retention_days"]),
+    )
+    recorder = LiveMarketRecorder(
+        symbols=target_syms,
+        catalog_dir=Path(paths["catalog_dir"]) / "sandbox_ws",
+        config=rec_cfg,
+        benchmark_symbols=bench_syms,
+        on_event_hook=_on_ws_event,
+    )
+
+    stop_event = asyncio.Event()
+    reconcile_sec = max(1.0, float(b_cfg["reconcile_interval_sec"]))
+
+    async def _heartbeat_and_reconcile_loop() -> None:
+        nonlocal reconcile_count
+        while not stop_event.is_set():
+            now_dt = datetime.now(timezone.utc)
+            local_qty = fsm_store.active_in_position_qty()
+            fsm_store.reconcile_positions(remote_qty_by_symbol=local_qty, now_utc=now_dt)
+            reconcile_count += 1
+            write_heartbeat(
+                heartbeat_path,
+                extra={
+                    "mode": "sandbox_mode_a",
+                    "equity_usdt": kelly.current_equity_usdt,
+                    "allowed_cap_usdt": kelly.current_cap_usdt,
+                    "open_positions": len(fsm_store.open_positions()),
+                    "events_processed": events_processed,
+                    "reconcile_count": reconcile_count,
+                },
+            )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=reconcile_sec)
+            except asyncio.TimeoutError:
+                continue
+
+    rec_task = asyncio.create_task(recorder.run())
+    hb_task = asyncio.create_task(_heartbeat_and_reconcile_loop())
+    try:
+        if duration_sec is not None and duration_sec > 0:
+            await asyncio.sleep(duration_sec)
+            stop_event.set()
+            recorder.stop()
+        await asyncio.gather(rec_task, hb_task)
+    except asyncio.CancelledError:
+        stop_event.set()
+        recorder.stop()
+        await asyncio.gather(rec_task, hb_task, return_exceptions=True)
+        raise
+
+    return {
+        "symbols": target_syms,
+        "recovered_positions": len(recovery.recovered_positions),
+        "recovery_elapsed_ms": recovery.elapsed_ms,
+        "events_processed": events_processed,
+        "reconcile_count": reconcile_count,
+        "heartbeat_path": str(heartbeat_path),
+    }
+
+
+def main() -> None:
+    import argparse
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="nautilus-binance-rsi Mode A Shadow Paper Engine ($1,000U)")
+    parser.add_argument("--settings", default="config/settings.yaml")
+    parser.add_argument("--risk-limits", default="config/risk_limits.yaml")
+    parser.add_argument("--symbols", default=None, help="Optional comma-separated symbols override")
+    parser.add_argument("--duration-sec", type=float, default=None, help="Optional duration for smoke testing")
+    args = parser.parse_args()
+
+    syms = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else None
+    print(f"[run_sandbox] Booting Mode A Shadow Paper engine (symbols={syms or 'universe'})")
+    try:
+        stats = asyncio.run(
+            run_shadow_paper_daemon(
+                settings_path=args.settings,
+                risk_limits_path=args.risk_limits,
+                symbols=syms,
+                duration_sec=args.duration_sec,
+            )
+        )
+        print("[run_sandbox] Stopped cleanly:", json.dumps(stats, ensure_ascii=False))
+    except KeyboardInterrupt:
+        print("[run_sandbox] Interrupted by user.")
+
+
+if __name__ == "__main__":
+    main()
+

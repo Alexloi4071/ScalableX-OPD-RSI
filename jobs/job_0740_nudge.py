@@ -79,18 +79,19 @@ def run_job(
             },
             {"name": "零差異異常", "value": str(len(report.zero_diff_anomalies)), "inline": True},
         ]
-        asyncio.run(
-            notifier.send(
-                "alerts",
-                title=f"07:40 Whip 自查發現異常（{report.date_cst}）",
-                description=f"已寫入備忘錄 `{report.memo_path}`，請於今日處理。",
-                severity="warning",
-                fields=fields,
-            )
+        notifier.send_sync(
+            "alerts",
+            title=f"07:40 Whip 自查發現異常（{report.date_cst}）",
+            description=f"已寫入備忘錄 `{report.memo_path}`，請於今日處理。",
+            severity="warning",
+            fields=fields,
         )
     return report
 
 
 if __name__ == "__main__":
-    res = run_job()
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    res = run_job(notifier=DiscordWebhookNotifier.from_env())
     print(f"Whip memo written to {res.memo_path} (alerts={res.has_alerts})")

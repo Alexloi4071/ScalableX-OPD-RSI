@@ -578,3 +578,129 @@ class LiveMarketRecorder:
             self.market_endpoint.run(),
             self._flush_loop(),
         )
+
+
+def _load_symbols_for_cli(
+    explicit_symbols: str | None,
+    settings_path: Path | str,
+    universe_path: Path | str = "config/universe.yaml",
+    cache_file: Path | str = "storage/universe.json",
+) -> tuple[list[str], list[str]]:
+    import yaml
+
+    if explicit_symbols:
+        syms = [s.strip().upper() for s in explicit_symbols.split(",") if s.strip()]
+        return syms, ["BTCUSDT"]
+
+    cache = Path(cache_file)
+    if cache.exists():
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        selected = [str(s).upper() for s in data.get("selected_symbols", []) if str(s).strip()]
+        bench = [str(s).upper() for s in data.get("benchmark_symbols", ["BTCUSDT"]) if str(s).strip()]
+        if selected:
+            return selected, bench
+
+    # Attempt live REST universe refresh; gracefully fall back if geo-blocked (e.g. HTTP 451 in devbox)
+    try:
+        from trading.data.universe_selector import UniverseConfig, refresh_universe_file
+
+        u_cfg = UniverseConfig.from_yaml(universe_path)
+        s_raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+        rest_url = str(s_raw["binance"]["rest_base_url"])
+        res = asyncio.run(refresh_universe_file(u_cfg, cache, base_url=rest_url))
+        if res.selected_symbols:
+            return list(res.selected_symbols), list(res.benchmark_symbols)
+    except Exception as exc:
+        print(f"[live_recorder] Universe REST refresh skipped ({exc}); using fallback altcoin set.")
+
+    return ["WIFUSDT", "DOGEUSDT", "SUIUSDT"], ["BTCUSDT"]
+
+
+async def _run_cli_async(
+    *,
+    symbols: Sequence[str],
+    benchmark_symbols: Sequence[str],
+    settings_path: Path | str,
+    duration_sec: float | None = None,
+) -> dict[str, Any]:
+    import yaml
+
+    from trading.data.funding_tracker import FundingTracker
+
+    raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+    b = raw["binance"]
+    paths = raw["paths"]
+    cfg = RecorderConfig(
+        ws_public_url=str(b["ws_public_url"]),
+        ws_market_url=str(b["ws_market_url"]),
+        ws_reconnect_hours=float(b["ws_reconnect_hours"]),
+        parquet_flush_interval_sec=float(b["parquet_flush_interval_sec"]),
+        data_retention_days=int(b["data_retention_days"]),
+    )
+    tracker = FundingTracker(paths["state_db"])
+
+    def _on_event(ev: ParsedStreamEvent) -> None:
+        if ev.stream_type == "mark_price":
+            tracker.apply_mark_price_event(ev.record)
+
+    catalog_root = Path(paths["catalog_dir"]) / "live_ws"
+    recorder = LiveMarketRecorder(
+        symbols=symbols,
+        catalog_dir=catalog_root,
+        config=cfg,
+        benchmark_symbols=benchmark_symbols,
+        on_event_hook=_on_event,
+    )
+
+    task = asyncio.create_task(recorder.run())
+    try:
+        if duration_sec is not None and duration_sec > 0:
+            await asyncio.sleep(duration_sec)
+            recorder.stop()
+        await task
+    except asyncio.CancelledError:
+        recorder.stop()
+        await task
+        raise
+
+    return {
+        "symbols": list(symbols),
+        "benchmark_symbols": list(benchmark_symbols),
+        "public_messages": recorder.public_endpoint.messages_received,
+        "market_messages": recorder.market_endpoint.messages_received,
+        "duplicates_dropped": recorder.public_endpoint.duplicates_dropped + recorder.market_endpoint.duplicates_dropped,
+        "catalog_dir": str(catalog_root),
+    }
+
+
+def main() -> None:
+    import argparse
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    parser = argparse.ArgumentParser(description="Binance USDS-M 24/7 Mainnet WS L2 Live Recorder")
+    parser.add_argument("--settings", default="config/settings.yaml", help="Path to settings.yaml")
+    parser.add_argument("--symbols", default=None, help="Comma-separated symbols (default: universe selector)")
+    parser.add_argument("--duration-sec", type=float, default=None, help="Optional duration for smoke testing")
+    args = parser.parse_args()
+
+    symbols, bench = _load_symbols_for_cli(args.symbols, args.settings)
+    print(f"[live_recorder] Starting mainnet WS recording for symbols={symbols}, benchmark={bench}")
+    try:
+        stats = asyncio.run(
+            _run_cli_async(
+                symbols=symbols,
+                benchmark_symbols=bench,
+                settings_path=args.settings,
+                duration_sec=args.duration_sec,
+            )
+        )
+        print("[live_recorder] Stopped cleanly:", json.dumps(stats, ensure_ascii=False))
+    except KeyboardInterrupt:
+        print("[live_recorder] Interrupted by user.")
+
+
+if __name__ == "__main__":
+    main()
+
