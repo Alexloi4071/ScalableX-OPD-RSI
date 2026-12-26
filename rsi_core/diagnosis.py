@@ -14,12 +14,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
 import os
 import re
+import threading
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence, get_args
@@ -28,10 +33,13 @@ import yaml
 
 from rsi_core.registry import CST
 
+logger = logging.getLogger(__name__)
 
 Cause = Literal["algorithm", "model", "harness", "uncertain"]
 VALID_CAUSES: tuple[str, ...] = get_args(Cause)
 INVALID_STATUS = "invalid"
+MIN_ACTIONABLE_CONFIDENCE_FLOOR: float = 0.50
+REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET_BLOCKED]"
 
 _FENCE_RE = re.compile(r"\A```(?:json)?\s*\n(?P<body>.*)\n```\Z", re.DOTALL)
 
@@ -195,6 +203,21 @@ class Diagnosis:
             raise DiagnosisContractError("Diagnosis.explanation must be non-empty")
 
 
+def validate_min_actionable_confidence(value: object) -> float:
+    """Validate min_actionable_confidence against hard floor [MIN_ACTIONABLE_CONFIDENCE_FLOOR, 1.0]."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DiagnosisContractError(
+            f"min_actionable_confidence must be a finite float in [{MIN_ACTIONABLE_CONFIDENCE_FLOOR}, 1.0], got {value!r}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < MIN_ACTIONABLE_CONFIDENCE_FLOOR or fval > 1.0:
+        raise DiagnosisContractError(
+            f"min_actionable_confidence={fval} violates hard floor "
+            f"[{MIN_ACTIONABLE_CONFIDENCE_FLOOR}, 1.0]"
+        )
+    return fval
+
+
 class AnswerSchema:
     """Strict local JSON Schema checker for structured diagnosis replies."""
 
@@ -202,7 +225,7 @@ class AnswerSchema:
         self,
         text: str = DEFAULT_DIAGNOSIS_SCHEMA_TEXT,
         *,
-        min_actionable_confidence: float = 0.50,
+        min_actionable_confidence: float = MIN_ACTIONABLE_CONFIDENCE_FLOOR,
     ) -> None:
         try:
             schema = json.loads(text)
@@ -218,13 +241,24 @@ class AnswerSchema:
             raise DiagnosisContractError("Schema must require cause, confidence, and explanation")
         self.text = text
         self.schema: Mapping[str, object] = schema
-        self.min_actionable_confidence = float(min_actionable_confidence)
+        self.min_actionable_confidence = validate_min_actionable_confidence(min_actionable_confidence)
 
     def parse(self, reply: str, episode_id: str) -> tuple[Diagnosis | None, str | None]:
-        """Parse and validate a reply against schema + semantic contract rules."""
+        """Parse and validate a reply against secret scanner + schema + semantic contract rules."""
         cleaned = reply.strip()
         if not cleaned:
             return None, "reply is empty"
+
+        # S2-5: Default-on secret scanning on diagnosis outputs (NEVER log or echo raw secret text)
+        secret_categories = detect_secret_categories(cleaned)
+        if secret_categories:
+            logger.warning(
+                "Blocked diagnosis output for episode_id=%s due to secret categories=%s (raw content omitted)",
+                episode_id,
+                secret_categories,
+            )
+            return None, f"reply blocked: secret_leak_detected ({','.join(secret_categories)})"
+
         fenced = _FENCE_RE.match(cleaned)
         body = fenced.group("body") if fenced else cleaned
         try:
@@ -286,6 +320,63 @@ _SENSITIVE_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
 )
 
+# S2-5: Common secret format patterns (default-on, independent of os.environ).
+# Returns category names ONLY — never returns or logs matched secret substrings.
+_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("openai_api_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("discord_webhook", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{20,}")),
+    ("discord_bot_token", re.compile(r"\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b")),
+    ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{24,}")),
+    (
+        "credential_assignment",
+        re.compile(
+            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|bot[_-]?token|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{20,}["']?"""
+        ),
+    ),
+)
+
+_HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
+_PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def _shannon_entropy(token: str) -> float:
+    if not token:
+        return 0.0
+    counts: dict[str, int] = {}
+    for ch in token:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(token)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+def scan_secret_patterns(text: str) -> list[str]:
+    """
+    Scan text for common secret formats and high-entropy credential tokens.
+    Returns ONLY pattern category names (NEVER returns the matched secret text).
+    """
+    categories: list[str] = []
+    for name, pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            categories.append(name)
+
+    for match in _HIGH_ENTROPY_CANDIDATE_RE.finditer(text):
+        tok = match.group(0)
+        if _PURE_HEX_RE.match(tok):
+            # Ignore pure hex digests (e.g. SHA-256 hashes)
+            continue
+        has_upper = any(c.isupper() for c in tok)
+        has_lower = any(c.islower() for c in tok)
+        has_digit = any(c.isdigit() for c in tok)
+        if has_upper and has_lower and has_digit and _shannon_entropy(tok) >= 3.8:
+            categories.append("high_entropy_secret")
+            break
+
+    return list(dict.fromkeys(categories))
+
 
 def default_secret_forbidden_terms() -> tuple[str, ...]:
     """Return active secret values from environment (len >= 8) so they can never leak into prompts/bundles."""
@@ -310,6 +401,30 @@ def check_forbidden_terms(text: str, forbidden_terms: Sequence[str]) -> list[str
     return hits
 
 
+def detect_secret_categories(text: str, extra_forbidden: Sequence[str] = ()) -> list[str]:
+    """
+    Unified default-on secret detector combining active env secrets, explicit forbidden terms,
+    and pattern-based secret scanning. Returns ONLY redacted category labels.
+    """
+    categories: list[str] = []
+    env_terms = default_secret_forbidden_terms()
+    if env_terms and check_forbidden_terms(text, env_terms):
+        categories.append("env_secret")
+    if extra_forbidden and check_forbidden_terms(text, extra_forbidden):
+        categories.append("forbidden_term")
+    categories.extend(scan_secret_patterns(text))
+    return list(dict.fromkeys(categories))
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    reservation_id: str
+    date_cst: str
+    reserved_calls: int
+    reserved_tokens: int
+    est_input_tokens: int
+
+
 @dataclass(frozen=True)
 class BudgetState:
     date_cst: str
@@ -317,6 +432,8 @@ class BudgetState:
     total_tokens: int = 0
     total_usd: str = "unrecorded"
     unrecorded_retries: int = 0
+    reserved_calls: int = 0
+    reserved_tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -325,11 +442,10 @@ class BudgetState:
             "total_tokens": self.total_tokens,
             "total_usd": "unrecorded",
             "unrecorded_retries": self.unrecorded_retries,
+            "reserved_calls": self.reserved_calls,
+            "reserved_tokens": self.reserved_tokens,
         }
 
-
-import contextlib
-import threading
 
 _BUDGET_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _BUDGET_LOCKS_GUARD = threading.Lock()
@@ -382,13 +498,16 @@ class BudgetLedger:
     """
     Cross-restart persistent daily Codex budget hard breaker backed by storage/budget_summary.json.
 
-    R5 Unbypassable Hardening:
+    R5 + S2-4 Unbypassable Hardening:
       - Authoritative CST date comes from system clock (`clock_fn`), NEVER spoofable by caller `date_cst`.
-      - Per-date totals are retained in `days` map so alternating dates can NEVER wipe another day's usage.
-      - Cross-thread + cross-process exclusive file lock + fsync eliminates concurrent lost updates.
-      - Failed calls (subprocess error, timeout, malformed NDJSON, missing usage) are STILL billed via
-        `record_failed_call()` so repeated failures cannot bypass `max_daily_calls` or `max_daily_tokens`.
-      - Single-call token ceiling (`max_tokens_per_call`) prevents one oversized prompt from blowing cap.
+      - Per-date totals AND active in-flight reservations are persisted in `days` map under an exclusive
+        cross-thread + cross-process file lock + fsync.
+      - Atomic check+reserve (`reserve_call`) eliminates check-then-act concurrency bypass: concurrent
+        callers' combined committed + reserved calls/tokens can NEVER exceed daily caps.
+      - Settlement (`settle_reservation` / `settle_failed_reservation`) reconciles actual usage or failure
+        penalty cleanly ONCE and releases unused reservation headroom without double-billing.
+      - Single-call token ceiling (`max_tokens_per_call`) includes BOTH prompt input tokens AND
+        `max_output_tokens_per_call` ceiling BEFORE invoking the model.
       - `total_usd` is ALWAYS `"unrecorded"`.
     """
 
@@ -399,15 +518,26 @@ class BudgetLedger:
         max_daily_calls: int = 10,
         *,
         max_tokens_per_call: int = 60_000,
+        max_output_tokens_per_call: int = 8_000,
         failed_call_token_penalty: int = 2_000,
         clock_fn: Callable[[], str] | None = None,
     ) -> None:
-        if max_daily_tokens <= 0 or max_daily_calls <= 0 or max_tokens_per_call <= 0:
+        if (
+            max_daily_tokens <= 0
+            or max_daily_calls <= 0
+            or max_tokens_per_call <= 0
+            or max_output_tokens_per_call <= 0
+        ):
             raise ValueError("Budget limits must be positive integers")
+        if max_output_tokens_per_call >= max_tokens_per_call:
+            raise ValueError(
+                f"max_output_tokens_per_call ({max_output_tokens_per_call}) must be < max_tokens_per_call ({max_tokens_per_call})"
+            )
         self.path = Path(path)
         self.max_daily_tokens = int(max_daily_tokens)
         self.max_daily_calls = int(max_daily_calls)
         self.max_tokens_per_call = int(max_tokens_per_call)
+        self.max_output_tokens_per_call = int(max_output_tokens_per_call)
         self.failed_call_token_penalty = max(1, int(failed_call_token_penalty))
         self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
 
@@ -421,6 +551,7 @@ class BudgetLedger:
             max_daily_tokens=int(cb.get("max_daily_tokens", 300_000)),
             max_daily_calls=int(cb.get("max_daily_calls", 10)),
             max_tokens_per_call=int(cb.get("max_tokens_per_call", 60_000)),
+            max_output_tokens_per_call=int(cb.get("max_output_tokens_per_call", 8_000)),
         )
 
     def _today_cst(self, _ignored_caller_date_cst: str | None = None) -> str:
@@ -445,29 +576,60 @@ class BudgetLedger:
                     "total_calls": int(data.get("total_calls", 0)),
                     "total_tokens": int(data.get("total_tokens", 0)),
                     "unrecorded_retries": int(data.get("unrecorded_retries", 0)),
+                    "reservations": {},
                 }
         data["days"] = days
         return data
 
-    def _state_for_day(self, data: dict[str, Any], day: str) -> BudgetState:
+    def _day_entry_unlocked(self, data: dict[str, Any], day: str) -> dict[str, Any]:
         entry = data.get("days", {}).get(day)
         if not isinstance(entry, dict):
-            return BudgetState(date_cst=day)
+            return {
+                "total_calls": 0,
+                "total_tokens": 0,
+                "unrecorded_retries": 0,
+                "reservations": {},
+            }
+        res_map = entry.get("reservations")
+        if not isinstance(res_map, dict):
+            res_map = {}
+        return {
+            "total_calls": int(entry.get("total_calls", 0)),
+            "total_tokens": int(entry.get("total_tokens", 0)),
+            "unrecorded_retries": int(entry.get("unrecorded_retries", 0)),
+            "reservations": dict(res_map),
+        }
+
+    def _state_for_day(self, data: dict[str, Any], day: str) -> BudgetState:
+        entry = self._day_entry_unlocked(data, day)
+        res_map: dict[str, Any] = entry["reservations"]
+        res_calls = sum(max(0, int(v.get("calls", 0))) for v in res_map.values() if isinstance(v, dict))
+        res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in res_map.values() if isinstance(v, dict))
         return BudgetState(
             date_cst=day,
-            total_calls=int(entry.get("total_calls", 0)),
-            total_tokens=int(entry.get("total_tokens", 0)),
+            total_calls=entry["total_calls"],
+            total_tokens=entry["total_tokens"],
             total_usd="unrecorded",
-            unrecorded_retries=int(entry.get("unrecorded_retries", 0)),
+            unrecorded_retries=entry["unrecorded_retries"],
+            reserved_calls=res_calls,
+            reserved_tokens=res_tokens,
         )
 
-    def _write_unlocked(self, data: dict[str, Any], active_state: BudgetState) -> None:
+    def _write_unlocked(
+        self,
+        data: dict[str, Any],
+        active_state: BudgetState,
+        reservations: Mapping[str, Any] | None = None,
+    ) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         days = dict(data.get("days", {}))
+        existing_res = self._day_entry_unlocked(data, active_state.date_cst)["reservations"]
+        final_res = dict(existing_res if reservations is None else reservations)
         days[active_state.date_cst] = {
             "total_calls": active_state.total_calls,
             "total_tokens": active_state.total_tokens,
             "unrecorded_retries": active_state.unrecorded_retries,
+            "reservations": final_res,
         }
         # Retain up to 60 most recent CST dates so file stays compact while blocking date-spoof resets
         if len(days) > 60:
@@ -477,7 +639,7 @@ class BudgetLedger:
             **active_state.to_dict(),
             "days": days,
         }
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
             fh.flush()
@@ -490,27 +652,47 @@ class BudgetLedger:
             data = self._read_raw_unlocked()
             return self._state_for_day(data, today)
 
-    def check_prompt_size(self, prompt_text: str) -> int:
-        """Fail-closed pre-call single-prompt token ceiling check."""
-        est_tokens = max(1, len(prompt_text) // 3)
-        if est_tokens > self.max_tokens_per_call:
+    def estimate_call_tokens(
+        self,
+        prompt_text: str,
+        *,
+        max_output_tokens: int | None = None,
+    ) -> tuple[int, int, int]:
+        """
+        Estimate conservative single-call token footprint = prompt input estimate + output token cap.
+        Raises BudgetExceededError if the combined estimate exceeds `max_tokens_per_call`.
+        """
+        est_input = max(1, (len(prompt_text) + 2) // 3)
+        est_output = self.max_output_tokens_per_call if max_output_tokens is None else int(max_output_tokens)
+        if est_output <= 0:
+            raise ValueError("max_output_tokens must be a positive integer")
+        est_total = est_input + est_output
+        if est_total > self.max_tokens_per_call:
             raise BudgetExceededError(
-                f"Single-call prompt estimate ({est_tokens} tokens) exceeds max_tokens_per_call ({self.max_tokens_per_call})"
+                f"Single-call estimate ({est_input} input + {est_output} output cap = {est_total} tokens) "
+                f"exceeds max_tokens_per_call ({self.max_tokens_per_call})"
             )
-        return est_tokens
+        return est_input, est_output, est_total
+
+    def check_prompt_size(self, prompt_text: str, *, max_output_tokens: int | None = None) -> int:
+        """Fail-closed pre-call single-call token ceiling check (input + output cap)."""
+        _, _, est_total = self.estimate_call_tokens(prompt_text, max_output_tokens=max_output_tokens)
+        return est_total
 
     def can_call(self, date_cst: str | None = None) -> tuple[bool, str, BudgetState]:
         state = self.load(date_cst=date_cst)
-        if state.total_calls >= self.max_daily_calls:
+        effective_calls = state.total_calls + state.reserved_calls
+        effective_tokens = state.total_tokens + state.reserved_tokens
+        if effective_calls >= self.max_daily_calls:
             return (
                 False,
-                f"daily_call_cap_reached ({state.total_calls}/{self.max_daily_calls})",
+                f"daily_call_cap_reached ({effective_calls}/{self.max_daily_calls})",
                 state,
             )
-        if state.total_tokens >= self.max_daily_tokens:
+        if effective_tokens >= self.max_daily_tokens:
             return (
                 False,
-                f"daily_token_cap_reached ({state.total_tokens}/{self.max_daily_tokens})",
+                f"daily_token_cap_reached ({effective_tokens}/{self.max_daily_tokens})",
                 state,
             )
         return True, "ok", state
@@ -520,6 +702,128 @@ class BudgetLedger:
         if not ok:
             raise BudgetExceededError(f"Codex budget hard breaker tripped on {state.date_cst}: {reason}")
         return state
+
+    def reserve_call(
+        self,
+        *,
+        prompt_text: str,
+        max_output_tokens: int | None = None,
+        date_cst: str | None = None,
+    ) -> BudgetReservation:
+        """
+        Atomically check AND reserve budget (1 call + estimated input+output tokens) under the
+        exclusive file lock BEFORE invoking Codex. Closes the check-then-act concurrency race (S2-4).
+        """
+        est_input, _, est_total = self.estimate_call_tokens(prompt_text, max_output_tokens=max_output_tokens)
+        today = self._today_cst(date_cst)
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            entry = self._day_entry_unlocked(data, today)
+            state = self._state_for_day(data, today)
+
+            effective_calls = state.total_calls + state.reserved_calls
+            effective_tokens = state.total_tokens + state.reserved_tokens
+            if effective_calls + 1 > self.max_daily_calls:
+                raise BudgetExceededError(
+                    f"Codex budget hard breaker tripped on {today}: "
+                    f"daily_call_cap_reached ({effective_calls}/{self.max_daily_calls})"
+                )
+            if effective_tokens + est_total > self.max_daily_tokens:
+                raise BudgetExceededError(
+                    f"Codex budget hard breaker tripped on {today}: "
+                    f"daily_token_cap_reached (used+reserved={effective_tokens}, need={est_total}, "
+                    f"cap={self.max_daily_tokens})"
+                )
+
+            res_id = uuid.uuid4().hex
+            reservations = dict(entry["reservations"])
+            reservations[res_id] = {
+                "calls": 1,
+                "tokens": est_total,
+                "est_input_tokens": est_input,
+                "created_at_epoch": time.time(),
+            }
+            new_state = BudgetState(
+                date_cst=today,
+                total_calls=state.total_calls,
+                total_tokens=state.total_tokens,
+                total_usd="unrecorded",
+                unrecorded_retries=state.unrecorded_retries,
+                reserved_calls=state.reserved_calls + 1,
+                reserved_tokens=state.reserved_tokens + est_total,
+            )
+            self._write_unlocked(data, new_state, reservations=reservations)
+            return BudgetReservation(
+                reservation_id=res_id,
+                date_cst=today,
+                reserved_calls=1,
+                reserved_tokens=est_total,
+                est_input_tokens=est_input,
+            )
+
+    def settle_reservation(
+        self,
+        reservation: BudgetReservation,
+        *,
+        actual_tokens: int,
+        is_retry: bool = False,
+    ) -> BudgetState:
+        """
+        Atomically settle an active reservation with actual token consumption and release
+        any unused reserved headroom. Raises RuntimeError if settled twice.
+        """
+        day = reservation.date_cst
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            entry = self._day_entry_unlocked(data, day)
+            reservations = dict(entry["reservations"])
+            if reservation.reservation_id not in reservations:
+                raise RuntimeError(f"Budget reservation {reservation.reservation_id!r} already settled or unknown")
+            reservations.pop(reservation.reservation_id)
+
+            res_calls = sum(max(0, int(v.get("calls", 0))) for v in reservations.values() if isinstance(v, dict))
+            res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in reservations.values() if isinstance(v, dict))
+            updated = BudgetState(
+                date_cst=day,
+                total_calls=entry["total_calls"] + reservation.reserved_calls,
+                total_tokens=entry["total_tokens"] + max(0, int(actual_tokens)),
+                total_usd="unrecorded",
+                unrecorded_retries=entry["unrecorded_retries"] + (1 if is_retry else 0),
+                reserved_calls=res_calls,
+                reserved_tokens=res_tokens,
+            )
+            self._write_unlocked(data, updated, reservations=reservations)
+            return updated
+
+    def settle_failed_reservation(self, reservation: BudgetReservation) -> BudgetState:
+        """
+        Atomically settle a failed/timed-out/malformed reserved call ONCE using the failure penalty
+        (releasing unused output-token reservation without double-counting the call).
+        """
+        penalty_tokens = max(self.failed_call_token_penalty, reservation.est_input_tokens)
+        return self.settle_reservation(reservation, actual_tokens=penalty_tokens, is_retry=True)
+
+    def release_reservation(self, reservation: BudgetReservation) -> BudgetState:
+        """Release an unused reservation without billing (only when aborted before model invocation)."""
+        day = reservation.date_cst
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            entry = self._day_entry_unlocked(data, day)
+            reservations = dict(entry["reservations"])
+            reservations.pop(reservation.reservation_id, None)
+            res_calls = sum(max(0, int(v.get("calls", 0))) for v in reservations.values() if isinstance(v, dict))
+            res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in reservations.values() if isinstance(v, dict))
+            updated = BudgetState(
+                date_cst=day,
+                total_calls=entry["total_calls"],
+                total_tokens=entry["total_tokens"],
+                total_usd="unrecorded",
+                unrecorded_retries=entry["unrecorded_retries"],
+                reserved_calls=res_calls,
+                reserved_tokens=res_tokens,
+            )
+            self._write_unlocked(data, updated, reservations=reservations)
+            return updated
 
     def record_usage(
         self,
@@ -539,13 +843,15 @@ class BudgetLedger:
                 total_tokens=state.total_tokens + max(0, int(tokens)),
                 total_usd="unrecorded",
                 unrecorded_retries=state.unrecorded_retries + (1 if is_retry else 0),
+                reserved_calls=state.reserved_calls,
+                reserved_tokens=state.reserved_tokens,
             )
             self._write_unlocked(data, updated)
             return updated
 
     def record_failed_call(self, *, prompt_text: str = "", date_cst: str | None = None) -> BudgetState:
         """Bill failed / timed-out / malformed calls immediately so failures can NEVER bypass budget."""
-        est = max(self.failed_call_token_penalty, len(prompt_text) // 3)
+        est = max(self.failed_call_token_penalty, (len(prompt_text) + 2) // 3)
         return self.record_usage(tokens=est, calls=1, is_retry=True, date_cst=date_cst)
 
 
@@ -594,10 +900,10 @@ def run_structured_diagnosis(
 ) -> DiagnosisResult:
     """
     Execute a single bad-rollout diagnosis with:
-      - pre-call forbidden_terms (+ automatic env secret) leak detection
-      - pre-call single-prompt token cap & cross-restart budget hard breaker
-      - failure billing if invoker raises an exception
-      - local JSON Schema + semantic contract validation
+      - pre-call forbidden_terms + env secret + pattern secret leak detection (never logs raw secrets)
+      - atomic pre-call check+reserve under file lock (with output token cap included)
+      - clean settlement on success or failure (no double-billing, no check-then-act race)
+      - local JSON Schema + inbound secret scanner + semantic contract validation
       - retry once with validation error feedback, else mark status="invalid"
       - full prompt/schema/input SHA-256 audit trail and cost_usd="unrecorded"
     """
@@ -607,10 +913,16 @@ def run_structured_diagnosis(
     payload_str = canonical(dict(episode_payload))
     full_prompt = prompt_instruction.strip() + "\n\n" + payload_str
 
-    all_forbidden = tuple(dict.fromkeys([*default_secret_forbidden_terms(), *forbidden_terms]))
-    leaked = check_forbidden_terms(full_prompt, all_forbidden)
-    if leaked:
-        raise DiagnosisContractError("Request contains forbidden terms or secrets (leak blocked)")
+    secret_categories = detect_secret_categories(full_prompt, extra_forbidden=forbidden_terms)
+    if secret_categories:
+        logger.warning(
+            "Blocked outbound diagnosis request for episode_id=%s due to secret/forbidden categories=%s (raw content omitted)",
+            episode_id,
+            secret_categories,
+        )
+        raise DiagnosisContractError(
+            f"Request contains forbidden terms or secrets (leak blocked: {','.join(secret_categories)})"
+        )
 
     budget.check_prompt_size(full_prompt)
 
@@ -623,29 +935,34 @@ def run_structured_diagnosis(
     total_out = 0
     errors: list[str] = []
     current_prompt = full_prompt
-    last_raw = ""
+    last_raw: str | None = ""
 
     for attempt in range(1, max_attempts + 1):
-        # Strictly check persistent budget BEFORE every call (including retries)
-        budget.assert_within_budget(date_cst=date_cst)
+        # Atomically check + reserve budget under exclusive file lock BEFORE invoking model
+        reservation = budget.reserve_call(prompt_text=current_prompt, date_cst=date_cst)
         try:
             reply = invoker(current_prompt, ans_schema.text)
         except Exception:
-            budget.record_failed_call(prompt_text=current_prompt, date_cst=date_cst)
+            budget.settle_failed_reservation(reservation)
             raise
+
         total_in += max(0, int(reply.input_tokens))
         total_out += max(0, int(reply.output_tokens))
-        last_raw = reply.text
 
         parsed, err = ans_schema.parse(reply.text, episode_id)
         is_retry_attempt = attempt > 1
         billed_tokens = reply.total_tokens if reply.total_tokens > 0 else budget.failed_call_token_penalty
-        budget.record_usage(
-            tokens=billed_tokens,
-            calls=1,
+        budget.settle_reservation(
+            reservation,
+            actual_tokens=billed_tokens,
             is_retry=is_retry_attempt or (parsed is None and attempt < max_attempts),
-            date_cst=date_cst,
         )
+
+        # Redact raw_reply whenever secret scan blocked the output so raw secrets never persist
+        if err is not None and "secret_leak_detected" in err:
+            last_raw = REDACTED_SECRET_PLACEHOLDER
+        else:
+            last_raw = reply.text
 
         if parsed is not None:
             return DiagnosisResult(

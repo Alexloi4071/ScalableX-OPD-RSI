@@ -17,30 +17,37 @@ Codex CLI 無頭呼叫橋接層 (rsi_core/agent_bridge.py)
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
+import re
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import yaml
 
-import re
 from rsi_core.diagnosis import (
+    MIN_ACTIONABLE_CONFIDENCE_FLOOR,
+    REDACTED_SECRET_PLACEHOLDER,
     AnswerSchema,
     BudgetLedger,
     DiagnosisContractError,
     DiagnosisResult,
     ModelReply,
     canonical,
-    check_forbidden_terms,
-    default_secret_forbidden_terms,
+    detect_secret_categories,
     run_structured_diagnosis,
     sha256,
     validate_against_schema,
+    validate_min_actionable_confidence,
 )
+
+logger = logging.getLogger(__name__)
 
 
 PROTECTED_BRANCHES = frozenset({"main", "master"})
@@ -99,45 +106,62 @@ SUBPROCESS_ENV_ALLOWLIST = frozenset(
 
 FORBIDDEN_ENV_PREFIXES = ("BINANCE_", "DISCORD_", "GITHUB_", "GH_", "AWS_", "REEF_")
 
-# Paths Codex may NEVER modify under any circumstances
-ALWAYS_FORBIDDEN_PATH_PREFIXES = (
+# S2-3: Positive default allowlist for workspace-write patches.
+# By default Codex may ONLY write strategy / memory / postmortem / memo files.
+DEFAULT_ALLOWED_PATCH_PREFIXES: tuple[str, ...] = (
+    "trading/strategies/",
+    "rsi_core/memory/",
+    "rsi_core/postmortems/",
+    "rsi_core/memos/",
+)
+
+# Paths Codex may NEVER modify under any circumstances (even with allow_harness_patch=True)
+ALWAYS_FORBIDDEN_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
     ".git/",
     "ops/supervisor.py",
     "ops/emergency.py",
+    "ops/watchdog.py",
+    "ops/notifier_discord.py",
     "rsi_core/agent_bridge.py",
     "rsi_core/diagnosis.py",
+    "rsi_core/chain.py",
+    "rsi_core/registry.py",
+    "rsi_core/rules.py",
+    "config/settings.yaml",
 )
 
-# Immutable harness & statistics paths (AGENTS.md §2): forbidden unless allow_harness_patch=True
-IMMUTABLE_HARNESS_PATH_PREFIXES = (
+# Immutable harness, risk limits, statistics & tests (AGENTS.md §2):
+# Forbidden by default; requires explicit allow_harness_patch=True AND explicit allowed_path_prefixes.
+IMMUTABLE_HARNESS_PATH_PREFIXES: tuple[str, ...] = (
     "config/risk_limits.yaml",
     "trading/harness/",
     "rsi_core/statistics.py",
     "rsi_core/selectors.py",
     "rsi_core/judge.py",
+    "tests/",
 )
 
-FORBIDDEN_EXTRA_LONG_FLAGS = (
-    "--sandbox",
-    "--dangerously-bypass-approvals-and-sandbox",
-    "--full-auto",
-    "--ask-for-approval",
-    "--approval-policy",
-    "--cd",
-    "--output-schema",
+# S2-2: Positive allowlists for extra_exec_args (flag-by-flag, value-domain-by-value-domain)
+ALLOWED_EXTRA_BOOL_FLAGS: frozenset[str] = frozenset(
+    {
+        "--ephemeral",
+        "--skip-git-repo-check",
+    }
 )
 
-FORBIDDEN_EXTRA_SHORT_FLAGS = (
-    "-s",
-    "-C",
-)
+ALLOWED_EXTRA_KV_FLAGS: dict[str, frozenset[str]] = {
+    "--color": frozenset({"always", "never", "auto"}),
+    "--reasoning-effort": frozenset({"low", "medium", "high"}),
+}
 
-FORBIDDEN_CONFIG_KEY_PREFIXES = (
-    "sandbox_mode=",
-    "approval_policy=",
-    "sandbox=",
-)
+ALLOWED_EXTRA_CONFIG_KV: dict[str, frozenset[str]] = {
+    "model_reasoning_effort": frozenset({"low", "medium", "high"}),
+    "hide_agent_reasoning": frozenset({"true", "false"}),
+}
+
+ALLOWED_MCP_DISABLE_BOOL_FLAGS: frozenset[str] = frozenset({"--no-mcp", "--disable-mcp"})
+ALLOWED_MCP_DISABLE_CONFIG_KV: frozenset[str] = frozenset({"mcp_servers={}"})
 
 DAILY_REPORT_SCHEMA_DICT: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -170,33 +194,206 @@ class CodexBridgeError(RuntimeError):
     """Raised on Codex subprocess execution, permission/MCP policy violation, or NDJSON decode failure."""
 
 
-def _assert_safe_exec_args(args: Sequence[str], *, allow_mcp_disable_kv: bool = False) -> None:
+def _validate_extra_config_kv(kv: str) -> None:
+    cleaned = kv.strip()
+    lower = cleaned.lower()
+    if "mcp" in lower:
+        logger.warning("Rejected MCP config override in extra_exec_args: %r", cleaned)
+        raise CodexBridgeError(f"MCP attachment is forbidden in headless codex exec: {kv!r}")
+    if "=" not in cleaned:
+        logger.warning("Rejected malformed -c/--config entry in extra_exec_args: %r", cleaned)
+        raise CodexBridgeError(f"Non-allowlisted config override in extra_exec_args: {kv!r}")
+    key, val = cleaned.split("=", 1)
+    key_norm = key.strip()
+    val_norm = val.strip()
+    allowed_vals = ALLOWED_EXTRA_CONFIG_KV.get(key_norm)
+    if allowed_vals is None or val_norm not in allowed_vals:
+        logger.warning("Rejected non-allowlisted config override in extra_exec_args: key=%r", key_norm)
+        raise CodexBridgeError(
+            f"Non-allowlisted config override in extra_exec_args: {kv!r} "
+            f"(allowed keys: {sorted(ALLOWED_EXTRA_CONFIG_KV)})"
+        )
+
+
+def _validate_extra_exec_args(args: Sequence[str]) -> None:
     """
-    Strictly validate extra CLI arguments so settings.yaml can NEVER override sandbox,
-    bypass approvals, change working dir, or attach MCP servers (openai/codex#15451).
+    S2-2: Strict POSITIVE ALLOWLIST for `extra_exec_args`.
+    Blocks `-sdanger-full-access`, `--add-dir`, `-c writable_roots=...`, `--profile`,
+    any MCP argument, and every unknown flag/value pair.
     """
-    for arg in args:
-        s = str(arg).strip()
-        lower = s.lower()
-        # 1. Block any MCP attachment or server config (allow only explicit mcp_servers={} or --no-mcp)
+    tokens = [str(a).strip() for a in args]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        lower = tok.lower()
         if "mcp" in lower:
-            is_safe_disable = allow_mcp_disable_kv and (
-                lower in ("mcp_servers={}", "--no-mcp", "--disable-mcp")
+            logger.warning("Rejected MCP argument in extra_exec_args: %r", tok)
+            raise CodexBridgeError(f"MCP attachment is forbidden in headless codex exec: {tok!r}")
+
+        if tok in ALLOWED_EXTRA_BOOL_FLAGS:
+            i += 1
+            continue
+
+        if tok in ALLOWED_EXTRA_KV_FLAGS:
+            if i + 1 >= len(tokens):
+                logger.warning("Rejected extra_exec_arg missing value for flag=%r", tok)
+                raise CodexBridgeError(f"Allowlisted flag {tok!r} requires a value")
+            val = tokens[i + 1]
+            if val not in ALLOWED_EXTRA_KV_FLAGS[tok]:
+                logger.warning("Rejected disallowed value %r for extra_exec_arg flag=%r", val, tok)
+                raise CodexBridgeError(
+                    f"Disallowed value {val!r} for flag {tok!r} (allowed: {sorted(ALLOWED_EXTRA_KV_FLAGS[tok])})"
+                )
+            i += 2
+            continue
+
+        if tok.startswith("--") and "=" in tok:
+            flag, val = tok.split("=", 1)
+            if flag == "--config":
+                _validate_extra_config_kv(val)
+                i += 1
+                continue
+            allowed_vals = ALLOWED_EXTRA_KV_FLAGS.get(flag)
+            if allowed_vals is not None and val in allowed_vals:
+                i += 1
+                continue
+            logger.warning("Rejected non-allowlisted extra_exec_arg=%r", tok)
+            raise CodexBridgeError(f"Non-allowlisted flag in extra_exec_args: {tok!r}")
+
+        if tok in ("-c", "--config"):
+            if i + 1 >= len(tokens):
+                logger.warning("Rejected %r missing key=value in extra_exec_args", tok)
+                raise CodexBridgeError(f"Flag {tok!r} requires an allowlisted key=value")
+            _validate_extra_config_kv(tokens[i + 1])
+            i += 2
+            continue
+
+        if tok.startswith("-c="):
+            _validate_extra_config_kv(tok[3:])
+            i += 1
+            continue
+
+        logger.warning("Rejected non-allowlisted extra_exec_arg=%r", tok)
+        raise CodexBridgeError(f"Non-allowlisted argument in extra_exec_args: {tok!r}")
+
+
+def _validate_mcp_disable_args(args: Sequence[str]) -> None:
+    """
+    S2-2: Strict POSITIVE ALLOWLIST for `mcp_disable_args`.
+    Only permits explicit MCP disabling flags (`--no-mcp`, `--disable-mcp`, `-c mcp_servers={}`).
+    """
+    tokens = [str(a).strip() for a in args]
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        lower = tok.lower()
+        if lower in ALLOWED_MCP_DISABLE_BOOL_FLAGS:
+            i += 1
+            continue
+        if tok in ("-c", "--config"):
+            if i + 1 >= len(tokens) or tokens[i + 1].lower() not in ALLOWED_MCP_DISABLE_CONFIG_KV:
+                bad_val = tokens[i + 1] if i + 1 < len(tokens) else "<missing>"
+                logger.warning("Rejected non-allowlisted mcp_disable_arg config=%r", bad_val)
+                raise CodexBridgeError(
+                    f"MCP attachment is forbidden; invalid mcp_disable_args config override: {bad_val!r}"
+                )
+            i += 2
+            continue
+        if lower.startswith("-c=") and lower[3:] in ALLOWED_MCP_DISABLE_CONFIG_KV:
+            i += 1
+            continue
+        if lower.startswith("--config=") and lower[9:] in ALLOWED_MCP_DISABLE_CONFIG_KV:
+            i += 1
+            continue
+        logger.warning("Rejected non-allowlisted mcp_disable_arg=%r", tok)
+        raise CodexBridgeError(f"MCP attachment is forbidden; disallowed mcp_disable_args token: {tok!r}")
+
+
+def _has_explicit_cli_mcp_disable(args: Sequence[str]) -> bool:
+    tokens = [str(a).strip().lower() for a in args]
+    for idx, tok in enumerate(tokens):
+        if tok in ALLOWED_MCP_DISABLE_BOOL_FLAGS:
+            return True
+        if tok in ("-c", "--config") and idx + 1 < len(tokens) and tokens[idx + 1] in ALLOWED_MCP_DISABLE_CONFIG_KV:
+            return True
+        if tok.startswith("-c=") and tok[3:] in ALLOWED_MCP_DISABLE_CONFIG_KV:
+            return True
+        if tok.startswith("--config=") and tok[9:] in ALLOWED_MCP_DISABLE_CONFIG_KV:
+            return True
+    return False
+
+
+def _config_toml_has_mcp(data: Mapping[str, Any]) -> bool:
+    for key, val in data.items():
+        if "mcp" in str(key).lower():
+            if isinstance(val, Mapping) and len(val) > 0:
+                return True
+            if isinstance(val, list) and len(val) > 0:
+                return True
+            if isinstance(val, str) and val.strip():
+                return True
+            if isinstance(val, bool) and val is True:
+                return True
+    return False
+
+
+def _verify_codex_config_no_mcp(env: Mapping[str, str], config: "CodexBridgeConfig") -> None:
+    """
+    S2-2: Config-level MCP ban verification.
+    Inspects the effective `config.toml` (`CODEX_HOME/config.toml` or `HOME/.codex/config.toml`).
+      - In `project_codex_home` mode: ANY non-empty MCP section or dangerous sandbox/approval
+        directive in `project_codex_home/config.toml` is unconditionally rejected.
+      - In `preserve_user_config` / `custom_flags` mode: if the user's `config.toml` defines
+        non-empty `mcp_servers` without an explicit CLI disable override in `mcp_disable_args`,
+        reject fail-closed.
+      - Malformed TOML fails closed.
+    """
+    codex_home_val = env.get("CODEX_HOME")
+    if codex_home_val:
+        config_path = Path(codex_home_val) / "config.toml"
+    else:
+        home_val = env.get("HOME") or env.get("USERPROFILE")
+        if not home_val:
+            return
+        config_path = Path(home_val) / ".codex" / "config.toml"
+
+    if not config_path.exists():
+        return
+
+    try:
+        parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.warning("Failed to parse Codex config.toml at %s: %s", config_path, exc)
+        raise CodexBridgeError(f"Malformed Codex config.toml at {config_path}: fail-closed") from None
+
+    if not isinstance(parsed, Mapping):
+        raise CodexBridgeError(f"Invalid Codex config.toml structure at {config_path}")
+
+    has_mcp = _config_toml_has_mcp(parsed)
+    if config.isolation_mode == "project_codex_home":
+        if has_mcp:
+            logger.warning("Blocked MCP server config in project_codex_home/config.toml (%s)", config_path)
+            raise CodexBridgeError(
+                f"MCP servers configured in project_codex_home config.toml ({config_path}) are forbidden"
             )
-            if not is_safe_disable:
-                raise CodexBridgeError(f"MCP attachment is forbidden in headless codex exec: {arg!r}")
-        # 2. Block long sandbox/approval/workdir override flags (case-insensitive)
-        for bad in FORBIDDEN_EXTRA_LONG_FLAGS:
-            if lower == bad or lower.startswith(f"{bad}="):
-                raise CodexBridgeError(f"Forbidden override flag in codex exec args: {arg!r}")
-        # 3. Block short override flags case-sensitively (-s sandbox, -C workdir; allows -c config for mcp_servers={})
-        for short_bad in FORBIDDEN_EXTRA_SHORT_FLAGS:
-            if s == short_bad or s.startswith(f"{short_bad}="):
-                raise CodexBridgeError(f"Forbidden short override flag in codex exec args: {arg!r}")
-        # 4. Block -c config key overrides that weaken sandbox or approval policy
-        for bad_kv in FORBIDDEN_CONFIG_KEY_PREFIXES:
-            if lower.startswith(bad_kv):
-                raise CodexBridgeError(f"Forbidden config override in codex exec args: {arg!r}")
+        sandbox_cfg = str(parsed.get("sandbox_mode", "")).strip().lower()
+        if sandbox_cfg and sandbox_cfg not in (ALLOWED_READ_SANDBOXES | ALLOWED_WRITE_SANDBOXES):
+            raise CodexBridgeError(
+                f"Disallowed sandbox_mode={sandbox_cfg!r} in project_codex_home config.toml"
+            )
+        approval_cfg = str(parsed.get("approval_policy", "")).strip().lower()
+        if approval_cfg == "never":
+            raise CodexBridgeError("approval_policy='never' in project_codex_home config.toml is forbidden")
+    else:
+        if has_mcp and not _has_explicit_cli_mcp_disable(config.mcp_disable_args):
+            logger.warning(
+                "Blocked Codex config.toml (%s) containing MCP servers without explicit mcp_disable_args override",
+                config_path,
+            )
+            raise CodexBridgeError(
+                f"MCP servers detected in Codex config.toml ({config_path}) without explicit CLI disable override "
+                "(set codex_bridge.mcp_disable_args or use clean project_codex_home)"
+            )
 
 
 def _validate_patch_branch_name(branch_name: str) -> str:
@@ -228,6 +425,40 @@ def _matches_prefix(rel_path: str, prefix: str) -> bool:
     return norm_p == norm_pref or norm_p.startswith(norm_pref + "/")
 
 
+def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str]]:
+    """
+    Snapshot all git-ignored files in `repo` (excluding `.git/`) as `{rel_path: (size, sha256)}`.
+    Enables S2-3 ignored-file change detection without ever deleting pre-existing ignored files.
+    """
+    res = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+        cwd=str(repo),
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise CodexBridgeError("Failed to snapshot git-ignored files (fail-closed)")
+    snap: dict[str, tuple[int, str]] = {}
+    for raw_entry in res.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        rel = _normalize_rel_path(raw_entry.decode("utf-8", errors="surrogateescape"))
+        if rel.startswith(".git/"):
+            continue
+        full = repo / rel
+        if full.is_symlink():
+            target = os.readlink(full)
+            snap[rel] = (-1, hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest())
+        elif full.is_file():
+            try:
+                data = full.read_bytes()
+                snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
+            except OSError:
+                snap[rel] = (-2, "unreadable")
+    return snap
+
+
 @dataclass(frozen=True)
 class CodexBridgeConfig:
     executable: str = "codex"
@@ -242,6 +473,7 @@ class CodexBridgeConfig:
     max_daily_tokens: int = 300_000
     max_daily_calls: int = 10
     max_schema_retries: int = 1
+    min_actionable_confidence: float = MIN_ACTIONABLE_CONFIDENCE_FLOOR
     model: str | None = None
     timeout_sec: int = 180
 
@@ -261,8 +493,12 @@ class CodexBridgeConfig:
             )
         if not self.disable_mcp:
             raise CodexBridgeError("disable_mcp=False is unconditionally forbidden (AGENTS.md §5 MCP ban)")
-        _assert_safe_exec_args(self.mcp_disable_args, allow_mcp_disable_kv=True)
-        _assert_safe_exec_args(self.extra_exec_args, allow_mcp_disable_kv=False)
+        try:
+            validate_min_actionable_confidence(self.min_actionable_confidence)
+        except DiagnosisContractError as exc:
+            raise CodexBridgeError(str(exc)) from None
+        _validate_mcp_disable_args(self.mcp_disable_args)
+        _validate_extra_exec_args(self.extra_exec_args)
 
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "CodexBridgeConfig":
@@ -282,6 +518,7 @@ class CodexBridgeConfig:
             max_daily_tokens=int(cb.get("max_daily_tokens", 300_000)),
             max_daily_calls=int(cb.get("max_daily_calls", 10)),
             max_schema_retries=int(cb.get("max_schema_retries", 1)),
+            min_actionable_confidence=cb.get("min_actionable_confidence", MIN_ACTIONABLE_CONFIDENCE_FLOOR),
             model=model_env,
             timeout_sec=int(cb.get("timeout_sec", 180)),
         )
@@ -386,8 +623,13 @@ class CodexAgentBridge:
     """
     Unified Codex CLI bridge supporting:
       - Mode A (split): export secret-checked request bundle / ingest schema-verified reply
-      - Mode B (headless): `codex exec --json --output-schema` with cross-restart BudgetLedger,
-        strict env allowlist, sandbox/MCP allowlists, and real Git branch/diff isolation.
+      - Mode B (headless): `codex exec --json --output-schema` with atomic reservation BudgetLedger,
+        strict env allowlist, positive CLI & config.toml MCP/sandbox allowlists, and real Git branch/path
+        positive allowlist + ignored-file detection.
+
+    S2-1: Raw subprocess execution (`_invoke_exec`) is strictly private; all external callers MUST go
+    through the gated wrappers (`diagnose_bad_rollout`, `generate_daily_report_summary`,
+    `propose_patch_on_branch`).
     """
 
     def __init__(
@@ -440,8 +682,8 @@ class CodexAgentBridge:
         effective_sandbox = sandbox or self.config.default_read_sandbox
         if effective_sandbox not in (ALLOWED_READ_SANDBOXES | ALLOWED_WRITE_SANDBOXES):
             raise CodexBridgeError(f"Disallowed sandbox mode: {effective_sandbox!r}")
-        _assert_safe_exec_args(self.config.mcp_disable_args, allow_mcp_disable_kv=True)
-        _assert_safe_exec_args(self.config.extra_exec_args, allow_mcp_disable_kv=False)
+        _validate_mcp_disable_args(self.config.mcp_disable_args)
+        _validate_extra_exec_args(self.config.extra_exec_args)
 
         cmd: list[str] = [self.config.executable, "exec"]
         if self.config.model:
@@ -467,7 +709,7 @@ class CodexAgentBridge:
 
     def build_subprocess_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
         """
-        Build child env strictly via allowlist (P0 #21):
+        Build child env strictly via allowlist (P0 #21) AND verify config.toml MCP ban (S2-2):
         only OS runtime + Codex relay API keys are forwarded; Binance/Discord/GitHub/AWS secrets
         are NEVER inherited by the Codex subprocess.
         """
@@ -490,9 +732,11 @@ class CodexAgentBridge:
             env["CODEX_HOME"] = str(home_dir)
         elif self.config.isolation_mode not in ("preserve_user_config", "custom_flags"):
             raise CodexBridgeError(f"Unknown codex_bridge.isolation_mode: {self.config.isolation_mode!r}")
+
+        _verify_codex_config_no_mcp(env, self.config)
         return env
 
-    def invoke_exec(
+    def _invoke_exec(
         self,
         *,
         prompt_text: str,
@@ -501,7 +745,7 @@ class CodexAgentBridge:
         workdir: Path | None = None,
         strict_diagnostic: bool = True,
     ) -> ModelReply:
-        """Run one headless `codex exec` invocation in a clean temp schema context."""
+        """Private headless `codex exec` runner — only callable via gated public wrappers (S2-1)."""
         with tempfile.TemporaryDirectory(prefix="codex-bridge-") as tmp_str:
             tmp_dir = Path(tmp_str)
             schema_file = tmp_dir / "output_schema.json"
@@ -531,9 +775,11 @@ class CodexAgentBridge:
         forbidden_terms: Sequence[str] = (),
         date_cst: str | None = None,
     ) -> DiagnosisResult:
-        """Run read-only structured bad-rollout diagnosis with budget cap and 1-retry schema gate."""
+        """Run read-only structured bad-rollout diagnosis with atomic budget reservation and 1-retry schema gate."""
+        effective_schema = schema or AnswerSchema(min_actionable_confidence=self.config.min_actionable_confidence)
+
         def _invoker(prompt: str, schema_text: str) -> ModelReply:
-            return self.invoke_exec(
+            return self._invoke_exec(
                 prompt_text=prompt,
                 schema_json_text=schema_text,
                 sandbox="read-only",
@@ -546,7 +792,7 @@ class CodexAgentBridge:
             episode_payload=rollout_facts,
             invoker=_invoker,
             budget=self.budget,
-            schema=schema,
+            schema=effective_schema,
             forbidden_terms=forbidden_terms,
             max_schema_retries=self.config.max_schema_retries,
             date_cst=date_cst,
@@ -561,6 +807,7 @@ class CodexAgentBridge:
         """
         Invoke read-only Codex exec to summarize pre-computed daily metrics into a structured
         1-page Discord decision summary (Soft Read, Hard Compute).
+        Uses atomic budget reservation (S2-4) and default-on outbound/inbound secret scanning (S2-5).
         """
         prompt = (
             "Summarize the pre-computed daily trading metrics below into a concise Traditional Chinese "
@@ -568,38 +815,51 @@ class CodexAgentBridge:
             "Highlight any `[x] uncertain` postmortems or whip alerts for human review.\n\n"
             + canonical(dict(daily_metrics_payload))
         )
-        if check_forbidden_terms(prompt, default_secret_forbidden_terms()):
-            raise DiagnosisContractError("Daily report payload contains secrets (leak blocked)")
+        secret_cats = detect_secret_categories(prompt)
+        if secret_cats:
+            logger.warning(
+                "Blocked daily report payload due to secret categories=%s (raw content omitted)",
+                secret_cats,
+            )
+            raise DiagnosisContractError(
+                f"Daily report payload contains secrets (leak blocked: {','.join(secret_cats)})"
+            )
         self.budget.check_prompt_size(prompt)
-        self.budget.assert_within_budget(date_cst=date_cst)
 
         max_attempts = 1 + max(0, self.config.max_schema_retries)
         current_prompt = prompt
         last_err = ""
         for attempt in range(1, max_attempts + 1):
-            self.budget.assert_within_budget(date_cst=date_cst)
+            reservation = self.budget.reserve_call(prompt_text=current_prompt, date_cst=date_cst)
             try:
-                reply = self.invoke_exec(
+                reply = self._invoke_exec(
                     prompt_text=current_prompt,
                     schema_json_text=DAILY_REPORT_SCHEMA_TEXT,
                     sandbox="read-only",
                     strict_diagnostic=True,
                 )
             except Exception:
-                self.budget.record_failed_call(prompt_text=current_prompt, date_cst=date_cst)
+                self.budget.settle_failed_reservation(reservation)
                 raise
 
-            try:
-                parsed = json.loads(reply.text.strip())
-                err = validate_against_schema(parsed, DAILY_REPORT_SCHEMA_DICT, "daily_report")
-            except json.JSONDecodeError as exc:
-                parsed, err = None, f"invalid JSON ({exc.msg})"
+            reply_secret_cats = detect_secret_categories(reply.text)
+            if reply_secret_cats:
+                logger.warning(
+                    "Blocked daily report model output due to secret categories=%s (raw content omitted)",
+                    reply_secret_cats,
+                )
+                parsed, err = None, f"reply blocked: secret_leak_detected ({','.join(reply_secret_cats)})"
+            else:
+                try:
+                    parsed = json.loads(reply.text.strip())
+                    err = validate_against_schema(parsed, DAILY_REPORT_SCHEMA_DICT, "daily_report")
+                except json.JSONDecodeError as exc:
+                    parsed, err = None, f"invalid JSON ({exc.msg})"
 
-            self.budget.record_usage(
-                tokens=reply.total_tokens,
-                calls=1,
+            self.budget.settle_reservation(
+                reservation,
+                actual_tokens=reply.total_tokens if reply.total_tokens > 0 else self.budget.failed_call_token_penalty,
                 is_retry=(attempt > 1) or (err is not None and attempt < max_attempts),
-                date_cst=date_cst,
             )
             if err is None and isinstance(parsed, dict):
                 return parsed
@@ -609,6 +869,40 @@ class CodexAgentBridge:
                 "Return ONLY one valid JSON object matching the schema."
             )
         raise CodexBridgeError(f"Daily report summary failed schema validation after retries: {last_err}")
+
+    def _revert_patch_worktree(
+        self,
+        *,
+        repo: Path,
+        pre_head: str,
+        orig_branch: str,
+        pre_untracked: set[str],
+    ) -> None:
+        """
+        Revert tracked files to `pre_head` and remove ONLY newly created non-ignored untracked files
+        created by Codex. NEVER touches pre-existing ignored/untracked files or `storage/` (Global Rule 1).
+        """
+        _run_git(repo, "reset", "--hard", pre_head, check=False)
+        post_untracked = {
+            _normalize_rel_path(p)
+            for p in _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
+            if p.strip()
+        }
+        for rel in sorted(post_untracked - pre_untracked, reverse=True):
+            target = (repo / rel).resolve()
+            try:
+                target.relative_to(repo)
+            except ValueError:
+                continue
+            if target.is_file() or target.is_symlink():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+        if orig_branch:
+            cur = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+            if cur != orig_branch:
+                _run_git(repo, "checkout", orig_branch, check=False)
 
     def propose_patch_on_branch(
         self,
@@ -623,14 +917,28 @@ class CodexAgentBridge:
     ) -> ModelReply:
         """
         Write-mode Codex exec strictly enforced on a real isolated Git patch branch:
-          1. Validates branch name (never main/master) and verifies repo is a real Git repo with clean working tree.
+          1. Validates branch name (never main/master), scans prompt for secrets, verifies real Git repo
+             with clean working tree, and snapshots git-ignored files before running.
           2. Creates/switches to target branch BEFORE running Codex (verifies HEAD != main/master).
-          3. Runs Codex with `--sandbox workspace-write` and bills failures immediately to BudgetLedger.
-          4. Post-run audit verifies branch was not switched back to main AND inspects all modified/untracked
-             files against forbidden immutable paths + optional allowed_path_prefixes; reverts & raises on violation.
+          3. Atomically reserves budget (S2-4), runs `_invoke_exec` with `--sandbox workspace-write`,
+             and settles actual usage or failure penalty cleanly.
+          4. Post-run audit verifies branch isolation, detects ANY git-ignored file modifications,
+             and checks every touched file against POSITIVE path allowlist (`DEFAULT_ALLOWED_PATCH_PREFIXES`
+             by default) + `ALWAYS_FORBIDDEN_PATH_PREFIXES` + `IMMUTABLE_HARNESS_PATH_PREFIXES`.
+             Reverts tracked working tree cleanly on any violation (never touching pre-existing ignored files).
         """
         clean_branch = _validate_patch_branch_name(branch_name)
         repo = Path(repo_dir).resolve()
+
+        secret_cats = detect_secret_categories(task_prompt)
+        if secret_cats:
+            logger.warning(
+                "Blocked patch prompt due to secret categories=%s (raw content omitted)",
+                secret_cats,
+            )
+            raise DiagnosisContractError(
+                f"Patch prompt contains secrets (leak blocked: {','.join(secret_cats)})"
+            )
 
         # 1. Verify real Git repo & clean working tree before touching anything
         inside = _run_git(repo, "rev-parse", "--is-inside-work-tree", check=False)
@@ -645,10 +953,21 @@ class CodexAgentBridge:
             )
 
         self.budget.check_prompt_size(task_prompt)
-        self.budget.assert_within_budget(date_cst=date_cst)
+
+        effective_allowed: tuple[str, ...] = (
+            tuple(allowed_path_prefixes) if allowed_path_prefixes is not None else DEFAULT_ALLOWED_PATCH_PREFIXES
+        )
+        if not effective_allowed:
+            raise CodexBridgeError("allowed_path_prefixes must not be empty")
 
         orig_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         pre_head = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        pre_untracked = {
+            _normalize_rel_path(p)
+            for p in _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
+            if p.strip()
+        }
+        pre_ignored = _snapshot_ignored_files(repo)
 
         # 2. Switch/create isolated patch branch BEFORE launching Codex
         if orig_branch != clean_branch:
@@ -660,9 +979,10 @@ class CodexAgentBridge:
         if actual_branch in PROTECTED_BRANCHES or actual_branch != clean_branch:
             raise CodexBridgeError(f"Branch isolation check failed: HEAD is on {actual_branch!r}")
 
-        # 3. Invoke Codex (bill failures immediately)
+        # 3. Atomically reserve budget and invoke Codex (settle failure & revert tracked edits if exec crashes)
+        reservation = self.budget.reserve_call(prompt_text=task_prompt, date_cst=date_cst)
         try:
-            reply = self.invoke_exec(
+            reply = self._invoke_exec(
                 prompt_text=task_prompt,
                 schema_json_text=schema_json_text,
                 sandbox="workspace-write",
@@ -670,39 +990,62 @@ class CodexAgentBridge:
                 strict_diagnostic=False,
             )
         except Exception:
-            self.budget.record_failed_call(prompt_text=task_prompt, date_cst=date_cst)
+            self.budget.settle_failed_reservation(reservation)
+            self._revert_patch_worktree(
+                repo=repo,
+                pre_head=pre_head,
+                orig_branch=orig_branch,
+                pre_untracked=pre_untracked,
+            )
             raise
-        self.budget.record_usage(tokens=reply.total_tokens, calls=1, date_cst=date_cst)
+        self.budget.settle_reservation(
+            reservation,
+            actual_tokens=reply.total_tokens if reply.total_tokens > 0 else self.budget.failed_call_token_penalty,
+        )
 
-        # 4. Post-run branch + diff verification (revert immediately on any policy violation!)
+        # 4. Post-run branch + positive path allowlist + ignored-file change audit
         post_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         diff_tracked = _run_git(repo, "diff", "--name-only", pre_head, check=False).stdout.splitlines()
         diff_cached = _run_git(repo, "diff", "--cached", "--name-only", check=False).stdout.splitlines()
         untracked = _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
         touched = sorted({_normalize_rel_path(p) for p in (*diff_tracked, *diff_cached, *untracked) if p.strip()})
 
+        post_ignored = _snapshot_ignored_files(repo)
+        ignored_changed = sorted(
+            {
+                rel
+                for rel in (set(pre_ignored) | set(post_ignored))
+                if pre_ignored.get(rel) != post_ignored.get(rel)
+            }
+        )
+
         violations: list[str] = []
         if post_branch in PROTECTED_BRANCHES or post_branch != clean_branch:
             violations.append(f"branch_escaped_to_{post_branch}")
 
+        for rel in ignored_changed:
+            violations.append(f"ignored_file_modified:{rel}")
+
         for rel in touched:
+            if ".." in Path(rel).parts:
+                violations.append(f"path_traversal:{rel}")
+                continue
             if any(_matches_prefix(rel, pref) for pref in ALWAYS_FORBIDDEN_PATH_PREFIXES):
                 violations.append(f"forbidden_immutable_path:{rel}")
                 continue
             if not allow_harness_patch and any(_matches_prefix(rel, pref) for pref in IMMUTABLE_HARNESS_PATH_PREFIXES):
                 violations.append(f"forbidden_harness_path:{rel}")
                 continue
-            if allowed_path_prefixes is not None and not any(
-                _matches_prefix(rel, pref) for pref in allowed_path_prefixes
-            ):
+            if not any(_matches_prefix(rel, pref) for pref in effective_allowed):
                 violations.append(f"path_not_allowed:{rel}")
 
         if violations:
-            # Fail-closed cleanup: revert working tree & index to pre_head
-            _run_git(repo, "reset", "--hard", pre_head, check=False)
-            _run_git(repo, "clean", "-fd", check=False)
-            if orig_branch and orig_branch != post_branch:
-                _run_git(repo, "checkout", orig_branch, check=False)
+            self._revert_patch_worktree(
+                repo=repo,
+                pre_head=pre_head,
+                orig_branch=orig_branch,
+                pre_untracked=pre_untracked,
+            )
             raise CodexBridgeError(
                 f"Patch policy violation detected & reverted on branch {clean_branch!r}: {violations}"
             )
@@ -722,8 +1065,16 @@ class CodexAgentBridge:
         bundle for execution on the user's local Windows machine.
         """
         payload_text = canonical(dict(rollout_facts))
-        if check_forbidden_terms(payload_text, default_secret_forbidden_terms()):
-            raise DiagnosisContractError("Split bundle payload contains secrets (export blocked)")
+        secret_cats = detect_secret_categories(payload_text)
+        if secret_cats:
+            logger.warning(
+                "Blocked split bundle export for episode_id=%s due to secret categories=%s (raw content omitted)",
+                episode_id,
+                secret_cats,
+            )
+            raise DiagnosisContractError(
+                f"Split bundle payload contains secrets (export blocked: {','.join(secret_cats)})"
+            )
         target = Path(out_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         schema_obj = json.loads(AnswerSchema().text)
@@ -749,7 +1100,7 @@ class CodexAgentBridge:
     ) -> DiagnosisResult:
         """
         Mode A ingest gate: validate an externally executed Codex reply against the bundle's
-        episode_id and strict AnswerSchema + semantic contract before any downstream use.
+        episode_id and strict AnswerSchema + secret scanner + semantic contract before any downstream use.
         """
         bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
         if bundle.get("mode") != "split_mode_a" or not bundle.get("episode_id"):
@@ -779,6 +1130,7 @@ class CodexAgentBridge:
                 raw_reply=None,
                 validation_errors=(),
             )
+        safe_raw = REDACTED_SECRET_PLACEHOLDER if (err and "secret_leak_detected" in err) else reply_text
         return DiagnosisResult(
             episode_id=episode_id,
             status="invalid",
@@ -790,6 +1142,6 @@ class CodexAgentBridge:
             prompt_sha256=sha256(prompt_text),
             schema_sha256=sha256(ans_schema.text),
             input_sha256=actual_hash,
-            raw_reply=reply_text,
+            raw_reply=safe_raw,
             validation_errors=(str(err),),
         )
