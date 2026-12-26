@@ -8,7 +8,7 @@ account:
   leverage: 1
   margin_type: "ISOLATED"
 
-# R9 產品形態決策門（2026-12-25 使用者正式拍板選項 A）
+# R9 產品形態決策門（2026-12-25 使用者正式拍板選項 A）與 S1-2 三階段資金解鎖定義
 product_authorization:
   decision: "OPTION_A_USDS_M_PERPETUAL_1X_ISOLATED"
   product_type: "BINANCE_USDS_M_PERPETUAL"
@@ -19,11 +19,34 @@ product_authorization:
     - "mark_price_basis_and_liquidation_mechanism"
     - "not_equivalent_to_spot"
   live_capital_unlocked: false
+  # 三階段資金放行規則（徹底消除「先解鎖才有成交、先有成交才解鎖」死結）：
+  capital_stages:
+    stage_1_shadow_paper:
+      description: "主網真實 L2 影子盤（$0 真錢），累積 14 日 L2 與四道門檻證據"
+      max_order_usdt: 20.0
+      requires_live_capital_unlocked: false
+    stage_2_live_canary:
+      description: "微額金絲雀實盤（單筆硬頂 $20U），累積 40 筆 / 10 日真實成交證據"
+      max_order_usdt: 20.0
+      requires_live_capital_unlocked: true
+      prerequisites:
+        - "r10_ops_complete"
+        - "14d_mainnet_l2_recorded"
+        - "exp02_blind_and_4gates_passed"
+        - "testnet_acceptance_passed"
+    stage_3_live_kelly:
+      description: "1/4 凱利正式加倉（單筆硬頂 min($80U, 8% 權益)）"
+      max_order_usdt: 80.0
+      requires_live_capital_unlocked: true
+      proof_sources:
+        completed_trades: "sqlite:rollouts.COUNT(*) >= 40"
+        distinct_trade_days: "sqlite:rollouts.COUNT(DISTINCT trade_date_cst) >= 10"
+        four_gates_passed: "json:rsi_core/registry.json selected entry with all 6 gate_summary booleans == true"
   live_capital_blocked_until:
     - "r10_ops_complete"
     - "14d_mainnet_l2_recorded"
     - "exp02_blind_and_4gates_passed"
-    - "canary_40_trades_10_days_verified"
+    - "testnet_acceptance_passed"
 
 position_sizing:
   # 金絲雀驗證期硬限制（前期設計鎖定）

@@ -36,8 +36,10 @@ def test_testnet_client_refuses_mainnet_url():
 
 def test_run_testnet_acceptance_check_all_five_steps_mocked():
     calls: list[tuple[str, str, dict[str, str]]] = []
+    position_amt = 0.002
 
     def mock_transport(method: str, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse:
+        nonlocal position_amt
         parsed = urllib.parse.urlparse(url)
         qs = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         calls.append((method, parsed.path, qs))
@@ -59,13 +61,14 @@ def test_run_testnet_acceptance_check_all_five_steps_mocked():
                 return HttpResponse(200, {"orderId": 987654, "status": "NEW"})
             if qs.get("type") == "MARKET":
                 assert qs["reduceOnly"] == "true"
+                position_amt = 0.0
                 return HttpResponse(200, {"orderId": 987655, "status": "FILLED"})
         if parsed.path == "/fapi/v1/order" and method == "DELETE":
             assert qs["orderId"] == "987654"
             return HttpResponse(200, {"orderId": 987654, "status": "CANCELED"})
         if parsed.path == "/fapi/v2/positionRisk":
-            # Return a tiny open position to exercise Step 5 /kill reduceOnly MARKET flatten
-            return HttpResponse(200, [{"symbol": qs["symbol"], "positionAmt": "0.002"}])
+            # Return live mock position (0.002 before MARKET reduceOnly flatten, 0.0 after)
+            return HttpResponse(200, [{"symbol": qs["symbol"], "positionAmt": f"{position_amt:.4f}"}])
         if parsed.path == "/fapi/v1/openOrders":
             return HttpResponse(200, [])
         if parsed.path == "/fapi/v1/allOpenOrders" and method == "DELETE":

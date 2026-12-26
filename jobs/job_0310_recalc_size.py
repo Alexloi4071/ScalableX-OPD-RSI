@@ -182,7 +182,7 @@ def run_job(
         four_gates_passed=resolved_gates,
     )
 
-    guard = KellyGuard(limits=limits, db_path=resolved_db)
+    guard = KellyGuard(limits=limits, db_path=resolved_db, registry_path=resolved_registry)
     decision = guard.recalculate_from_stats(
         equity_usdt=stats["equity_usdt"],
         win_rate=stats["win_rate"],

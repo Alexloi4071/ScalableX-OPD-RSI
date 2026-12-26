@@ -377,6 +377,7 @@ class DeepBidStrategyLogic:
             hard_stop_pct=self.params.hard_stop_pct,
             take_profit_price=tp_px,
             price_tick_size=float(spec.tick_size),
+            execution_mode=self.coordinator.order_guard.execution_mode,
         )
         approval, pos = self.coordinator.request_entry(
             rollout_id=rollout_id,

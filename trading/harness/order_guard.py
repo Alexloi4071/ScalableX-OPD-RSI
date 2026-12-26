@@ -14,13 +14,19 @@ R3 防線：
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import secrets
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Callable, Mapping, Protocol
 
 import yaml
 
@@ -37,6 +43,122 @@ REQUIRED_PERPETUAL_RISK_ACKS = frozenset(
         "not_equivalent_to_spot",
     }
 )
+
+
+class ExecutionMode(Enum):
+    """Typed execution mode separating paper/sandbox from real-capital live paths (no string spoofing)."""
+
+    SANDBOX = "sandbox"
+    LIVE_CANARY = "live_canary"
+    LIVE_PRODUCTION = "live_production"
+
+    @property
+    def is_live(self) -> bool:
+        return self in (ExecutionMode.LIVE_CANARY, ExecutionMode.LIVE_PRODUCTION)
+
+
+@dataclass(frozen=True)
+class ExchangeAccountMode:
+    symbol: str
+    leverage: int
+    margin_type: str  # normalized uppercase: "ISOLATED" | "CROSSED" | ...
+
+
+class ExchangeModeVerifier(Protocol):
+    """Read-only verifier querying authoritative exchange leverage & marginType for a symbol."""
+
+    def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
+        ...
+
+
+class SandboxModeVerifier:
+    """Explicit verifier permitted ONLY in ExecutionMode.SANDBOX (rejected in LIVE_* modes)."""
+
+    def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
+        return ExchangeAccountMode(
+            symbol=symbol.upper().strip(),
+            leverage=HARDCODED_REQUIRED_LEVERAGE,
+            margin_type=HARDCODED_REQUIRED_MARGIN_TYPE,
+        )
+
+
+def _default_readonly_http_get(
+    method: str,
+    url: str,
+    headers: Mapping[str, str],
+    timeout_sec: float,
+) -> Any:
+    req = urllib.request.Request(url=url, method=method.upper(), headers=dict(headers))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return type("_Resp", (), {"status_code": int(resp.status), "body": json.loads(raw) if raw else {}})()
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            body = json.loads(raw) if raw else {"msg": str(exc)}
+        except json.JSONDecodeError:
+            body = {"msg": raw or str(exc)}
+        return type("_Resp", (), {"status_code": int(exc.code), "body": body})()
+
+
+class BinanceFuturesModeVerifier:
+    """
+    Authoritative read-only Binance USDS-M verifier querying GET /fapi/v2/positionRisk
+    to confirm live account leverage == 1 and marginType == ISOLATED before order consumption.
+    Fail-closed on HTTP error, timeout, missing symbol, or missing/malformed leverage/marginType.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        *,
+        base_url: str = "https://fapi.binance.com",
+        timeout_sec: float = 5.0,
+        transport: Callable[[str, str, Mapping[str, str], float], Any] = _default_readonly_http_get,
+        clock_ms: Callable[[], int] | None = None,
+    ) -> None:
+        if not api_key.strip() or not api_secret.strip():
+            raise ValueError("BinanceFuturesModeVerifier requires non-empty api_key and api_secret")
+        self.api_key = api_key.strip()
+        self.api_secret = api_secret.strip()
+        self.base_url = base_url.rstrip("/")
+        self.timeout_sec = float(timeout_sec)
+        self._transport = transport
+        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+
+    def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
+        sym = symbol.upper().strip()
+        params = [
+            ("symbol", sym),
+            ("timestamp", str(self._clock_ms())),
+            ("recvWindow", "5000"),
+        ]
+        qs = urllib.parse.urlencode(params)
+        sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{self.base_url}/fapi/v2/positionRisk?{qs}&signature={sig}"
+        resp = self._transport("GET", url, {"X-MBX-APIKEY": self.api_key}, self.timeout_sec)
+        status_code = int(getattr(resp, "status_code", 0))
+        body = getattr(resp, "body", None)
+        if status_code != 200 or not isinstance(body, list):
+            raise RuntimeError(f"positionRisk query failed (status={status_code}, body={body!r})")
+        matched = None
+        for row in body:
+            if isinstance(row, dict) and str(row.get("symbol", "")).upper().strip() == sym:
+                matched = row
+                break
+        if matched is None:
+            raise RuntimeError(f"positionRisk response missing symbol={sym!r}")
+        raw_lev = matched.get("leverage")
+        raw_margin = matched.get("marginType")
+        if raw_lev is None or raw_lev == "" or raw_margin is None or str(raw_margin).strip() == "":
+            raise RuntimeError(f"positionRisk response missing leverage/marginType for {sym!r}: {matched!r}")
+        lev = int(raw_lev)
+        margin_norm = str(raw_margin).upper().strip()
+        if margin_norm == "CROSS":
+            margin_norm = "CROSSED"
+        return ExchangeAccountMode(symbol=sym, leverage=lev, margin_type=margin_norm)
 
 
 @dataclass(frozen=True)
@@ -59,6 +181,11 @@ class OrderGuardLimits:
             raise ValueError(
                 f"Immutable harness violation: required_margin_type must be strictly ISOLATED "
                 f"(got {self.required_margin_type!r})"
+            )
+        if type(self.live_capital_unlocked) is not bool:
+            raise ValueError(
+                f"Immutable harness violation: live_capital_unlocked must be strictly bool "
+                f"(got {type(self.live_capital_unlocked).__name__})"
             )
 
     @classmethod
@@ -90,12 +217,16 @@ class OrderGuardLimits:
                 f"product_authorization missing required perpetual risk acknowledgements: {sorted(missing_acks)}"
             )
 
+        # S1-1: Missing field or any non-bool value (e.g. string "true", int 1, None) MUST be treated as False!
+        raw_live = auth.get("live_capital_unlocked", False)
+        live_unlocked = raw_live if type(raw_live) is bool else False
+
         return cls(
             required_leverage=lev,
             required_margin_type=margin,
             default_hard_stop_pct=float(rlb["default_hard_stop_pct"]),
             product_type=product_type,
-            live_capital_unlocked=bool(auth.get("live_capital_unlocked", False)),
+            live_capital_unlocked=live_unlocked,
         )
 
 
@@ -112,6 +243,7 @@ class EntryOrderIntent:
     hard_stop_pct: float | None = None
     take_profit_price: float | None = None
     price_tick_size: float | None = None
+    execution_mode: ExecutionMode | None = None
 
     @property
     def notional_usdt(self) -> float:
@@ -119,7 +251,7 @@ class EntryOrderIntent:
 
 
 def compute_intent_hash(intent: EntryOrderIntent) -> str:
-    """Compute canonical SHA-256 fingerprint binding every order field to its approval token."""
+    """Compute canonical SHA-256 fingerprint binding every order field (including execution_mode) to its approval token."""
     payload = {
         "symbol": intent.symbol.upper().strip(),
         "side": intent.side.upper().strip(),
@@ -132,6 +264,7 @@ def compute_intent_hash(intent: EntryOrderIntent) -> str:
         "hard_stop_pct": intent.hard_stop_pct,
         "take_profit_price": intent.take_profit_price,
         "price_tick_size": intent.price_tick_size,
+        "execution_mode": intent.execution_mode.value if isinstance(intent.execution_mode, ExecutionMode) else None,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
@@ -144,6 +277,7 @@ class _PendingApproval:
     symbol: str
     notional_usdt: float
     expires_at_utc: datetime
+    execution_mode: ExecutionMode
     consumed: bool = False
 
 
@@ -179,7 +313,12 @@ def compute_harness_hash(
 
 
 class OrderGuard:
-    """Central fail-closed immutable pre-trade harness gate with intent-bound single-use tokens."""
+    """
+    Central fail-closed immutable pre-trade harness gate:
+      - Typed ExecutionMode enforcing live_capital_unlocked in BOTH validate_entry() and consume_approval().
+      - Mandatory real ExchangeModeVerifier in live/production paths (no silent None skip).
+      - Intent-bound single-use approval tokens with exposure reservation.
+    """
 
     def __init__(
         self,
@@ -187,11 +326,29 @@ class OrderGuard:
         correlation_guard: CorrelationGuard,
         limits: OrderGuardLimits | None = None,
         harness_hash: str | None = None,
+        *,
+        execution_mode: ExecutionMode = ExecutionMode.SANDBOX,
+        exchange_verifier: ExchangeModeVerifier | None = None,
     ) -> None:
+        if not isinstance(execution_mode, ExecutionMode):
+            raise TypeError(
+                f"execution_mode must be an ExecutionMode enum member (got {execution_mode!r}); "
+                "caller-supplied strings are forbidden."
+            )
+        if execution_mode.is_live:
+            if exchange_verifier is None or isinstance(exchange_verifier, SandboxModeVerifier):
+                raise ValueError(
+                    "Live/production OrderGuard requires a real ExchangeModeVerifier; "
+                    "None or SandboxModeVerifier is forbidden."
+                )
         self.kelly_guard = kelly_guard
         self.correlation_guard = correlation_guard
         self.limits = limits or OrderGuardLimits()
         self.harness_hash = harness_hash or compute_harness_hash()
+        self.execution_mode = execution_mode
+        self.exchange_verifier: ExchangeModeVerifier = (
+            exchange_verifier if exchange_verifier is not None else SandboxModeVerifier()
+        )
         self._pending_approvals: dict[str, _PendingApproval] = {}
 
     @classmethod
@@ -202,6 +359,9 @@ class OrderGuard:
         *,
         require_fresh_btc_feed: bool = True,
         allow_ephemeral_memory: bool = False,
+        execution_mode: ExecutionMode = ExecutionMode.SANDBOX,
+        exchange_verifier: ExchangeModeVerifier | None = None,
+        registry_path: Path | str | None = None,
     ) -> "OrderGuard":
         if db_path is None and not allow_ephemeral_memory:
             raise ValueError(
@@ -212,7 +372,7 @@ class OrderGuard:
         c_limits = CorrelationLimits.from_yaml(risk_limits_path)
         o_limits = OrderGuardLimits.from_yaml(risk_limits_path)
         return cls(
-            kelly_guard=KellyGuard(k_limits, db_path=db_path),
+            kelly_guard=KellyGuard(k_limits, db_path=db_path, registry_path=registry_path),
             correlation_guard=CorrelationGuard(
                 c_limits,
                 db_path=db_path,
@@ -221,7 +381,28 @@ class OrderGuard:
             ),
             limits=o_limits,
             harness_hash=compute_harness_hash(risk_limits_path=risk_limits_path),
+            execution_mode=execution_mode,
+            exchange_verifier=exchange_verifier,
         )
+
+    def _check_live_capital_gate(self, intent: EntryOrderIntent) -> tuple[bool, str]:
+        if intent.execution_mode is not None:
+            if not isinstance(intent.execution_mode, ExecutionMode):
+                return False, "invalid_execution_mode_type_fail_closed"
+            if intent.execution_mode != self.execution_mode:
+                return (
+                    False,
+                    f"execution_mode_mismatch (intent={intent.execution_mode.value}, guard={self.execution_mode.value})",
+                )
+        if self.execution_mode.is_live or (
+            isinstance(intent.execution_mode, ExecutionMode) and intent.execution_mode.is_live
+        ):
+            if self.limits.live_capital_unlocked is not True:
+                return (
+                    False,
+                    "live_capital_locked: product_authorization.live_capital_unlocked is not strictly True",
+                )
+        return True, "ok"
 
     def release_reservation(self, approval_token: str) -> None:
         """Release an unused approval reservation (e.g., if order submission was cancelled)."""
@@ -241,6 +422,11 @@ class OrderGuard:
     ) -> OrderApproval:
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+        # -1. S1-1: Real-capital hard lock check (fail-closed)
+        live_ok, live_reason = self._check_live_capital_gate(intent)
+        if not live_ok:
+            return OrderApproval(approved=False, reason=live_reason)
 
         # 0. Strict NaN/Inf fail-closed validation on ALL numeric fields
         if not (
@@ -289,10 +475,15 @@ class OrderGuard:
                 reason=f"invalid_or_non_finite_hard_stop_pct ({stop_pct}, max={self.limits.default_hard_stop_pct:.4f})",
             )
 
-        # 5. Enforce single-order notional cap via KellyGuard
+        # 5. Enforce single-order notional cap via KellyGuard (and Stage 2 LIVE_CANARY hard cap $20)
         k_ok, k_reason = self.kelly_guard.check_order_notional(intent.notional_usdt)
         if not k_ok:
             return OrderApproval(approved=False, reason=k_reason)
+        if self.execution_mode == ExecutionMode.LIVE_CANARY and intent.notional_usdt > self.kelly_guard.limits.canary_order_usdt + 1e-9:
+            return OrderApproval(
+                approved=False,
+                reason=f"live_canary_order_exceeds_stage2_cap ({intent.notional_usdt:.2f} > {self.kelly_guard.limits.canary_order_usdt:.2f})",
+            )
 
         # 6. Enforce concurrency, total exposure (+ resting + reservations), BTC freshness/cooldown, pause & kill switch
         c_res = self.correlation_guard.check_new_entry(
@@ -332,6 +523,7 @@ class OrderGuard:
             symbol=intent.symbol.upper().strip(),
             notional_usdt=intent.notional_usdt,
             expires_at_utc=expires_at,
+            execution_mode=self.execution_mode,
             consumed=False,
         )
         self.correlation_guard.reserve_exposure(
@@ -363,13 +555,24 @@ class OrderGuard:
     ) -> tuple[bool, str]:
         """
         Single-use consumption verifying:
-          - token exists and has not been consumed before
-          - token has not expired
-          - intent matches exact SHA-256 intent_hash approved by validate_entry()
-          - exchange-reported leverage/margin_type (when provided) strictly match 1x ISOLATED
+          - live_capital_unlocked gate (defense-in-depth in consume path)
+          - token exists, unconsumed, unexpired, and matches exact SHA-256 intent_hash
+          - authoritative ExchangeModeVerifier confirms live exchange leverage == 1 and marginType == ISOLATED
+            (fail-closed on timeout, exception, missing fields, or mismatch)
         """
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+        # S1-1 defense-in-depth: re-verify live capital lock on consume
+        if self.execution_mode.is_live or (
+            isinstance(intent.execution_mode, ExecutionMode) and intent.execution_mode.is_live
+        ):
+            if self.limits.live_capital_unlocked is not True:
+                self.release_reservation(approval_token)
+                return (
+                    False,
+                    "live_capital_locked: product_authorization.live_capital_unlocked is not strictly True",
+                )
 
         rec = self._pending_approvals.get(approval_token)
         if rec is None:
@@ -380,6 +583,9 @@ class OrderGuard:
             rec.consumed = True
             self.correlation_guard.release_reservation(approval_token)
             return False, "approval_token_expired"
+        if rec.execution_mode != self.execution_mode:
+            self.release_reservation(approval_token)
+            return False, "execution_mode_changed_after_approval"
 
         try:
             actual_hash = compute_intent_hash(intent)
@@ -388,6 +594,33 @@ class OrderGuard:
         if actual_hash != rec.intent_hash:
             return False, "intent_hash_mismatch_after_approval"
 
+        # S1-3: Mandatory authoritative exchange leverage / margin_type verification (fail-closed)
+        if self.execution_mode.is_live and isinstance(self.exchange_verifier, SandboxModeVerifier):
+            self.release_reservation(approval_token)
+            return False, "exchange_mode_verification_failed: SandboxModeVerifier forbidden in live mode"
+        try:
+            verified = self.exchange_verifier.verify_symbol_mode(intent.symbol)
+        except Exception as exc:
+            self.release_reservation(approval_token)
+            return False, f"exchange_mode_verification_failed: {type(exc).__name__}: {exc}"
+
+        if int(verified.leverage) != self.limits.required_leverage or int(verified.leverage) != int(intent.leverage):
+            self.release_reservation(approval_token)
+            return (
+                False,
+                f"exchange_leverage_mismatch (verified={verified.leverage}x, required={self.limits.required_leverage}x)",
+            )
+        if (
+            str(verified.margin_type).upper().strip() != self.limits.required_margin_type
+            or str(verified.margin_type).upper().strip() != intent.margin_type.upper().strip()
+        ):
+            self.release_reservation(approval_token)
+            return (
+                False,
+                f"exchange_margin_type_mismatch (verified={verified.margin_type}, required={self.limits.required_margin_type})",
+            )
+
+        # Also enforce any explicitly supplied override checks (never relax)
         if exchange_leverage is not None and int(exchange_leverage) != self.limits.required_leverage:
             return False, f"exchange_leverage_mismatch (got {exchange_leverage}x, required {self.limits.required_leverage}x)"
         if exchange_margin_type is not None and exchange_margin_type.upper().strip() != self.limits.required_margin_type:

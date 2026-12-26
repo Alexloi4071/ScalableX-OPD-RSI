@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 import time
 import urllib.error
@@ -28,12 +29,27 @@ from typing import Any, Callable, Mapping
 
 
 TESTNET_BASE_URL = "https://testnet.binancefuture.com"
+MAX_TESTNET_QTY = 0.01
+MAX_TESTNET_NOTIONAL_USDT = 1500.0
 
 
 class TestnetSafetyError(ValueError):
-    """Raised if caller tries to point the testnet checker at a non-testnet endpoint."""
+    """Raised if caller tries to point the testnet checker at a non-testnet endpoint or unsafe qty."""
 
     __test__ = False
+
+
+def validate_testnet_qty(
+    test_qty: float,
+    *,
+    max_qty: float = MAX_TESTNET_QTY,
+) -> float:
+    """Reject non-finite, non-positive, or oversized Testnet test quantities before any API call."""
+    if not math.isfinite(test_qty) or test_qty <= 0.0 or test_qty > max_qty:
+        raise TestnetSafetyError(
+            f"Refusing unsafe testnet qty={test_qty!r}; allowed range is (0, {max_qty}]"
+        )
+    return float(test_qty)
 
 
 @dataclass(frozen=True)
@@ -155,15 +171,18 @@ def run_testnet_acceptance_check(
     symbol: str = "BTCUSDT",
     test_qty: float = 0.002,
     tick_step_pct: float = 0.02,
+    max_qty: float = MAX_TESTNET_QTY,
+    max_notional_usdt: float = MAX_TESTNET_NOTIONAL_USDT,
 ) -> TestnetCheckReport:
     """
     Execute the 5-step Stage 2 Binance Testnet API verification:
       1. 1x leverage + ISOLATED margin (fail-closed abort if setup fails)
       2. GTX Post-Only rejection (-5022 / EXPIRED) & safe step-back retry
-      3. Cancel resting order
-      4. Position & open-order reconciliation
-      5. /kill emergency cancel-all + fresh positionRisk reduceOnly flatten + openOrders verify
+      3. Cancel resting order AND verify status=CANCELED + absence from openOrders
+      4. Position & open-order reconciliation (verify payload structure & canceled order absence)
+      5. /kill emergency cancel-all + fresh positionRisk reduceOnly flatten + verify empty openOrders & 0 positionAmt
     """
+    validate_testnet_qty(test_qty, max_qty=max_qty)
     sym = symbol.upper().strip()
     steps: list[CheckStepResult] = []
 
@@ -197,6 +216,13 @@ def run_testnet_acceptance_check(
 
     bid_px = float(r_book.body["bidPrice"])
     ask_px = float(r_book.body["askPrice"])
+    if not (math.isfinite(bid_px) and math.isfinite(ask_px) and bid_px > 0.0 and ask_px > 0.0):
+        steps.append(CheckStepResult("book_ticker", False, f"Invalid bookTicker prices: {r_book.body}"))
+        return TestnetCheckReport(symbol=sym, base_url=client.base_url, passed=False, steps=tuple(steps))
+    if test_qty * ask_px > max_notional_usdt:
+        raise TestnetSafetyError(
+            f"Refusing testnet order notional {test_qty * ask_px:.2f} USDT > cap {max_notional_usdt:.2f} USDT"
+        )
 
     # Step 2: Intentionally test GTX rejection at ask_px, then step back safely below bid_px
     r_gtx_cross = client.request(
@@ -246,29 +272,71 @@ def run_testnet_acceptance_check(
         )
     )
 
-    # Step 3: Cancel resting GTX order
+    # Step 3: Cancel resting GTX order AND verify final status=CANCELED + absence from openOrders
     cancel_ok = False
     if order_id is not None:
         r_cancel = client.request("DELETE", "/fapi/v1/order", {"symbol": sym, "orderId": order_id})
-        cancel_ok = r_cancel.status_code == 200
-        cancel_detail = f"cancel_rc={r_cancel.status_code}, order_id={order_id}"
+        cancel_status = (
+            str(r_cancel.body.get("status", "")).upper() if isinstance(r_cancel.body, dict) else ""
+        )
+        r_open_check = client.request("GET", "/fapi/v1/openOrders", {"symbol": sym})
+        still_open = (
+            isinstance(r_open_check.body, list)
+            and any(
+                isinstance(o, dict) and str(o.get("orderId")) == str(order_id)
+                for o in r_open_check.body
+            )
+        )
+        cancel_ok = (
+            r_cancel.status_code == 200
+            and cancel_status == "CANCELED"
+            and r_open_check.status_code == 200
+            and isinstance(r_open_check.body, list)
+            and not still_open
+        )
+        cancel_detail = (
+            f"cancel_rc={r_cancel.status_code}, status={cancel_status}, "
+            f"still_open={still_open}, order_id={order_id}"
+        )
     else:
         cancel_detail = "skipped: no resting order_id"
     steps.append(CheckStepResult(name="cancel_resting_order", passed=cancel_ok, detail=cancel_detail))
 
-    # Step 4: Reconcile positionRisk & openOrders
+    # Step 4: Reconcile positionRisk & openOrders (verify structure, finite positionAmt, canceled order absent)
     r_pos = client.request("GET", "/fapi/v2/positionRisk", {"symbol": sym})
     r_open = client.request("GET", "/fapi/v1/openOrders", {"symbol": sym})
-    reconcile_ok = r_pos.status_code == 200 and r_open.status_code == 200
+    pos_valid = (
+        r_pos.status_code == 200
+        and isinstance(r_pos.body, list)
+        and all(
+            isinstance(p, dict)
+            and "positionAmt" in p
+            and math.isfinite(float(p["positionAmt"]))
+            for p in r_pos.body
+        )
+    )
+    open_valid = (
+        r_open.status_code == 200
+        and isinstance(r_open.body, list)
+        and (
+            order_id is None
+            or not any(
+                isinstance(o, dict) and str(o.get("orderId")) == str(order_id)
+                for o in r_open.body
+            )
+        )
+    )
+    reconcile_ok = pos_valid and open_valid
     steps.append(
         CheckStepResult(
             name="reconcile_positions_and_open_orders",
             passed=reconcile_ok,
-            detail=f"pos_rc={r_pos.status_code}, open_rc={r_open.status_code}",
+            detail=f"pos_rc={r_pos.status_code}, pos_valid={pos_valid}, open_rc={r_open.status_code}, open_valid={open_valid}",
         )
     )
 
-    # Step 5: /kill flow (cancel all open orders + fresh positionRisk fetch + reduceOnly MARKET flatten + verify empty openOrders)
+    # Step 5: /kill flow (cancel all open orders + fresh positionRisk fetch + reduceOnly MARKET flatten
+    #         + verify empty openOrders AND final positionAmt == 0!)
     r_kill_cancel = client.request("DELETE", "/fapi/v1/allOpenOrders", {"symbol": sym})
     r_pos_fresh = client.request("GET", "/fapi/v2/positionRisk", {"symbol": sym})
     flatten_ok = r_pos_fresh.status_code == 200 and isinstance(r_pos_fresh.body, list)
@@ -291,21 +359,36 @@ def run_testnet_acceptance_check(
                         "quantity": f"{qty_to_close:.4f}",
                     },
                 )
-                flatten_ok = flatten_ok and (r_flat.status_code == 200)
+                flat_status = (
+                    str(r_flat.body.get("status", "")).upper() if isinstance(r_flat.body, dict) else ""
+                )
+                flatten_ok = flatten_ok and (
+                    r_flat.status_code == 200 and flat_status in ("FILLED", "NEW", "PARTIALLY_FILLED")
+                )
+
     r_open_after = client.request("GET", "/fapi/v1/openOrders", {"symbol": sym})
     open_cleared = (
         r_open_after.status_code == 200
         and isinstance(r_open_after.body, list)
         and len(r_open_after.body) == 0
     )
-    kill_ok = r_kill_cancel.status_code == 200 and flatten_ok and open_cleared
+    r_pos_after = client.request("GET", "/fapi/v2/positionRisk", {"symbol": sym})
+    pos_flat_verified = (
+        r_pos_after.status_code == 200
+        and isinstance(r_pos_after.body, list)
+        and all(
+            isinstance(p, dict) and abs(float(p.get("positionAmt", 0.0))) <= 1e-12
+            for p in r_pos_after.body
+        )
+    )
+    kill_ok = r_kill_cancel.status_code == 200 and flatten_ok and open_cleared and pos_flat_verified
     steps.append(
         CheckStepResult(
             name="kill_switch_cancel_and_flatten",
             passed=kill_ok,
             detail=(
                 f"all_open_cancel_rc={r_kill_cancel.status_code}, fresh_pos_rc={r_pos_fresh.status_code}, "
-                f"flattened_qty={flattened_qty}, open_cleared={open_cleared}"
+                f"flattened_qty={flattened_qty}, open_cleared={open_cleared}, pos_flat_verified={pos_flat_verified}"
             ),
         )
     )
@@ -317,8 +400,24 @@ def run_testnet_acceptance_check(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 2 Binance Futures Testnet pre-live API check.")
     parser.add_argument("--symbol", default="BTCUSDT", help="Testnet symbol (default: BTCUSDT)")
-    parser.add_argument("--qty", type=float, default=0.002, help="Small test quantity (default: 0.002)")
+    parser.add_argument(
+        "--qty",
+        type=float,
+        default=0.002,
+        help=f"Small test quantity (default: 0.002, hard max: {MAX_TESTNET_QTY})",
+    )
+    parser.add_argument(
+        "--confirm-testnet-orders",
+        action="store_true",
+        help="Required explicit confirmation to send Testnet orders & cancel/flatten checks",
+    )
     args = parser.parse_args()
+
+    if not args.confirm_testnet_orders:
+        raise SystemExit(
+            "Refusing to place Testnet orders without explicit --confirm-testnet-orders flag."
+        )
+    validate_testnet_qty(args.qty)
 
     # Strictly require dedicated Testnet credentials — NEVER fall back to mainnet BINANCE_API_KEY!
     api_key = os.environ.get("BINANCE_TESTNET_API_KEY", "").strip()

@@ -354,7 +354,14 @@ async def run_shadow_paper_daemon(
 
     db_path = init_state_db(paths["state_db"])
     tracker = FundingTracker(db_path)
-    order_guard = OrderGuard.from_config(risk_limits_path=risk_limits_path, db_path=db_path)
+    from trading.harness.order_guard import ExecutionMode
+
+    order_guard = OrderGuard.from_config(
+        risk_limits_path=risk_limits_path,
+        db_path=db_path,
+        execution_mode=ExecutionMode.SANDBOX,
+        registry_path=paths.get("registry_file", "rsi_core/registry.json"),
+    )
     kelly = order_guard.kelly_guard
     corr = order_guard.correlation_guard
     rollout_logger = RolloutLogger(

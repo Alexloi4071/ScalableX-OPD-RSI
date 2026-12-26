@@ -12,6 +12,7 @@ Codex CLI 唯讀區域（Immutable Harness）。
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from dataclasses import dataclass
@@ -32,9 +33,98 @@ CREATE TABLE IF NOT EXISTS account_state (
     allowed_order_cap_usdt REAL NOT NULL,
     daily_realized_pnl REAL NOT NULL DEFAULT 0.0,
     daily_kill_switch_locked INTEGER NOT NULL DEFAULT 0,
-    lock_until_cst TEXT
+    lock_until_cst TEXT,
+    canary_unlocked INTEGER NOT NULL DEFAULT 0,
+    capital_stage TEXT NOT NULL DEFAULT 'SHADOW_PAPER'
 );
 """
+
+
+def _ensure_account_state_columns(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(account_state)").fetchall()}
+    if "canary_unlocked" not in cols:
+        conn.execute("ALTER TABLE account_state ADD COLUMN canary_unlocked INTEGER NOT NULL DEFAULT 0")
+    if "capital_stage" not in cols:
+        conn.execute(
+            "ALTER TABLE account_state ADD COLUMN capital_stage TEXT NOT NULL DEFAULT 'SHADOW_PAPER'"
+        )
+
+
+def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
+    """
+    Fail-closed proof check against rsi_core/registry.json:
+    Returns True ONLY if at least one selected entry carries all 6 gate_summary booleans strictly True.
+    """
+    if registry_path is None:
+        return False
+    p = Path(registry_path)
+    if not p.exists():
+        return False
+    try:
+        items = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(items, list):
+        return False
+    required_true = (
+        "approved",
+        "selector_selected",
+        "mean_pnl_not_worse",
+        "worst_rollout_not_worse",
+        "worst_day_not_worse",
+        "split_half_positive",
+    )
+    for entry in reversed(items):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("verdict", "")).lower().strip() != "selected":
+            continue
+        gs = entry.get("gate_summary")
+        if isinstance(gs, dict) and all(gs.get(k) is True for k in required_true):
+            return True
+    return False
+
+
+def verify_canary_proof_from_sources(
+    db_path: Path | str,
+    registry_path: Path | str | None,
+    limits: "KellyLimits",
+) -> tuple[bool, "CanaryProgress", str]:
+    """
+    Independently verify Stage 3 (LIVE_KELLY) unlock proofs directly from authoritative sources:
+      1. SQLite `rollouts` table: completed_trades >= canary_min_trades (40)
+      2. SQLite `rollouts` table: distinct trade_date_cst >= canary_min_days (10)
+      3. `registry_path`: verified selected experiment passing all 4 gates + split_half_positive
+    Never trusts DB `canary_unlocked` flag alone.
+    """
+    p_db = Path(db_path)
+    completed = 0
+    distinct_days = 0
+    if p_db.exists():
+        with sqlite3.connect(p_db) as conn:
+            has_rollouts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
+            ).fetchone()
+            if has_rollouts is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT trade_date_cst) FROM rollouts"
+                ).fetchone()
+                if row is not None:
+                    completed = int(row[0] or 0)
+                    distinct_days = int(row[1] or 0)
+    four_gates = verify_registry_four_gates(registry_path)
+    prog = CanaryProgress(
+        completed_trades=completed,
+        distinct_trade_days=distinct_days,
+        four_gates_passed=four_gates,
+    )
+    if completed < limits.canary_min_trades:
+        return False, prog, f"insufficient_trades ({completed} < {limits.canary_min_trades})"
+    if distinct_days < limits.canary_min_days:
+        return False, prog, f"insufficient_distinct_days ({distinct_days} < {limits.canary_min_days})"
+    if not four_gates:
+        return False, prog, "four_gates_proof_missing_or_failed"
+    return True, prog, "proof_verified"
 
 
 @dataclass(frozen=True)
@@ -281,20 +371,27 @@ def is_scale_up_window_cst(now_utc: datetime, limits: KellyLimits) -> bool:
 
 
 class KellyGuard:
-    """Enforces canary cap, 1/4 Kelly cap, and the 03:00-03:59 CST one-way scale-up ratchet."""
+    """
+    Enforces canary cap, 1/4 Kelly cap, 03:00-03:59 CST one-way scale-up ratchet,
+    and boot-time re-verification of Stage 3 unlock proofs (never trusting DB flag alone).
+    """
 
     def __init__(
         self,
         limits: KellyLimits,
         db_path: Path | str | None = None,
         initial_cap_usdt: float | None = None,
+        registry_path: Path | str | None = None,
     ) -> None:
         self.limits = limits
         self.db_path = Path(db_path) if db_path is not None else None
+        self.registry_path = Path(registry_path) if registry_path is not None else None
         self.current_cap_usdt: float = (
             float(initial_cap_usdt) if initial_cap_usdt is not None else limits.canary_order_usdt
         )
         self.current_equity_usdt: float = limits.initial_equity_usdt
+        self.canary_unlocked: bool = False
+        self.unlock_revoked_reason: str | None = None
 
         if self.db_path is not None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -311,21 +408,63 @@ class KellyGuard:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(ACCOUNT_STATE_TABLE_SQL)
+            _ensure_account_state_columns(conn)
             conn.commit()
 
     def _load_latest_state(self) -> None:
+        assert self.db_path is not None
         with self._connect() as conn:
+            _ensure_account_state_columns(conn)
+            has_rollouts = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
+                ).fetchone()
+                is not None
+            )
             row = conn.execute(
-                "SELECT equity_usdt, allowed_order_cap_usdt FROM account_state ORDER BY id DESC LIMIT 1"
+                "SELECT equity_usdt, allowed_order_cap_usdt, canary_unlocked "
+                "FROM account_state ORDER BY id DESC LIMIT 1"
             ).fetchone()
         if row is not None:
             self.current_equity_usdt = float(row[0])
             self.current_cap_usdt = float(row[1])
+            db_unlocked = bool(int(row[2] or 0))
+            self.canary_unlocked = db_unlocked
 
-    def _persist_state(self, equity_usdt: float, cap_usdt: float, now_utc: datetime) -> None:
+            # S1-2: Never trust DB unlock flag or elevated cap (> $20) alone!
+            # Whenever rollouts table exists or registry_path is provided, independently re-verify all 3 proofs.
+            if (self.registry_path is not None or has_rollouts) and (
+                db_unlocked or self.current_cap_usdt > self.limits.canary_order_usdt + 1e-9
+            ):
+                eff_registry = self.registry_path or Path("rsi_core/registry.json")
+                proof_ok, _, reason = verify_canary_proof_from_sources(
+                    self.db_path, eff_registry, self.limits
+                )
+                if not proof_ok:
+                    self.canary_unlocked = False
+                    self.unlock_revoked_reason = f"boot_proof_reverification_failed: {reason}"
+                    clamped_cap = round(min(self.limits.canary_order_usdt, max(0.0, self.current_equity_usdt)), 4)
+                    self.current_cap_usdt = clamped_cap
+                    self._persist_state(
+                        self.current_equity_usdt,
+                        clamped_cap,
+                        datetime.now(timezone.utc),
+                        canary_unlocked=False,
+                    )
+
+    def _persist_state(
+        self,
+        equity_usdt: float,
+        cap_usdt: float,
+        now_utc: datetime,
+        *,
+        canary_unlocked: bool = False,
+    ) -> None:
         if self.db_path is None:
             return
+        stage = "LIVE_KELLY" if canary_unlocked else "CANARY_OR_SHADOW"
         with self._connect() as conn:
+            _ensure_account_state_columns(conn)
             prev = conn.execute(
                 "SELECT daily_realized_pnl, daily_kill_switch_locked, lock_until_cst "
                 "FROM account_state ORDER BY id DESC LIMIT 1"
@@ -337,10 +476,20 @@ class KellyGuard:
                 """
                 INSERT INTO account_state (
                     ts_utc, equity_usdt, allowed_order_cap_usdt,
-                    daily_realized_pnl, daily_kill_switch_locked, lock_until_cst
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    daily_realized_pnl, daily_kill_switch_locked, lock_until_cst,
+                    canary_unlocked, capital_stage
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (now_utc.astimezone(timezone.utc).isoformat(), equity_usdt, cap_usdt, daily_pnl, locked, lock_until),
+                (
+                    now_utc.astimezone(timezone.utc).isoformat(),
+                    equity_usdt,
+                    cap_usdt,
+                    daily_pnl,
+                    locked,
+                    lock_until,
+                    1 if canary_unlocked else 0,
+                    stage,
+                ),
             )
             conn.commit()
 
@@ -395,7 +544,8 @@ class KellyGuard:
                 )
             self.current_cap_usdt = clamped
             self.current_equity_usdt = equity_usdt
-            self._persist_state(equity_usdt, clamped, now_utc)
+            self.canary_unlocked = unlocked
+            self._persist_state(equity_usdt, clamped, now_utc, canary_unlocked=unlocked)
             return KellyUpdateDecision(
                 allowed=True,
                 previous_cap_usdt=prev_cap,
@@ -408,7 +558,8 @@ class KellyGuard:
         # Decreasing or equal is always permitted
         self.current_cap_usdt = clamped
         self.current_equity_usdt = equity_usdt
-        self._persist_state(equity_usdt, clamped, now_utc)
+        self.canary_unlocked = unlocked
+        self._persist_state(equity_usdt, clamped, now_utc, canary_unlocked=unlocked)
         reason = "scaled_down_intraday" if clamped < prev_cap - 1e-9 else "unchanged"
         return KellyUpdateDecision(
             allowed=True,
