@@ -636,7 +636,7 @@ async def run_shadow_paper_daemon(
     from ops.supervisor import acquire_single_engine_pid_lock, release_single_engine_pid_lock
 
     pid_lock_path = Path(paths["logs_dir"]) / "engine.pid.lock"
-    acquire_single_engine_pid_lock(pid_lock_path, os.getpid())
+    pid_lock_handle = acquire_single_engine_pid_lock(pid_lock_path, os.getpid())
 
     rec_task = asyncio.create_task(recorder.run())
     hb_task = asyncio.create_task(_heartbeat_and_reconcile_loop())
@@ -652,7 +652,7 @@ async def run_shadow_paper_daemon(
         await asyncio.gather(rec_task, hb_task, return_exceptions=True)
         raise
     finally:
-        release_single_engine_pid_lock(pid_lock_path, expected_pid=os.getpid())
+        release_single_engine_pid_lock(pid_lock_path, expected_pid=os.getpid(), lock_handle=pid_lock_handle)
 
     return {
         "symbols": target_syms,

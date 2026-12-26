@@ -81,14 +81,20 @@ uv run pytest -v
    chmod +x init_project.sh && ./init_project.sh
    uv run pytest -v
    ```
-2. **安裝 `systemd` 守護服務（第 0 天起立刻開跑 24/7 主網 L2 錄製＋影子盤＋純 Python 排程）**：
+2. **安裝 `systemd` 守護服務與 Discord `systemctl` 最小權限規則（GCP 實機尚未驗證，部署後必測）**：
    ```bash
    sudo cp ops/systemd/nautilus-rsi-*.service /etc/systemd/system/
+   # Discord Bot 在 NoNewPrivileges=true 下呼叫 systemctl restart nautilus-rsi-engine 必須安裝 polkit 規則
+   # （注意：NoNewPrivileges=true 會阻擋 setuid sudo，因此建議用 polkit 而非 sudoers；未裝此規則非互動重啟必失敗）
+   sudo cp ops/systemd/50-nautilus-rsi-discord.rules.example /etc/polkit-1/rules.d/50-nautilus-rsi-discord.rules
+   sudo chmod 644 /etc/polkit-1/rules.d/50-nautilus-rsi-discord.rules
    sudo systemctl daemon-reload
-   sudo systemctl enable --now nautilus-rsi-recorder nautilus-rsi-engine nautilus-rsi-scheduler
-   sudo systemctl status nautilus-rsi-recorder nautilus-rsi-engine nautilus-rsi-scheduler
+   sudo systemctl restart polkit
+   sudo systemctl enable --now nautilus-rsi-recorder nautilus-rsi-engine nautilus-rsi-scheduler nautilus-rsi-watchdog nautilus-rsi-discord
+   sudo systemctl status nautilus-rsi-recorder nautilus-rsi-engine nautilus-rsi-scheduler nautilus-rsi-watchdog nautilus-rsi-discord
    ```
-   * 確認連續 7 日零人工介入正常產出：
+   * `nautilus-rsi-discord.service` 維持 `ProtectSystem=strict` 且 `ReadWritePaths=/home/ubuntu/ScalableX-OPD-RSI`，讓 `[批准合併並重啟]` 可在工作樹內執行 `git merge --no-commit`、`pytest`、`git commit` 與 `git merge --abort`，同時鎖定其餘系統路徑唯讀。若改用 `sudoers` 方案，則必須移除 `NoNewPrivileges=true` 並於 `/etc/sudoers.d/nautilus-rsi-discord` 僅開放 `ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart nautilus-rsi-engine.service`（較不建議）。
+   * 確認連續 7 日零人工介入正常產出（尚未於實機完成 F2 驗證）：
      * `00:05 UTC` 動態選幣
      * `03:10 CST` 凱利重算（唯一升倉窗口）
      * `07:40 CST` `whip.py` 五項硬檢查（寫入 `rsi_core/memos/YYYY-MM-DD.md`）

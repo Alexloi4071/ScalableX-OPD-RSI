@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -27,10 +28,13 @@ from typing import Any, Awaitable, Callable
 import yaml
 
 
+logger = logging.getLogger(__name__)
+
 CST = timezone(timedelta(hours=8))
 
 JobCallable = Callable[[], Any] | Callable[[], Awaitable[Any]]
 ErrorCallback = Callable[[str, Exception], Any]
+SkipCallback = Callable[[str, dict[str, Any]], Any]
 
 
 @dataclass(frozen=True)
@@ -92,23 +96,37 @@ async def _invoke(fn: JobCallable) -> Any:
 @dataclass
 class PurePythonScheduler:
     """
-    Deterministic cross-platform asyncio scheduler supporting daily UTC/CST slots and fixed intervals:
+    Deterministic cross-platform asyncio scheduler (S4-4 hardened):
       - Exception isolation: one failing job never kills the scheduler or blocks peer jobs.
-      - Mark-done-only-after-success: failed jobs are NOT marked completed and will retry.
-      - Persistent deduplication (state_path): survives restarts without double-firing.
-      - Missed-minute catch-up window: catches up daily slots missed by up to `catch_up_window_minutes`.
+      - Exponential retry backoff with hard cap (`retry_base_backoff_sec` .. `retry_max_backoff_sec`),
+        eliminating 15-second retry storms on persistent failures.
+      - Pre-execution `in_flight` marker persisted BEFORE running handler; NEVER treated as succeeded
+        on crash/restart (`last_daily_run` / `last_interval_run` written ONLY after handler returns cleanly).
+      - Persistent deduplication (`state_path`): survives restarts without double-firing.
+      - Missed-minute catch-up window (`catch_up_window_minutes`) + explicit persistent skip record
+        (`skipped_daily_runs` + `on_skip` callback) when a window is missed beyond catch-up.
     """
 
     daily_slots: list[DailyScheduleSlot] = field(default_factory=list)
     interval_slots: list[IntervalScheduleSlot] = field(default_factory=list)
     state_path: Path | None = None
     catch_up_window_minutes: int = 10
+    retry_base_backoff_sec: float = 60.0
+    retry_max_backoff_sec: float = 900.0
+    max_consecutive_retries: int = 10
     on_error: ErrorCallback | None = None
+    on_skip: SkipCallback | None = None
     _last_daily_run: dict[str, str] = field(default_factory=dict, init=False)
     _last_interval_run: dict[str, datetime] = field(default_factory=dict, init=False)
+    _retry_state: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    in_flight: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    skipped_daily_runs: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
     last_errors: dict[str, str] = field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
+        self.retry_base_backoff_sec = max(1.0, float(self.retry_base_backoff_sec))
+        self.retry_max_backoff_sec = max(self.retry_base_backoff_sec, float(self.retry_max_backoff_sec))
+        self.max_consecutive_retries = max(1, int(self.max_consecutive_retries))
         if self.state_path is not None:
             self.state_path = Path(self.state_path)
             self._load_state()
@@ -133,6 +151,21 @@ class PurePythonScheduler:
                     self._last_interval_run[str(k)] = dt.astimezone(timezone.utc)
                 except ValueError:
                     continue
+        retries = data.get("retry_state", {})
+        if isinstance(retries, dict):
+            self._retry_state = {str(k): dict(v) for k, v in retries.items() if isinstance(v, dict)}
+        skipped = data.get("skipped_daily_runs", {})
+        if isinstance(skipped, dict):
+            self.skipped_daily_runs = {str(k): dict(v) for k, v in skipped.items() if isinstance(v, dict)}
+        errs = data.get("last_errors", {})
+        if isinstance(errs, dict):
+            self.last_errors = {str(k): str(v) for k, v in errs.items()}
+        # Load any crashed in_flight markers for audit visibility; NEVER treat them as succeeded!
+        inflight = data.get("in_flight", {})
+        if isinstance(inflight, dict) and inflight:
+            for k, v in inflight.items():
+                logger.warning("Scheduler recovered interrupted in-flight job %s: %s (will NOT treat as succeeded)", k, v)
+            self.in_flight = {}
 
     def _save_state(self) -> None:
         if self.state_path is None:
@@ -141,6 +174,9 @@ class PurePythonScheduler:
         payload = {
             "last_daily_run": dict(self._last_daily_run),
             "last_interval_run": {k: v.isoformat() for k, v in self._last_interval_run.items()},
+            "retry_state": dict(self._retry_state),
+            "in_flight": dict(self.in_flight),
+            "skipped_daily_runs": dict(self.skipped_daily_runs),
             "last_errors": dict(self.last_errors),
         }
         tmp = self.state_path.with_name(f".{self.state_path.name}.tmp")
@@ -158,12 +194,20 @@ class PurePythonScheduler:
         *,
         state_path: Path | str | None = None,
         catch_up_window_minutes: int = 10,
+        retry_base_backoff_sec: float = 60.0,
+        retry_max_backoff_sec: float = 900.0,
+        max_consecutive_retries: int = 10,
         on_error: ErrorCallback | None = None,
+        on_skip: SkipCallback | None = None,
     ) -> "PurePythonScheduler":
         sched = cls(
             state_path=Path(state_path) if state_path is not None else None,
             catch_up_window_minutes=max(0, int(catch_up_window_minutes)),
+            retry_base_backoff_sec=retry_base_backoff_sec,
+            retry_max_backoff_sec=retry_max_backoff_sec,
+            max_consecutive_retries=max_consecutive_retries,
             on_error=on_error,
+            on_skip=on_skip,
         )
         daily_defs = [
             ("universe_refresh", config.universe_refresh_utc, timezone.utc),
@@ -189,11 +233,59 @@ class PurePythonScheduler:
             )
         return sched
 
-    def _is_daily_slot_due(self, slot: DailyScheduleSlot, local_now: datetime) -> bool:
+    @staticmethod
+    def _daily_delta_minutes(slot: DailyScheduleSlot, local_now: datetime) -> int:
         scheduled_min = slot.hour * 60 + slot.minute
         current_min = local_now.hour * 60 + local_now.minute
-        delta_min = current_min - scheduled_min
+        return current_min - scheduled_min
+
+    def _is_daily_slot_due(self, slot: DailyScheduleSlot, local_now: datetime) -> bool:
+        delta_min = self._daily_delta_minutes(slot, local_now)
         return 0 <= delta_min <= self.catch_up_window_minutes
+
+    def _can_retry_now(self, job_name: str, ts_utc: datetime, *, day_key: str | None = None) -> bool:
+        st = self._retry_state.get(job_name)
+        if not st:
+            return True
+        if day_key is not None and st.get("day_key") not in (None, day_key):
+            # New day resets daily retry backoff state
+            self._retry_state.pop(job_name, None)
+            return True
+        failures = int(st.get("consecutive_failures", 0))
+        if failures >= self.max_consecutive_retries:
+            return False
+        next_iso = st.get("next_retry_after_utc")
+        if next_iso:
+            try:
+                next_dt = datetime.fromisoformat(str(next_iso))
+                if next_dt.tzinfo is None:
+                    next_dt = next_dt.replace(tzinfo=timezone.utc)
+                if ts_utc < next_dt.astimezone(timezone.utc):
+                    return False
+            except ValueError:
+                pass
+        return True
+
+    def _record_failure(self, job_name: str, exc: Exception, ts_utc: datetime, *, day_key: str | None = None) -> None:
+        prev = self._retry_state.get(job_name, {})
+        if day_key is not None and prev.get("day_key") not in (None, day_key):
+            failures = 1
+        else:
+            failures = int(prev.get("consecutive_failures", 0)) + 1
+        backoff_sec = min(self.retry_max_backoff_sec, self.retry_base_backoff_sec * (2 ** (failures - 1)))
+        next_retry = ts_utc + timedelta(seconds=backoff_sec)
+        self._retry_state[job_name] = {
+            "consecutive_failures": failures,
+            "backoff_sec": backoff_sec,
+            "next_retry_after_utc": next_retry.isoformat(),
+            "last_failed_at_utc": ts_utc.isoformat(),
+            "day_key": day_key,
+        }
+        self.last_errors[job_name] = f"{type(exc).__name__}: {exc}"
+
+    def _record_success(self, job_name: str) -> None:
+        self._retry_state.pop(job_name, None)
+        self.last_errors.pop(job_name, None)
 
     async def tick(self, now_utc: datetime | None = None) -> list[str]:
         """Evaluate all daily and interval slots for `now_utc`; return names of succeeded jobs."""
@@ -208,42 +300,103 @@ class PurePythonScheduler:
         for slot in self.daily_slots:
             local = ts_utc.astimezone(slot.tz)
             day_key = local.date().isoformat()
-            if self._is_daily_slot_due(slot, local) and self._last_daily_run.get(slot.name) != day_key:
-                try:
-                    await _invoke(slot.handler)
-                except Exception as exc:
-                    self.last_errors[slot.name] = f"{type(exc).__name__}: {exc}"
+            if self._last_daily_run.get(slot.name) == day_key:
+                continue
+
+            delta_min = self._daily_delta_minutes(slot, local)
+            if delta_min > self.catch_up_window_minutes:
+                # Explicitly log & persist missed-window skip once per day (NEVER silent all day!)
+                prev_skip = self.skipped_daily_runs.get(slot.name)
+                if not prev_skip or prev_skip.get("day") != day_key:
+                    skip_info = {
+                        "day": day_key,
+                        "scheduled": f"{slot.hour:02d}:{slot.minute:02d}",
+                        "detected_at_utc": ts_utc.isoformat(),
+                        "missed_by_minutes": delta_min,
+                        "reason": "missed_catch_up_window",
+                    }
+                    self.skipped_daily_runs[slot.name] = skip_info
                     state_dirty = True
-                    if self.on_error is not None:
+                    logger.warning(
+                        "Scheduler daily slot %s missed catch-up window (%dm > %dm) on %s; recorded explicit skip",
+                        slot.name,
+                        delta_min,
+                        self.catch_up_window_minutes,
+                        day_key,
+                    )
+                    if self.on_skip is not None:
                         try:
-                            self.on_error(slot.name, exc)
+                            self.on_skip(slot.name, skip_info)
                         except Exception:
                             pass
-                    continue
-                # Mark completed ONLY AFTER handler succeeds!
-                self._last_daily_run[slot.name] = day_key
-                self.last_errors.pop(slot.name, None)
-                state_dirty = True
-                triggered.append(slot.name)
+                continue
+
+            if not (0 <= delta_min <= self.catch_up_window_minutes):
+                continue
+            if not self._can_retry_now(slot.name, ts_utc, day_key=day_key):
+                continue
+
+            # Persist pre-execution in-flight marker BEFORE invoking handler (NEVER counts as succeeded!)
+            self.in_flight[slot.name] = {
+                "kind": "daily",
+                "day_key": day_key,
+                "started_at_utc": ts_utc.isoformat(),
+                "status": "running",
+            }
+            self._save_state()
+
+            try:
+                await _invoke(slot.handler)
+            except Exception as exc:
+                self.in_flight.pop(slot.name, None)
+                self._record_failure(slot.name, exc, ts_utc, day_key=day_key)
+                self._save_state()
+                if self.on_error is not None:
+                    try:
+                        self.on_error(slot.name, exc)
+                    except Exception:
+                        pass
+                continue
+
+            # Mark completed ONLY AFTER handler succeeds!
+            self.in_flight.pop(slot.name, None)
+            self._last_daily_run[slot.name] = day_key
+            self._record_success(slot.name)
+            state_dirty = True
+            triggered.append(slot.name)
 
         for islot in self.interval_slots:
             last = self._last_interval_run.get(islot.name)
-            if last is None or (ts_utc - last).total_seconds() >= islot.interval_sec:
-                try:
-                    await _invoke(islot.handler)
-                except Exception as exc:
-                    self.last_errors[islot.name] = f"{type(exc).__name__}: {exc}"
-                    state_dirty = True
-                    if self.on_error is not None:
-                        try:
-                            self.on_error(islot.name, exc)
-                        except Exception:
-                            pass
-                    continue
-                self._last_interval_run[islot.name] = ts_utc
-                self.last_errors.pop(islot.name, None)
-                state_dirty = True
-                triggered.append(islot.name)
+            if last is not None and (ts_utc - last).total_seconds() < islot.interval_sec:
+                continue
+            if not self._can_retry_now(islot.name, ts_utc):
+                continue
+
+            self.in_flight[islot.name] = {
+                "kind": "interval",
+                "started_at_utc": ts_utc.isoformat(),
+                "status": "running",
+            }
+            self._save_state()
+
+            try:
+                await _invoke(islot.handler)
+            except Exception as exc:
+                self.in_flight.pop(islot.name, None)
+                self._record_failure(islot.name, exc, ts_utc)
+                self._save_state()
+                if self.on_error is not None:
+                    try:
+                        self.on_error(islot.name, exc)
+                    except Exception:
+                        pass
+                continue
+
+            self.in_flight.pop(islot.name, None)
+            self._last_interval_run[islot.name] = ts_utc
+            self._record_success(islot.name)
+            state_dirty = True
+            triggered.append(islot.name)
 
         if state_dirty:
             self._save_state()
@@ -297,7 +450,15 @@ def build_default_scheduler(
         notifier.send_sync(
             "alerts",
             title=f"[SCHEDULER 異常隔離] {job_name} 執行失敗",
-            description=f"`{type(exc).__name__}: {exc}`（其他排程不受影響，待重試）",
+            description=f"`{type(exc).__name__}: {exc}`（其他排程不受影響，已套用指數退避上限）",
+            severity="warning",
+        )
+
+    def _on_job_skip(job_name: str, info: dict[str, Any]) -> None:
+        notifier.send_sync(
+            "alerts",
+            title=f"[SCHEDULER 錯過窗口跳過] {job_name}",
+            description=f"日期 `{info.get('day')}` 排程 `{info.get('scheduled')}` 錯過補跑窗口（延遲 {info.get('missed_by_minutes')}m），已明確記錄跳過。",
             severity="warning",
         )
 
@@ -336,7 +497,10 @@ def build_default_scheduler(
         handlers,
         state_path=resolved_state,
         catch_up_window_minutes=10,
+        retry_base_backoff_sec=60.0,
+        retry_max_backoff_sec=900.0,
         on_error=_on_job_error,
+        on_skip=_on_job_skip,
     )
 
 

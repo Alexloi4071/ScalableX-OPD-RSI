@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,9 +23,12 @@ from trading.strategies.base_strategy import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 @runtime_checkable
 class EmergencyBrokerProtocol(Protocol):
-    """Minimal broker/exchange contract required by R1 emergency paths."""
+    """Minimal broker/exchange contract required by R1/S4 emergency paths."""
 
     def cancel_all_orders(self, reason: str = "") -> list[str]: ...
 
@@ -46,13 +50,17 @@ class EmergencyActionResult:
     remaining_positions: int = 0
     errors: tuple[str, ...] = ()
     message: str = ""
+    alert_sent: bool | None = None
+    alert_error: str | None = None
 
 
 class SandboxFsmBrokerAdapter:
     """
-    Concrete broker adapter backed by SQLite WAL PositionStateMachineStore (+ optional coordinator).
-    Used in Shadow Paper mode and by out-of-process control plane commands (/kill, watchdog).
+    Concrete broker adapter backed ONLY by local SQLite WAL PositionStateMachineStore (+ optional coordinator).
+    Does NOT send live exchange REST cancel/flatten orders; `execution_scope` makes this explicit.
     """
+
+    execution_scope: str = "local_sqlite_fsm_only"
 
     def __init__(
         self,
@@ -123,10 +131,22 @@ class SandboxFsmBrokerAdapter:
         )
 
 
+def _interpret_notification_result(res: Any) -> tuple[bool, str | None]:
+    if res is not None and hasattr(res, "ok"):
+        if bool(res.ok):
+            return True, None
+        reason = getattr(res, "reason", None) or f"http_{getattr(res, 'status_code', None)}"
+        return False, str(reason)
+    if isinstance(res, bool):
+        return (True, None) if res else (False, "webhook_returned_false")
+    return True, None
+
+
 class EmergencyExecutor:
     """
     Fail-closed unified executor for /pause, /kill, Watchdog, daily-loss kill switch, and BTC crash cancel.
-    Every failure returns ok=False and dispatches a critical red-light alert to Discord #alerts.
+    Every failure returns ok=False, dispatches a critical red-light alert to Discord #alerts,
+    and honestly reports whether the webhook alert itself succeeded or failed.
     """
 
     def __init__(
@@ -144,23 +164,48 @@ class EmergencyExecutor:
         self.db_path = Path(db_path)
         self.notifier = notifier
 
-    async def _send_red_light(self, title: str, description: str) -> None:
-        if self.notifier is not None:
-            await self.notifier.send(
-                channel="alerts",
-                title=title,
-                description=description,
-                severity="critical",
-            )
+    def _is_local_sqlite_broker(self) -> bool:
+        return getattr(self.broker, "execution_scope", "exchange_broker") == "local_sqlite_fsm_only"
 
-    def _send_red_light_sync(self, title: str, description: str) -> None:
-        if self.notifier is not None:
-            self.notifier.send_sync(
+    async def _send_red_light(self, title: str, description: str) -> tuple[bool, str | None]:
+        if self.notifier is None:
+            logger.critical("Red-light alert NOT sent (notifier=None): %s | %s", title, description)
+            return False, "notifier_not_configured"
+        try:
+            res = await self.notifier.send(
                 channel="alerts",
                 title=title,
                 description=description,
                 severity="critical",
             )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            logger.critical("Red-light alert webhook exception (%s): %s", err, title)
+            return False, err
+        ok, err = _interpret_notification_result(res)
+        if not ok:
+            logger.critical("Red-light alert webhook failed (%s): %s", err, title)
+        return ok, err
+
+    def _send_red_light_sync(self, title: str, description: str) -> tuple[bool, str | None]:
+        if self.notifier is None:
+            logger.critical("Red-light alert NOT sent (notifier=None): %s | %s", title, description)
+            return False, "notifier_not_configured"
+        try:
+            res = self.notifier.send_sync(
+                channel="alerts",
+                title=title,
+                description=description,
+                severity="critical",
+            )
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            logger.critical("Red-light alert webhook exception (%s): %s", err, title)
+            return False, err
+        ok, err = _interpret_notification_result(res)
+        if not ok:
+            logger.critical("Red-light alert webhook failed (%s): %s", err, title)
+        return ok, err
 
     def is_paused(self) -> bool:
         return self.correlation_guard.is_paused()
@@ -181,13 +226,16 @@ class EmergencyExecutor:
             )
         except Exception as exc:
             err = f"pause_failed: {type(exc).__name__}: {exc}"
-            await self._send_red_light("[CRITICAL 失敗] /pause 寫入暫停狀態失敗", err)
+            alert_ok, alert_err = await self._send_red_light("[CRITICAL 失敗] /pause 寫入暫停狀態失敗", err)
+            alert_note = "紅燈警報已送出" if alert_ok else f"紅燈警報送出失敗：{alert_err}"
             return EmergencyActionResult(
                 ok=False,
                 action="pause",
                 reason=reason,
                 errors=(err,),
-                message=f"暫停新開倉失敗：{err}",
+                message=f"暫停新開倉失敗（{alert_note}）：{err}",
+                alert_sent=alert_ok,
+                alert_error=alert_err,
             )
 
     async def execute_cancel_resting_buys(self, reason: str = "btc_crash") -> EmergencyActionResult:
@@ -213,10 +261,11 @@ class EmergencyExecutor:
         ok = len(errors) == 0
         if not ok:
             detail = "; ".join(errors)
-            await self._send_red_light(
+            alert_ok, alert_err = await self._send_red_light(
                 f"[CRITICAL 失敗] 緊急撤單失敗 ({reason})",
                 f"撤單未完成，必須重試或人工介入：{detail}",
             )
+            alert_note = "紅燈警報已送出" if alert_ok else f"紅燈警報送出失敗：{alert_err}"
             return EmergencyActionResult(
                 ok=False,
                 action="cancel_resting_buys",
@@ -224,16 +273,25 @@ class EmergencyExecutor:
                 canceled_count=len(canceled),
                 remaining_orders=max(0, rem_orders),
                 errors=tuple(errors),
-                message=f"緊急撤單失敗：{detail}",
+                message=f"緊急撤單失敗（{alert_note}）：{detail}",
+                alert_sent=alert_ok,
+                alert_error=alert_err,
             )
 
+        if self._is_local_sqlite_broker():
+            msg = (
+                f"僅更新本地 SQLite FSM 狀態（標記取消 {len(canceled)} 筆，剩餘 0 筆；"
+                f"注意：未向交易所送出撤單 API，reason={reason}）。"
+            )
+        else:
+            msg = f"已向交易所確認撤銷全部掛單（{len(canceled)} 筆，剩餘 0 筆，reason={reason}）。"
         return EmergencyActionResult(
             ok=True,
             action="cancel_resting_buys",
             reason=reason,
             canceled_count=len(canceled),
             remaining_orders=0,
-            message=f"已確認撤銷全部掛單（{len(canceled)} 筆，剩餘 0 筆，reason={reason}）。",
+            message=msg,
         )
 
     async def execute_flatten_and_cancel(
@@ -293,10 +351,11 @@ class EmergencyExecutor:
         ok = len(errors) == 0
         if not ok:
             detail = "; ".join(errors)
-            await self._send_red_light(
-                f"[CRITICAL 失敗] 緊急全撤單／平倉失敗 ({reason})",
-                f"已撤單={len(canceled)}、已平倉={len(flattened)}，但存在致命錯誤或殘留倉位：{detail}",
+            alert_ok, alert_err = await self._send_red_light(
+                f"[CRITICAL 失敗] 緊急處置失敗 ({reason})",
+                f"已處理掛單={len(canceled)}、已處理倉位={len(flattened)}，但存在致命錯誤或殘留倉位：{detail}",
             )
+            alert_note = "紅燈警報已送出" if alert_ok else f"紅燈警報送出失敗：{alert_err}"
             return EmergencyActionResult(
                 ok=False,
                 action="flatten_and_cancel",
@@ -306,9 +365,21 @@ class EmergencyExecutor:
                 remaining_orders=max(0, rem_orders),
                 remaining_positions=max(0, rem_positions),
                 errors=tuple(errors),
-                message=f"緊急撤單平倉失敗（紅燈已送出）：{detail}",
+                message=f"緊急處置失敗（{alert_note}）：{detail}",
+                alert_sent=alert_ok,
+                alert_error=alert_err,
             )
 
+        if self._is_local_sqlite_broker():
+            msg = (
+                f"僅更新本地 SQLite FSM 狀態（標記取消 {len(canceled)} 筆、標記關閉 {len(flattened)} 隻；"
+                f"注意：未向交易所送出撤單／平倉 API）並鎖死 kill switch 至翌日 08:00 CST（reason={reason}）。"
+            )
+        else:
+            msg = (
+                f"已向交易所完成全撤單（{len(canceled)} 筆）＋全平倉（{len(flattened)} 隻）"
+                f"並鎖死至翌日 08:00 CST（reason={reason}）。"
+            )
         return EmergencyActionResult(
             ok=True,
             action="flatten_and_cancel",
@@ -317,10 +388,7 @@ class EmergencyExecutor:
             flattened_count=len(flattened),
             remaining_orders=0,
             remaining_positions=0,
-            message=(
-                f"已完成全撤單（{len(canceled)} 筆）＋全平倉（{len(flattened)} 隻）"
-                f"並鎖死至翌日 08:00 CST（reason={reason}）。"
-            ),
+            message=msg,
         )
 
     async def execute_kill(self, reason: str = "discord_kill") -> EmergencyActionResult:

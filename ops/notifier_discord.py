@@ -298,7 +298,8 @@ class CommandResponse:
 
 StatusCallback = Callable[[], dict[str, Any] | Awaitable[dict[str, Any]]]
 SimpleCallback = Callable[[], str | Awaitable[str]]
-ApproveCallback = Callable[[str], Any | Awaitable[Any]]
+ApproveCallback = Callable[..., Any | Awaitable[Any]]
+CommitResolver = Callable[[str], str]
 
 
 @dataclass
@@ -307,13 +308,15 @@ class ApprovalTicket:
     branch_name: str
     issued_at_utc: datetime
     expires_at_utc: datetime
-    status: str = "pending"  # pending | approved | rejected
+    expected_commit_sha: str | None = None
+    status: str = "pending"  # pending | approved | rejected | expired | commit_changed
 
 
 class DiscordControlController:
     """
     Pure testable command/approval handler backing Discord slash commands and approval buttons.
-    Enforces strict DISCORD_ADMIN_USER_ID authorization and single-use expiring approval nonces.
+    Enforces strict DISCORD_ADMIN_USER_ID authorization, single-use expiring approval nonces,
+    commit-SHA pinning, approve concurrency mutex, and bounded ticket TTL retention.
     """
 
     def __init__(
@@ -325,7 +328,9 @@ class DiscordControlController:
         on_kill: SimpleCallback | None = None,
         on_approve_branch: ApproveCallback | None = None,
         on_reject_branch: ApproveCallback | None = None,
+        branch_commit_resolver: CommitResolver | None = None,
         registry_path: Path | str = "rsi_core/registry.json",
+        max_retained_tickets: int = 256,
     ) -> None:
         self.admin_user_id = str(admin_user_id).strip()
         self._on_status = on_status
@@ -333,34 +338,85 @@ class DiscordControlController:
         self._on_kill = on_kill
         self._on_approve_branch = on_approve_branch
         self._on_reject_branch = on_reject_branch
+        self._branch_commit_resolver = branch_commit_resolver
         self.registry_path = Path(registry_path)
+        self.max_retained_tickets = max(1, int(max_retained_tickets))
         self._approval_tickets: dict[str, ApprovalTicket] = {}
+        self._approve_lock = asyncio.Lock()
 
     def is_authorized(self, user_id: int | str) -> bool:
         return bool(self.admin_user_id) and str(user_id).strip() == self.admin_user_id
+
+    def prune_approval_tickets(self, now_utc: datetime | None = None) -> int:
+        """Evict expired tickets and bound dictionary growth to prevent unbounded memory leaks."""
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+        removed = 0
+        for nonce, ticket in list(self._approval_tickets.items()):
+            if ref_now > ticket.expires_at_utc:
+                if ticket.status == "pending":
+                    ticket.status = "expired"
+                self._approval_tickets.pop(nonce, None)
+                removed += 1
+
+        if len(self._approval_tickets) > self.max_retained_tickets:
+            # Evict non-pending tickets first, then oldest issued_at_utc
+            ordered = sorted(
+                self._approval_tickets.items(),
+                key=lambda kv: (kv[1].status == "pending", kv[1].issued_at_utc),
+            )
+            excess = len(self._approval_tickets) - self.max_retained_tickets
+            for nonce, _ in ordered[:excess]:
+                self._approval_tickets.pop(nonce, None)
+                removed += 1
+        return removed
 
     def issue_approval_ticket(
         self,
         branch_name: str,
         *,
+        expected_commit_sha: str | None = None,
         ttl_sec: int = 900,
         now_utc: datetime | None = None,
     ) -> ApprovalTicket:
-        """Mint a cryptographically random single-use expiring approval nonce bound to `branch_name`."""
+        """Mint a cryptographically random single-use expiring approval nonce bound to branch + commit SHA."""
         import secrets
+
+        from ops.supervisor import validate_patch_branch_name
+
+        clean_branch = branch_name.strip()
+        valid, reason = validate_patch_branch_name(clean_branch)
+        if not valid:
+            raise ValueError(f"Refusing to issue approval ticket for unsafe branch: {reason}")
 
         now = now_utc or datetime.now(timezone.utc)
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
+        self.prune_approval_tickets(now)
+
+        resolved_sha: str | None = None
+        if expected_commit_sha is not None:
+            resolved_sha = expected_commit_sha.strip()
+            if not resolved_sha:
+                raise ValueError("expected_commit_sha cannot be blank")
+        elif self._branch_commit_resolver is not None:
+            resolved_sha = self._branch_commit_resolver(clean_branch).strip()
+            if not resolved_sha:
+                raise RuntimeError(f"branch_commit_resolver returned empty SHA for {clean_branch!r}")
+
         nonce = secrets.token_urlsafe(16)
         ticket = ApprovalTicket(
             nonce=nonce,
-            branch_name=branch_name.strip(),
+            branch_name=clean_branch,
             issued_at_utc=now,
             expires_at_utc=now + timedelta(seconds=max(1, int(ttl_sec))),
+            expected_commit_sha=resolved_sha,
             status="pending",
         )
         self._approval_tickets[nonce] = ticket
+        self.prune_approval_tickets(now)
         return ticket
 
     @staticmethod
@@ -368,6 +424,23 @@ class DiscordControlController:
         if asyncio.iscoroutine(val):
             return await val
         return val
+
+    @staticmethod
+    def _invoke_approve_cb(cb: ApproveCallback, branch_name: str, expected_commit_sha: str | None) -> Any:
+        import inspect
+
+        try:
+            sig = inspect.signature(cb)
+            params = list(sig.parameters.values())
+            accepts_kw = (
+                "expected_commit_sha" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw and expected_commit_sha is not None:
+            return cb(branch_name, expected_commit_sha=expected_commit_sha)
+        return cb(branch_name)
 
     async def handle_status(self, user_id: int | str) -> CommandResponse:
         if not self.is_authorized(user_id):
@@ -428,42 +501,88 @@ class DiscordControlController:
         nonce: str | None = None,
         now_utc: datetime | None = None,
     ) -> CommandResponse:
+        from ops.supervisor import validate_patch_branch_name
+
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，禁止批准合併與重啟。")
         if self._on_approve_branch is None:
             return CommandResponse(ok=False, message="未綁定 supervisor 批准回呼。")
 
-        # R2 anti-replay & expiry gate: valid single-use nonce is mandatory
-        if not nonce or nonce not in self._approval_tickets:
-            return CommandResponse(ok=False, message="[FAIL-CLOSED] 缺少或無效的一次性審批 nonce，拒絕合併。")
-        ticket = self._approval_tickets[nonce]
-        if ticket.branch_name != branch_name.strip():
-            return CommandResponse(ok=False, message="審批 nonce 與目標分支不符，拒絕合併。")
-        if ticket.status != "pending":
-            return CommandResponse(ok=False, message=f"此審批卡片已失效（status={ticket.status}），禁止重放。")
+        clean_branch = branch_name.strip()
+        valid_branch, branch_reason = validate_patch_branch_name(clean_branch)
+        if not valid_branch:
+            return CommandResponse(ok=False, message=f"[FAIL-CLOSED] 拒絕合併不安全或受保護分支：{branch_reason}")
 
         ref_now = now_utc or datetime.now(timezone.utc)
         if ref_now.tzinfo is None:
             ref_now = ref_now.replace(tzinfo=timezone.utc)
-        if ref_now > ticket.expires_at_utc:
-            ticket.status = "expired"
-            return CommandResponse(ok=False, message="此審批卡片已過期，請重新發起審批。")
 
-        # Atomically consume nonce BEFORE invoking merge/pytest (prevents double-click replay!)
-        ticket.status = "approved"
-        try:
-            if asyncio.iscoroutinefunction(self._on_approve_branch):
-                result = await self._on_approve_branch(branch_name)
-            else:
-                # Offload blocking pytest + git merge to worker thread so Discord heartbeat never stalls
-                result = await asyncio.to_thread(self._on_approve_branch, branch_name)
-                if asyncio.iscoroutine(result):
-                    result = await result
-        except Exception as exc:
-            return CommandResponse(ok=False, message=f"批准合併執行失敗：{type(exc).__name__}: {exc}")
-        ok = bool(getattr(result, "ok", True))
-        msg = str(getattr(result, "message", result))
-        return CommandResponse(ok=ok, message=msg)
+        # S4-3: Reject concurrent approvals strictly via non-blocking mutex check
+        if self._approve_lock.locked():
+            return CommandResponse(
+                ok=False,
+                message="[FAIL-CLOSED] 已有另一筆合併審批正在執行中，拒絕並發批准。",
+            )
+
+        async with self._approve_lock:
+            self.prune_approval_tickets(ref_now)
+            # R2/S4-3 anti-replay & expiry gate: valid single-use nonce is mandatory
+            if not nonce or nonce not in self._approval_tickets:
+                return CommandResponse(ok=False, message="[FAIL-CLOSED] 缺少、無效或已過期的一次性審批 nonce，拒絕合併。")
+            ticket = self._approval_tickets[nonce]
+            if ticket.branch_name != clean_branch:
+                return CommandResponse(ok=False, message="審批 nonce 與目標分支不符，拒絕合併。")
+            if ticket.status != "pending":
+                return CommandResponse(ok=False, message=f"此審批卡片已失效（status={ticket.status}），禁止重放。")
+            if ref_now > ticket.expires_at_utc:
+                ticket.status = "expired"
+                self._approval_tickets.pop(nonce, None)
+                return CommandResponse(ok=False, message="此審批卡片已過期，請重新發起審批。")
+
+            # S4-3: Verify pinned commit SHA has NOT changed since ticket issuance!
+            if ticket.expected_commit_sha is not None and self._branch_commit_resolver is not None:
+                try:
+                    live_sha = self._branch_commit_resolver(clean_branch).strip()
+                except Exception as exc:
+                    return CommandResponse(
+                        ok=False,
+                        message=f"[FAIL-CLOSED] 無法核驗分支 `{clean_branch}` 最新 commit hash：{type(exc).__name__}: {exc}",
+                    )
+                if live_sha != ticket.expected_commit_sha:
+                    ticket.status = "commit_changed"
+                    return CommandResponse(
+                        ok=False,
+                        message=(
+                            f"[FAIL-CLOSED] 分支 `{clean_branch}` 的 commit hash 已變更"
+                            f"（審批綁定 `{ticket.expected_commit_sha[:12]}` != 目前 `{live_sha[:12]}`），"
+                            "請重新發起審批！"
+                        ),
+                    )
+
+            # Atomically consume nonce BEFORE invoking merge/pytest (prevents double-click replay!)
+            ticket.status = "approved"
+            try:
+                if asyncio.iscoroutinefunction(self._on_approve_branch):
+                    result = await self._invoke_approve_cb(
+                        self._on_approve_branch,
+                        clean_branch,
+                        ticket.expected_commit_sha,
+                    )
+                else:
+                    # Offload blocking pytest + git merge to worker thread so Discord heartbeat never stalls
+                    result = await asyncio.to_thread(
+                        self._invoke_approve_cb,
+                        self._on_approve_branch,
+                        clean_branch,
+                        ticket.expected_commit_sha,
+                    )
+                    if asyncio.iscoroutine(result):
+                        result = await result
+            except Exception as exc:
+                return CommandResponse(ok=False, message=f"批准合併執行失敗：{type(exc).__name__}: {exc}")
+            ok = bool(getattr(result, "ok", True))
+            msg = str(getattr(result, "message", result))
+            return CommandResponse(ok=ok, message=msg)
 
     async def handle_reject_branch(
         self,
@@ -474,6 +593,7 @@ class DiscordControlController:
     ) -> CommandResponse:
         if not self.is_authorized(user_id):
             return CommandResponse(ok=False, authorized=False, message="未授權使用者，禁止駁回操作。")
+        self.prune_approval_tickets()
         if nonce and nonce in self._approval_tickets:
             ticket = self._approval_tickets[nonce]
             if ticket.branch_name == branch_name.strip() and ticket.status == "pending":
@@ -485,20 +605,26 @@ class DiscordControlController:
 
 
 class PatchApprovalView(discord.ui.View):
-    """Discord UI interactive card with single-use expiring nonce on [批准合併並重啟] and [駁回]."""
+    """Discord UI interactive card with single-use expiring commit-pinned nonce on [批准合併並重啟] and [駁回]."""
 
     def __init__(
         self,
         branch_name: str,
         controller: DiscordControlController,
         *,
+        expected_commit_sha: str | None = None,
         ttl_sec: int = 900,
     ) -> None:
         super().__init__(timeout=float(ttl_sec))
-        self.branch_name = branch_name
+        self.branch_name = branch_name.strip()
         self.controller = controller
-        self.ticket = controller.issue_approval_ticket(branch_name, ttl_sec=ttl_sec)
+        self.ticket = controller.issue_approval_ticket(
+            self.branch_name,
+            expected_commit_sha=expected_commit_sha,
+            ttl_sec=ttl_sec,
+        )
         self.nonce = self.ticket.nonce
+        self.expected_commit_sha = self.ticket.expected_commit_sha
 
     def _disable_all(self) -> None:
         for item in self.children:
@@ -532,7 +658,7 @@ class PatchApprovalView(discord.ui.View):
 
 
 class DiscordControlBot(discord.Client):
-    """discord.py Bot exposing /status, /pause, /kill, /registry scoped to DISCORD_GUILD_ID."""
+    """discord.py Bot exposing /status, /pause, /kill, /registry, /propose_approval and PatchApprovalView dispatch."""
 
     def __init__(
         self,
@@ -545,6 +671,41 @@ class DiscordControlBot(discord.Client):
         self.guild_obj = discord.Object(id=int(guild_id))
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
+
+    async def send_patch_approval_card(
+        self,
+        channel_id: int | str,
+        branch_name: str,
+        *,
+        expected_commit_sha: str | None = None,
+        summary: str = "",
+        ttl_sec: int = 900,
+    ) -> ApprovalTicket:
+        """Production send entrypoint for PatchApprovalView bound to branch + exact commit SHA."""
+        cid = int(channel_id)
+        channel: Any = self.get_channel(cid)
+        if channel is None:
+            channel = await self.fetch_channel(cid)
+        if channel is None or not hasattr(channel, "send"):
+            raise RuntimeError(f"Discord channel {cid} not found or does not support send()")
+
+        view = PatchApprovalView(
+            branch_name=branch_name,
+            controller=self.controller,
+            expected_commit_sha=expected_commit_sha,
+            ttl_sec=ttl_sec,
+        )
+        sha_display = view.expected_commit_sha or "unresolved"
+        embed = discord.Embed(
+            title=f"[補丁審批] {view.branch_name}",
+            description=summary or "請核對分支與綁定 Commit SHA 後決定是否執行合併後 pytest 並重啟引擎。",
+            color=SEVERITY_COLORS["warning"],
+        )
+        embed.add_field(name="Branch", value=f"`{view.branch_name}`", inline=True)
+        embed.add_field(name="Pinned Commit SHA", value=f"`{sha_display}`", inline=True)
+        embed.add_field(name="TTL", value=f"{ttl_sec}s（一次性 nonce）", inline=True)
+        await channel.send(embed=embed, view=view)
+        return view.ticket
 
     def _register_commands(self) -> None:
         @self.tree.command(name="status", description="查詢權益、持倉、金絲雀進度與熔斷狀態", guild=self.guild_obj)
@@ -570,6 +731,39 @@ class DiscordControlBot(discord.Client):
             res = await self.controller.handle_registry(interaction.user.id)
             await interaction.response.send_message(res.message[:1950])
 
+        @self.tree.command(
+            name="propose_approval",
+            description="為指定補丁分支發送綁定 Commit SHA 的 [批准合併並重啟] 審批卡片",
+            guild=self.guild_obj,
+        )
+        async def cmd_propose_approval(
+            interaction: discord.Interaction,
+            branch_name: str,
+            summary: str = "",
+            ttl_sec: int = 900,
+        ) -> None:
+            if not self.controller.is_authorized(interaction.user.id):
+                await interaction.response.send_message("⛔ 未授權使用者，禁止發起審批卡片。", ephemeral=True)
+                return
+            try:
+                view = PatchApprovalView(
+                    branch_name=branch_name,
+                    controller=self.controller,
+                    ttl_sec=ttl_sec,
+                )
+            except Exception as exc:
+                await interaction.response.send_message(f"❌ 建立審批卡片失敗：{type(exc).__name__}: {exc}")
+                return
+            embed = discord.Embed(
+                title=f"[補丁審批] {view.branch_name}",
+                description=summary or "請核對綁定 Commit SHA 後點擊批准或駁回。",
+                color=SEVERITY_COLORS["warning"],
+            )
+            embed.add_field(name="Branch", value=f"`{view.branch_name}`", inline=True)
+            embed.add_field(name="Pinned Commit SHA", value=f"`{view.expected_commit_sha or 'unresolved'}`", inline=True)
+            embed.add_field(name="TTL", value=f"{ttl_sec}s", inline=True)
+            await interaction.response.send_message(embed=embed, view=view)
+
     async def setup_hook(self) -> None:
         await self.tree.sync(guild=self.guild_obj)
 
@@ -586,9 +780,9 @@ def build_runtime_discord_controller(
     control_mode: str | None = None,
 ) -> DiscordControlController:
     """
-    Build a fully wired DiscordControlController binding all 4 real callbacks
-    (on_status, on_pause, on_kill, on_approve_branch) with fail-closed EmergencyExecutor
-    and single-engine supervisor mode (`systemd` on GCP or `subprocess` on Windows).
+    Build a fully wired DiscordControlController binding all real callbacks
+    (on_status, on_pause, on_kill, on_approve_branch, branch_commit_resolver) with
+    fail-closed EmergencyExecutor and single-engine supervisor mode (`systemd` or `subprocess`).
     """
     from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
     from ops.supervisor import EngineSupervisor
@@ -605,14 +799,22 @@ def build_runtime_discord_controller(
         db_path=resolved_db,
         notifier=effective_notifier,
     )
-    supervisor = EngineSupervisor(repo_dir=Path(repo_dir), control_mode=effective_mode)
+    supervisor = EngineSupervisor(
+        repo_dir=Path(repo_dir),
+        control_mode=effective_mode,
+        alert_notifier=effective_notifier,
+    )
 
     return DiscordControlController(
         admin_user_id=admin_user_id,
         on_status=lambda: executor.get_status(engine_running=supervisor.is_running()),
         on_pause=lambda: executor.execute_pause("discord_pause"),
         on_kill=lambda: executor.execute_kill("discord_kill"),
-        on_approve_branch=lambda br: supervisor.approve_merge_and_restart(br),
+        on_approve_branch=lambda br, expected_commit_sha=None: supervisor.approve_merge_and_restart(
+            br,
+            expected_commit_sha=expected_commit_sha,
+        ),
+        branch_commit_resolver=supervisor.resolve_branch_commit,
         registry_path=registry_path,
     )
 

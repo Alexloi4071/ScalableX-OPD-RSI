@@ -1,0 +1,22 @@
+// Scoped polkit rule allowing ONLY user `ubuntu` (nautilus-rsi-discord.service)
+// to non-interactively manage ONLY `nautilus-rsi-engine.service` under NoNewPrivileges=true.
+//
+// Install on GCP Ubuntu 24.04 LTS (NOT yet live-verified in cloud; test after install):
+//   sudo cp ops/systemd/50-nautilus-rsi-discord.rules.example /etc/polkit-1/rules.d/50-nautilus-rsi-discord.rules
+//   sudo chmod 644 /etc/polkit-1/rules.d/50-nautilus-rsi-discord.rules
+//   sudo systemctl reload polkit || sudo systemctl restart polkit
+//
+// Verify non-interactive execution as `ubuntu`:
+//   sudo -u ubuntu systemctl is-active nautilus-rsi-engine.service
+//   sudo -u ubuntu systemctl restart nautilus-rsi-engine.service
+
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "ubuntu" &&
+        action.lookup("unit") === "nautilus-rsi-engine.service") {
+        var verb = action.lookup("verb");
+        if (verb === "start" || verb === "stop" || verb === "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});
