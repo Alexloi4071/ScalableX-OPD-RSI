@@ -31,49 +31,45 @@ def batch_from_one_release(
 ) -> tuple[str, str, str]:
     """
     Verify every rollout in a batch originates from the exact same
-    (strategy_version, harness_hash, memory_hash) — and matching risk_limits_hash when present
-    or expected — release tuple. Raises CampaignRuleError otherwise.
+    (strategy_version, harness_hash, memory_hash, risk_limits_hash) release tuple.
+    S3-3 fail-closed: missing or mismatched `risk_limits_hash` ALWAYS raises CampaignRuleError.
     """
     if not rollouts:
         raise CampaignRuleError("batch_from_one_release", "rollout batch is empty")
 
     seen_tuples: set[tuple[str, str, str]] = set()
     seen_risk_hashes: set[str] = set()
-    any_has_risk = False
     for idx, r in enumerate(rollouts):
         sv = str(r.get("strategy_version", "")).strip()
         hh = str(r.get("harness_hash", "")).strip()
         mh = str(r.get("memory_hash", "")).strip()
+        rlh = str(r.get("risk_limits_hash", "")).strip()
         if not sv or not hh or not mh:
             raise CampaignRuleError(
                 "batch_from_one_release",
                 f"rollout index {idx} missing release metadata (strategy_version={sv!r}, harness_hash={hh!r}, memory_hash={mh!r})",
             )
+        if not rlh:
+            raise CampaignRuleError(
+                "batch_from_one_release",
+                f"rollout index {idx} missing mandatory risk_limits_hash",
+            )
         seen_tuples.add((sv, hh, mh))
-
-        raw_rlh = r.get("risk_limits_hash")
-        if raw_rlh is not None or expected_risk_limits_hash is not None:
-            any_has_risk = True
-            rlh = str(raw_rlh or "").strip()
-            if not rlh:
-                raise CampaignRuleError(
-                    "batch_from_one_release",
-                    f"rollout index {idx} missing risk_limits_hash",
-                )
-            seen_risk_hashes.add(rlh)
+        seen_risk_hashes.add(rlh)
 
     if len(seen_tuples) > 1:
         raise CampaignRuleError(
             "batch_from_one_release",
             f"mixed release artifacts inside one evaluation batch: {sorted(seen_tuples)}",
         )
-    if any_has_risk and len(seen_risk_hashes) != 1:
+    if len(seen_risk_hashes) != 1:
         raise CampaignRuleError(
             "batch_from_one_release",
             f"mixed risk_limits_hash inside one evaluation batch: {sorted(seen_risk_hashes)}",
         )
 
     sv, hh, mh = next(iter(seen_tuples))
+    actual_rlh = next(iter(seen_risk_hashes))
     if expected_strategy_version is not None and sv != expected_strategy_version:
         raise CampaignRuleError(
             "batch_from_one_release",
@@ -89,13 +85,11 @@ def batch_from_one_release(
             "batch_from_one_release",
             f"memory_hash mismatch: got {mh!r}, expected {expected_memory_hash!r}",
         )
-    if expected_risk_limits_hash is not None:
-        actual_rlh = next(iter(seen_risk_hashes)) if seen_risk_hashes else ""
-        if actual_rlh != expected_risk_limits_hash:
-            raise CampaignRuleError(
-                "batch_from_one_release",
-                f"risk_limits_hash mismatch: got {actual_rlh!r}, expected {expected_risk_limits_hash!r}",
-            )
+    if expected_risk_limits_hash is not None and actual_rlh != expected_risk_limits_hash:
+        raise CampaignRuleError(
+            "batch_from_one_release",
+            f"risk_limits_hash mismatch: got {actual_rlh!r}, expected {expected_risk_limits_hash!r}",
+        )
     return sv, hh, mh
 
 

@@ -194,10 +194,21 @@ def run_paired_backtest(
 
     inc_dicts = [asdict(r) for r in inc_recs]
     cand_dicts = [asdict(r) for r in cand_recs]
+    from rsi_core.chain import compute_risk_limits_hash
+
+    expected_rlh = compute_risk_limits_hash("config/risk_limits.yaml")
     if inc_dicts:
-        batch_from_one_release(inc_dicts, expected_strategy_version=incumbent_params.strategy_version)
+        batch_from_one_release(
+            inc_dicts,
+            expected_strategy_version=incumbent_params.strategy_version,
+            expected_risk_limits_hash=expected_rlh,
+        )
     if cand_dicts:
-        batch_from_one_release(cand_dicts, expected_strategy_version=candidate_params.strategy_version)
+        batch_from_one_release(
+            cand_dicts,
+            expected_strategy_version=candidate_params.strategy_version,
+            expected_risk_limits_hash=expected_rlh,
+        )
 
     outcome = judge_paired_rollouts(
         cand_rollouts=cand_dicts,
@@ -209,3 +220,115 @@ def run_paired_backtest(
         real_latency_ms=real_latency_ms,
     )
     return outcome, cand_recs, inc_recs
+
+
+def evaluate_and_record_release(
+    *,
+    events: Sequence[ReplayEvent],
+    incumbent_params: DeepBidStrategyParams,
+    candidate_params: DeepBidStrategyParams,
+    locked_bucket_ids: Sequence[str],
+    work_dir: Path | str,
+    commits_path: Path | str = "rsi_core/commits.jsonl",
+    harness_dir: Path | str = "trading/harness",
+    risk_limits_path: Path | str = "config/risk_limits.yaml",
+    memory_dir: Path | str = "rsi_core/memory",
+    kind: str = "improve",
+    bucket_scale_usdt: float = DEFAULT_BUCKET_SCALE_USDT,
+    sim_cfg: ReplaySimulationConfig | None = None,
+    real_latency_ms: float = 250.0,
+) -> tuple[GateEvaluationOutcome, Any]:
+    """
+    S3-3 production release-chain entrypoint:
+    Runs paired replay, constructs a real disk-verified `ReleaseChain`, initializes genesis
+    release if empty, and records `publish()` (when authentic 4-gate outcome selected) or
+    `record_reject()` with all four recomputed artifact hashes.
+    """
+    from rsi_core.chain import ReleaseChain
+
+    chain = ReleaseChain(
+        commits_path,
+        harness_dir=harness_dir,
+        risk_limits_path=risk_limits_path,
+        memory_dir=memory_dir,
+    )
+    disk_hashes = chain.compute_current_disk_hashes()
+    if chain.head_id is None:
+        chain.initialize(
+            strategy_version=incumbent_params.strategy_version,
+            harness_hash=disk_hashes["harness_hash"],
+            risk_limits_hash=disk_hashes["risk_limits_hash"],
+            memory_hash=disk_hashes["memory_hash"],
+            strategy_params=incumbent_params.model_dump(),
+            notes="auto_initialized_incumbent_baseline",
+        )
+    assert chain.head_id is not None
+
+    cfg = sim_cfg or ReplaySimulationConfig()
+    wdir = Path(work_dir)
+    inc_recs = replay_strategy_events(
+        events=events,
+        params=incumbent_params,
+        work_dir=wdir / "incumbent",
+        sim_cfg=cfg,
+        risk_limits_path=risk_limits_path,
+        memory_hash=disk_hashes["memory_hash"],
+    )
+    cand_recs = replay_strategy_events(
+        events=events,
+        params=candidate_params,
+        work_dir=wdir / "candidate",
+        sim_cfg=cfg,
+        risk_limits_path=risk_limits_path,
+        memory_hash=disk_hashes["memory_hash"],
+    )
+    inc_dicts = [asdict(r) for r in inc_recs]
+    cand_dicts = [asdict(r) for r in cand_recs]
+    if inc_dicts:
+        batch_from_one_release(
+            inc_dicts,
+            expected_strategy_version=incumbent_params.strategy_version,
+            expected_harness_hash=disk_hashes["harness_hash"],
+            expected_memory_hash=disk_hashes["memory_hash"],
+            expected_risk_limits_hash=disk_hashes["risk_limits_hash"],
+        )
+    if cand_dicts:
+        batch_from_one_release(
+            cand_dicts,
+            expected_strategy_version=candidate_params.strategy_version,
+            expected_harness_hash=disk_hashes["harness_hash"],
+            expected_memory_hash=disk_hashes["memory_hash"],
+            expected_risk_limits_hash=disk_hashes["risk_limits_hash"],
+        )
+
+    outcome = judge_paired_rollouts(
+        cand_rollouts=cand_dicts,
+        inc_rollouts=inc_dicts,
+        locked_bucket_ids=locked_bucket_ids,
+        kind=kind,
+        bucket_scale_usdt=bucket_scale_usdt,
+        replay_latency_ms=cfg.simulated_latency_ms,
+        real_latency_ms=real_latency_ms,
+    )
+    if outcome.selected:
+        snap = chain.publish(
+            parent_id=chain.head_id,
+            strategy_version=candidate_params.strategy_version,
+            harness_hash=disk_hashes["harness_hash"],
+            risk_limits_hash=disk_hashes["risk_limits_hash"],
+            memory_hash=disk_hashes["memory_hash"],
+            strategy_params=candidate_params.model_dump(),
+            gate_summary=outcome,
+            notes=f"paired_backtest_passed:{outcome.decision_digest[:12]}",
+        )
+        return outcome, snap
+
+    chain.record_reject(
+        parent_id=chain.head_id,
+        strategy_version=candidate_params.strategy_version,
+        harness_hash=disk_hashes["harness_hash"],
+        risk_limits_hash=disk_hashes["risk_limits_hash"],
+        memory_hash=disk_hashes["memory_hash"],
+        reasons=list(outcome.gate_reasons),
+    )
+    return outcome, None

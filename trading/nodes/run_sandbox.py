@@ -380,13 +380,23 @@ async def run_shadow_paper_daemon(
         taker_fee_rate=float(sim["taker_fee_rate"]),
         stop_loss_penalty_slippage=float(sim["stop_loss_penalty_slippage"]),
     )
-    mem_hash = compute_memory_hash(paths["memory_dir"])
+    from rsi_core.chain import ReleaseChain
+
+    release_chain = ReleaseChain(
+        record_path=paths.get("commits_file", "rsi_core/commits.jsonl"),
+        harness_dir="trading/harness",
+        risk_limits_path=risk_limits_path,
+        memory_dir=paths["memory_dir"],
+    )
+    disk_hashes = release_chain.compute_current_disk_hashes()
+    mem_hash = disk_hashes["memory_hash"]
     coordinator = StrategyExecutionCoordinator(
         order_guard=order_guard,
         fsm_store=fsm_store,
         rollout_logger=rollout_logger,
         strategy_version=params.strategy_version,
         memory_hash=mem_hash,
+        risk_limits_hash=disk_hashes["risk_limits_hash"],
     )
     logic = DeepBidStrategyLogic(params=params, coordinator=coordinator)
 

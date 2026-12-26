@@ -34,6 +34,7 @@ def _make_rollout(
     sv: str = "v1.1.0",
     hh: str = "h1",
     mh: str = "m1",
+    rlh: str = "r1",
 ) -> dict:
     return {
         "rollout_id": rid,
@@ -45,6 +46,7 @@ def _make_rollout(
         "strategy_version": sv,
         "harness_hash": hh,
         "memory_hash": mh,
+        "risk_limits_hash": rlh,
     }
 
 
@@ -91,9 +93,9 @@ def test_dual_scale_prevents_bucket_tail_truncation() -> None:
 
 
 def test_judge_enforces_all_four_gates_and_symbol_concentration_diagnostic() -> None:
-    buckets = [f"2026-12-0{(i // 4) + 1}_B{i % 4}" for i in range(16)]  # 4 days * 4 6h-buckets
+    buckets = [f"2026-12-{(i // 4) + 1:02d}_B{i % 4}" for i in range(40)]  # 10 days * 4 6h-buckets
 
-    # Healthy improvement across both halves, multiple symbols, better worst rollout & worst day
+    # Healthy statistically-significant improvement across both halves, multiple symbols, better worst rollout & worst day
     inc = []
     cand = []
     syms = ["WIFUSDT", "SOLUSDT", "DOGEUSDT"]
@@ -101,7 +103,7 @@ def test_judge_enforces_all_four_gates_and_symbol_concentration_diagnostic() -> 
         day = b.split("_")[0]
         sym = syms[i % len(syms)]
         inc_pnl = -0.30 if i % 4 == 0 else 0.10
-        cand_pnl = -0.20 if i % 4 == 0 else 0.45
+        cand_pnl = 0.60 if i % 4 == 0 else 1.25
         inc.append(_make_rollout(f"I-{i}", b, day, sym, inc_pnl, sv="v1.0.0"))
         cand.append(_make_rollout(f"C-{i}", b, day, sym, cand_pnl, sv="v1.1.0"))
 
@@ -133,7 +135,7 @@ def test_judge_enforces_all_four_gates_and_symbol_concentration_diagnostic() -> 
     for i, b in enumerate(buckets):
         day = b.split("_")[0]
         sym = syms[i % len(syms)]
-        pnl = 1.20 if i < 8 else -0.05  # huge first half, negative mean diff (-0.05 < 0.00) in second half
+        pnl = 1.60 if i < 20 else -0.05  # huge first half, negative mean diff in second half
         cand_bad_h2.append(_make_rollout(f"C2-{i}", b, day, sym, pnl, sv="v1.1.0"))
     res_h2 = judge_paired_rollouts(
         cand_rollouts=cand_bad_h2,
@@ -160,14 +162,14 @@ def test_judge_enforces_all_four_gates_and_symbol_concentration_diagnostic() -> 
 
 
 def test_batch_from_one_release_blocks_mixed_versions() -> None:
-    r1 = _make_rollout("R1", "2026-12-01_B0", "2026-12-01", "WIFUSDT", 0.2, sv="v1.0.0", hh="h1", mh="m1")
-    r2 = _make_rollout("R2", "2026-12-01_B1", "2026-12-01", "WIFUSDT", 0.3, sv="v1.0.0", hh="h1", mh="m1")
+    r1 = _make_rollout("R1", "2026-12-01_B0", "2026-12-01", "WIFUSDT", 0.2, sv="v1.0.0", hh="h1", mh="m1", rlh="r1")
+    r2 = _make_rollout("R2", "2026-12-01_B1", "2026-12-01", "WIFUSDT", 0.3, sv="v1.0.0", hh="h1", mh="m1", rlh="r1")
     assert batch_from_one_release([r1, r2]) == ("v1.0.0", "h1", "m1")
 
-    r_mixed_sv = _make_rollout("R3", "2026-12-01_B2", "2026-12-01", "WIFUSDT", 0.1, sv="v1.1.0", hh="h1", mh="m1")
+    r_mixed_sv = _make_rollout("R3", "2026-12-01_B2", "2026-12-01", "WIFUSDT", 0.1, sv="v1.1.0", hh="h1", mh="m1", rlh="r1")
     with pytest.raises(CampaignRuleError, match="batch_from_one_release"):
         batch_from_one_release([r1, r_mixed_sv])
 
-    r_mixed_mem = _make_rollout("R4", "2026-12-01_B3", "2026-12-01", "WIFUSDT", 0.1, sv="v1.0.0", hh="h1", mh="m2")
+    r_mixed_mem = _make_rollout("R4", "2026-12-01_B3", "2026-12-01", "WIFUSDT", 0.1, sv="v1.0.0", hh="h1", mh="m2", rlh="r1")
     with pytest.raises(CampaignRuleError, match="batch_from_one_release"):
         batch_from_one_release([r1, r_mixed_mem])

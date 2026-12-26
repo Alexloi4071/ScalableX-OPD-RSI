@@ -24,8 +24,15 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 
+from rsi_core.judge import (
+    REQUIRED_GATE_NAMES,
+    GateEvaluationOutcome,
+    verify_gate_outcome_seal,
+)
+
+
 class ReleaseChainError(RuntimeError):
-    """Raised on illegal chain state, gate/hash forgery, parent_id mismatch, or corrupt WAL record."""
+    """Raised on illegal chain state, gate/hash forgery, parent_id mismatch, reverse fork, or corrupt WAL record."""
 
 
 def compute_risk_limits_hash(risk_limits_path: Path | str = "config/risk_limits.yaml") -> str:
@@ -53,35 +60,92 @@ class TradingReleaseSnapshot:
 RestoreHook = Callable[[TradingReleaseSnapshot], None]
 
 
-def _validate_passing_gate_summary(gate_summary: Any) -> dict[str, Any]:
-    """Strictly verify gate_summary proves selected=True and every individual gate passed."""
+def _validate_passing_gate_summary(
+    gate_summary: Any,
+    *,
+    strategy_version: str,
+    harness_hash: str,
+    risk_limits_hash: str,
+    memory_hash: str,
+) -> dict[str, Any]:
+    """
+    S3-3: Strictly verify `gate_summary` authenticity (NOT shape-only!):
+      1. MUST be a genuine `GateEvaluationOutcome` issued by `judge_paired_rollouts()` whose
+         cryptographic `decision_digest` AND runtime HMAC `_judge_seal` verify cleanly.
+      2. `selected` MUST be True, `candidate_trade_count > 0`, `candidate_covered_buckets >= 1`.
+      3. ALL mandatory `REQUIRED_GATE_NAMES` MUST be present and True.
+      4. Candidate version & artifact hashes bound in the outcome MUST match `publish()` arguments
+         whenever present (prevents replaying another candidate's passing gate).
+    """
     if gate_summary is None:
-        raise ReleaseChainError("publish() requires a verified passing gate_summary (cannot be None)")
-    if hasattr(gate_summary, "selected") and hasattr(gate_summary, "gates"):
-        summary_dict: dict[str, Any] = {
-            "selected": bool(gate_summary.selected),
-            "gates": dict(gate_summary.gates),
-        }
-    elif isinstance(gate_summary, Mapping):
-        summary_dict = dict(gate_summary)
-    else:
-        raise ReleaseChainError(f"Invalid gate_summary type: {type(gate_summary).__name__}")
-
-    if summary_dict.get("selected") is not True:
-        raise ReleaseChainError("Refusing publish(): gate_summary.selected is not True")
-    gates = summary_dict.get("gates")
-    if not isinstance(gates, Mapping) or not gates:
-        raise ReleaseChainError("Refusing publish(): gate_summary.gates must be a non-empty mapping")
+        raise ReleaseChainError("publish() requires a verified passing gate_summary (GateEvaluationOutcome cannot be None)")
+    if not isinstance(gate_summary, GateEvaluationOutcome):
+        raise ReleaseChainError(
+            f"Refusing publish(): gate_summary must be an authentic GateEvaluationOutcome from "
+            f"judge_paired_rollouts(), got forged/unverified {type(gate_summary).__name__}"
+        )
+    if not verify_gate_outcome_seal(gate_summary):
+        raise ReleaseChainError(
+            "Refusing publish(): forged or tampered GateEvaluationOutcome (invalid judge seal or decision_digest)"
+        )
+    if gate_summary.selected is not True:
+        raise ReleaseChainError(
+            f"Refusing publish(): gate_summary.selected is not True (reasons={gate_summary.gate_reasons})"
+        )
+    if gate_summary.candidate_trade_count <= 0 or gate_summary.candidate_covered_buckets <= 0:
+        raise ReleaseChainError(
+            f"Refusing publish(): zero-trade or zero-coverage candidate cannot be published "
+            f"(trades={gate_summary.candidate_trade_count}, covered_buckets={gate_summary.candidate_covered_buckets})"
+        )
+    gates = dict(gate_summary.gates)
+    missing_gates = [g for g in REQUIRED_GATE_NAMES if g not in gates]
+    if missing_gates:
+        raise ReleaseChainError(f"Refusing publish(): missing required gates {missing_gates}")
     failed = [k for k, v in gates.items() if v is not True]
     if failed:
         raise ReleaseChainError(f"Refusing publish(): failed gates {failed}")
-    return summary_dict
+
+    if gate_summary.candidate_strategy_version and gate_summary.candidate_strategy_version != strategy_version:
+        raise ReleaseChainError(
+            f"Refusing publish(): gate outcome bound to strategy_version={gate_summary.candidate_strategy_version!r}, "
+            f"cannot publish {strategy_version!r}"
+        )
+    if gate_summary.candidate_harness_hash and gate_summary.candidate_harness_hash != harness_hash:
+        raise ReleaseChainError(
+            f"Refusing publish(): gate outcome harness_hash={gate_summary.candidate_harness_hash!r} != {harness_hash!r}"
+        )
+    if gate_summary.candidate_risk_limits_hash and gate_summary.candidate_risk_limits_hash != risk_limits_hash:
+        raise ReleaseChainError(
+            f"Refusing publish(): gate outcome risk_limits_hash={gate_summary.candidate_risk_limits_hash!r} != {risk_limits_hash!r}"
+        )
+    if gate_summary.candidate_memory_hash and gate_summary.candidate_memory_hash != memory_hash:
+        raise ReleaseChainError(
+            f"Refusing publish(): gate outcome memory_hash={gate_summary.candidate_memory_hash!r} != {memory_hash!r}"
+        )
+
+    return {
+        "selected": True,
+        "kind": gate_summary.kind,
+        "candidate_id": gate_summary.candidate_id,
+        "candidate_strategy_version": gate_summary.candidate_strategy_version,
+        "candidate_trade_count": gate_summary.candidate_trade_count,
+        "candidate_covered_buckets": gate_summary.candidate_covered_buckets,
+        "bucket_count": gate_summary.bucket_count,
+        "locked_bucket_ids_sha256": gate_summary.locked_bucket_ids_sha256,
+        "decision_digest": gate_summary.decision_digest,
+        "gates": gates,
+    }
 
 
 class ReleaseChain:
     """
-    Append-only fsync-backed release chain with strict WAL recovery, gate/hash verification,
-    and atomic rollback (restore_hook executes BEFORE WAL commit so failed restores never fork head).
+    Append-only fsync-backed release chain with:
+      - Mandatory disk hash recomputation by default (NO caller-trust bypass)
+      - Authentic judge-sealed GateEvaluationOutcome verification on publish()
+      - Default torn-tail crash recovery (`recover_torn_tail=True`)
+      - Atomic rollback with mandatory `restore_hook` AND durable rollback intent journal
+        so a crash AFTER `restore_hook` but BEFORE WAL append is detected as a reverse fork
+        on next startup and blocks continuation until explicit `repair_pending_rollback()`.
     """
 
     RECORD_FILE_NAME = "commits.jsonl"
@@ -90,22 +154,41 @@ class ReleaseChain:
         self,
         record_path: Path | str = "rsi_core/commits.jsonl",
         *,
-        harness_dir: Path | str | None = None,
-        risk_limits_path: Path | str | None = None,
-        memory_dir: Path | str | None = None,
-        recover_torn_tail: bool = False,
+        harness_dir: Path | str = "trading/harness",
+        risk_limits_path: Path | str = "config/risk_limits.yaml",
+        memory_dir: Path | str = "rsi_core/memory",
+        recover_torn_tail: bool = True,
+        _allow_pending_fork_for_repair: bool = False,
     ) -> None:
+        if harness_dir is None or not str(harness_dir).strip():
+            raise ReleaseChainError("harness_dir is mandatory and cannot be None (disk hash recomputation required)")
+        if risk_limits_path is None or not str(risk_limits_path).strip():
+            raise ReleaseChainError("risk_limits_path is mandatory and cannot be None (disk hash recomputation required)")
+        if memory_dir is None or not str(memory_dir).strip():
+            raise ReleaseChainError("memory_dir is mandatory and cannot be None (disk hash recomputation required)")
+
+        h_path = Path(harness_dir)
+        rl_path = Path(risk_limits_path)
+        m_path = Path(memory_dir)
+        if not h_path.exists():
+            raise ReleaseChainError(f"harness_dir not found on disk: {h_path}")
+        if not rl_path.exists():
+            raise ReleaseChainError(f"risk_limits_path not found on disk: {rl_path}")
+        if not m_path.exists():
+            raise ReleaseChainError(f"memory_dir not found on disk: {m_path}")
+
         self._record_path = Path(record_path)
         self._record_path.parent.mkdir(parents=True, exist_ok=True)
-        self._harness_dir = Path(harness_dir) if harness_dir is not None else None
-        self._risk_limits_path = Path(risk_limits_path) if risk_limits_path is not None else None
-        self._memory_dir = Path(memory_dir) if memory_dir is not None else None
+        self._intent_path = self._record_path.with_name(f".{self._record_path.name}.rollback_intent.json")
+        self._harness_dir = h_path
+        self._risk_limits_path = rl_path
+        self._memory_dir = m_path
         self._recover_torn_tail = bool(recover_torn_tail)
         self._releases: dict[str, TradingReleaseSnapshot] = {}
         self._order: list[str] = []
         self._head: str | None = None
         self._next_seq: int = 0
-        self._recover_from_record()
+        self._recover_from_record(allow_pending_fork=_allow_pending_fork_for_repair)
 
     @property
     def record_path(self) -> Path:
@@ -133,6 +216,17 @@ class ReleaseChain:
         self._next_seq += 1
         return rid
 
+    def compute_current_disk_hashes(self) -> dict[str, str]:
+        """Recompute authoritative (harness_hash, risk_limits_hash, memory_hash) directly from disk."""
+        from rsi_core.memory import compute_memory_hash
+        from trading.harness.order_guard import compute_harness_hash
+
+        return {
+            "harness_hash": compute_harness_hash(self._harness_dir, self._risk_limits_path),
+            "risk_limits_hash": compute_risk_limits_hash(self._risk_limits_path),
+            "memory_hash": compute_memory_hash(self._memory_dir),
+        }
+
     def _verify_artifact_hashes(
         self,
         *,
@@ -150,29 +244,19 @@ class ReleaseChain:
         if not memory_hash.strip():
             raise ReleaseChainError("memory_hash must be non-empty")
 
-        if self._harness_dir is not None:
-            from trading.harness.order_guard import compute_harness_hash
-
-            rl = self._risk_limits_path or Path("config/risk_limits.yaml")
-            expected_hh = compute_harness_hash(self._harness_dir, rl)
-            if harness_hash != expected_hh:
-                raise ReleaseChainError(
-                    f"Forged or stale harness_hash: got {harness_hash!r}, recomputed {expected_hh!r}"
-                )
-        if self._risk_limits_path is not None:
-            expected_rlh = compute_risk_limits_hash(self._risk_limits_path)
-            if risk_limits_hash != expected_rlh:
-                raise ReleaseChainError(
-                    f"Forged or stale risk_limits_hash: got {risk_limits_hash!r}, recomputed {expected_rlh!r}"
-                )
-        if self._memory_dir is not None:
-            from rsi_core.memory import compute_memory_hash
-
-            expected_mh = compute_memory_hash(self._memory_dir)
-            if memory_hash != expected_mh:
-                raise ReleaseChainError(
-                    f"Forged or stale memory_hash: got {memory_hash!r}, recomputed {expected_mh!r}"
-                )
+        disk = self.compute_current_disk_hashes()
+        if harness_hash != disk["harness_hash"]:
+            raise ReleaseChainError(
+                f"Forged or stale harness_hash: got {harness_hash!r}, recomputed {disk['harness_hash']!r}"
+            )
+        if risk_limits_hash != disk["risk_limits_hash"]:
+            raise ReleaseChainError(
+                f"Forged or stale risk_limits_hash: got {risk_limits_hash!r}, recomputed {disk['risk_limits_hash']!r}"
+            )
+        if memory_hash != disk["memory_hash"]:
+            raise ReleaseChainError(
+                f"Forged or stale memory_hash: got {memory_hash!r}, recomputed {disk['memory_hash']!r}"
+            )
 
     def _append_wal(self, entry: Mapping[str, Any]) -> None:
         """Write one immutable JSON line with strict flush() + os.fsync() before moving head."""
@@ -182,97 +266,188 @@ class ReleaseChain:
             f.flush()
             os.fsync(f.fileno())
 
-    def _recover_from_record(self) -> None:
+    def _write_rollback_intent(self, target: TradingReleaseSnapshot, reason: str) -> None:
+        payload = {
+            "state": "rollback_in_progress",
+            "from_head": self._head,
+            "target_release_id": target.release_id,
+            "target_strategy_version": target.strategy_version,
+            "target_harness_hash": target.harness_hash,
+            "target_risk_limits_hash": target.risk_limits_hash,
+            "target_memory_hash": target.memory_hash,
+            "reason": reason,
+            "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        tmp = self._intent_path.with_name(f".{self._intent_path.name}.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._intent_path)
+
+    def _clear_rollback_intent(self) -> None:
+        if self._intent_path.exists():
+            self._intent_path.unlink()
+
+    def _recover_from_record(self, *, allow_pending_fork: bool = False) -> None:
         """
         Strict crash/restart WAL recovery replaying commits.jsonl:
           - Rejects duplicate release_id, missing risk_limits_hash, or broken parent_id linkage.
           - Mid-file corrupt JSON always raises ReleaseChainError.
-          - When recover_torn_tail=True, an incomplete trailing line (crash mid-append) is safely
+          - When recover_torn_tail=True (default), an incomplete trailing line (crash mid-append) is safely
             truncated and ignored without bricking the chain.
+          - Detects lingering `rollback_in_progress` intent file (reverse fork where restore_hook ran
+            before crash prior to WAL append) and refuses normal startup until repaired.
         """
-        if not self._record_path.exists():
-            return
+        if self._record_path.exists():
+            raw_text = self._record_path.read_text(encoding="utf-8")
+            raw_lines = raw_text.splitlines()
+            valid_lines: list[str] = []
+            torn_tail_detected = False
 
-        raw_text = self._record_path.read_text(encoding="utf-8")
-        raw_lines = raw_text.splitlines()
-        valid_lines: list[str] = []
-        torn_tail_detected = False
-
-        for idx, raw in enumerate(raw_lines):
-            line_no = idx + 1
-            is_last_line = idx == len(raw_lines) - 1
-            stripped = raw.strip()
-            if not stripped:
-                continue
-            try:
-                rec = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                if is_last_line and self._recover_torn_tail:
-                    torn_tail_detected = True
-                    break
-                raise ReleaseChainError(
-                    f"Corrupt JSON in {self._record_path} at line {line_no}: {exc}"
-                ) from exc
-
-            action = rec.get("action")
-            if action == "publish":
-                rid = str(rec.get("release_id", "")).strip()
-                if not rid:
-                    raise ReleaseChainError(f"WAL line {line_no} publish missing release_id")
-                if rid in self._releases:
-                    raise ReleaseChainError(f"WAL line {line_no} duplicate release_id {rid!r}")
-                parent_id = rec.get("parent_id")
-                if self._head is None:
-                    if parent_id is not None:
-                        raise ReleaseChainError(
-                            f"WAL line {line_no} genesis release must have parent_id=None, got {parent_id!r}"
-                        )
-                else:
-                    if parent_id != self._head:
-                        raise ReleaseChainError(
-                            f"WAL line {line_no} broken parent_id chain: got {parent_id!r}, expected {self._head!r}"
-                        )
-                rlh = str(rec.get("risk_limits_hash", "")).strip()
-                if not rlh:
-                    raise ReleaseChainError(f"WAL line {line_no} publish missing risk_limits_hash")
-                snap = TradingReleaseSnapshot(
-                    release_id=rid,
-                    parent_id=parent_id,
-                    strategy_version=str(rec["strategy_version"]),
-                    harness_hash=str(rec["harness_hash"]),
-                    risk_limits_hash=rlh,
-                    memory_hash=str(rec["memory_hash"]),
-                    strategy_params=copy.deepcopy(rec.get("strategy_params", {})),
-                    memory_snapshot=copy.deepcopy(rec.get("memory_snapshot", {})),
-                    ts_utc=str(rec.get("ts_utc", "")),
-                    notes=str(rec.get("notes", "")),
-                )
-                self._releases[snap.release_id] = snap
-                self._order.append(snap.release_id)
-                self._head = snap.release_id
-                self._bump_seq_from_id(snap.release_id)
-            elif action == "rollback":
-                target = str(rec["target_release_id"])
-                if target not in self._releases:
+            for idx, raw in enumerate(raw_lines):
+                line_no = idx + 1
+                is_last_line = idx == len(raw_lines) - 1
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    if is_last_line and self._recover_torn_tail:
+                        torn_tail_detected = True
+                        break
                     raise ReleaseChainError(
-                        f"WAL line {line_no} rolls back to unknown release {target!r}"
-                    )
-                self._head = target
-            elif action == "reject":
-                # Rejected candidates never move head; keep audit trail only
-                pass
-            else:
-                raise ReleaseChainError(f"Unknown WAL action {action!r} at line {line_no}")
-            valid_lines.append(stripped)
+                        f"Corrupt JSON in {self._record_path} at line {line_no}: {exc}"
+                    ) from exc
 
-        if torn_tail_detected:
-            tmp = self._record_path.with_name(f".{self._record_path.name}.repair.tmp")
-            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                if valid_lines:
-                    fh.write("\n".join(valid_lines) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, self._record_path)
+                action = rec.get("action")
+                if action == "publish":
+                    rid = str(rec.get("release_id", "")).strip()
+                    if not rid:
+                        raise ReleaseChainError(f"WAL line {line_no} publish missing release_id")
+                    if rid in self._releases:
+                        raise ReleaseChainError(f"WAL line {line_no} duplicate release_id {rid!r}")
+                    parent_id = rec.get("parent_id")
+                    if self._head is None:
+                        if parent_id is not None:
+                            raise ReleaseChainError(
+                                f"WAL line {line_no} genesis release must have parent_id=None, got {parent_id!r}"
+                            )
+                    else:
+                        if parent_id != self._head:
+                            raise ReleaseChainError(
+                                f"WAL line {line_no} broken parent_id chain: got {parent_id!r}, expected {self._head!r}"
+                            )
+                    rlh = str(rec.get("risk_limits_hash", "")).strip()
+                    if not rlh:
+                        raise ReleaseChainError(f"WAL line {line_no} publish missing risk_limits_hash")
+                    snap = TradingReleaseSnapshot(
+                        release_id=rid,
+                        parent_id=parent_id,
+                        strategy_version=str(rec["strategy_version"]),
+                        harness_hash=str(rec["harness_hash"]),
+                        risk_limits_hash=rlh,
+                        memory_hash=str(rec["memory_hash"]),
+                        strategy_params=copy.deepcopy(rec.get("strategy_params", {})),
+                        memory_snapshot=copy.deepcopy(rec.get("memory_snapshot", {})),
+                        ts_utc=str(rec.get("ts_utc", "")),
+                        notes=str(rec.get("notes", "")),
+                    )
+                    self._releases[snap.release_id] = snap
+                    self._order.append(snap.release_id)
+                    self._head = snap.release_id
+                    self._bump_seq_from_id(snap.release_id)
+                elif action == "rollback":
+                    target = str(rec["target_release_id"])
+                    if target not in self._releases:
+                        raise ReleaseChainError(
+                            f"WAL line {line_no} rolls back to unknown release {target!r}"
+                        )
+                    self._head = target
+                elif action == "reject":
+                    # Rejected candidates never move head; keep audit trail only
+                    pass
+                else:
+                    raise ReleaseChainError(f"Unknown WAL action {action!r} at line {line_no}")
+                valid_lines.append(stripped)
+
+            if torn_tail_detected:
+                tmp = self._record_path.with_name(f".{self._record_path.name}.repair.tmp")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                    if valid_lines:
+                        fh.write("\n".join(valid_lines) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self._record_path)
+
+        if self._intent_path.exists() and not allow_pending_fork:
+            try:
+                intent = json.loads(self._intent_path.read_text(encoding="utf-8"))
+            except Exception:
+                intent = {"state": "corrupt_rollback_intent"}
+            raise ReleaseChainError(
+                f"Reverse-fork detected: lingering rollback_in_progress intent ({intent}) "
+                f"while WAL head is {self._head!r}; refusing startup until "
+                "ReleaseChain.repair_pending_rollback() completes recovery"
+            )
+
+    @classmethod
+    def repair_pending_rollback(
+        cls,
+        record_path: Path | str = "rsi_core/commits.jsonl",
+        *,
+        restore_hook: RestoreHook,
+        harness_dir: Path | str = "trading/harness",
+        risk_limits_path: Path | str = "config/risk_limits.yaml",
+        memory_dir: Path | str = "rsi_core/memory",
+        now_utc: datetime | None = None,
+    ) -> "ReleaseChain":
+        """
+        Explicit recovery entrypoint for a reverse-fork crash (crash after restore_hook succeeded
+        before rollback WAL line was persisted):
+          1. Loads WAL & pending rollback intent.
+          2. Re-runs idempotent `restore_hook(target)` to guarantee disk matches target snapshot.
+          3. Appends & fsyncs the `action="rollback"` WAL line if WAL head != target.
+          4. Removes intent marker and returns the healthy recovered ReleaseChain.
+        """
+        if restore_hook is None:
+            raise ReleaseChainError("repair_pending_rollback() requires a non-None restore_hook")
+        chain = cls(
+            record_path,
+            harness_dir=harness_dir,
+            risk_limits_path=risk_limits_path,
+            memory_dir=memory_dir,
+            recover_torn_tail=True,
+            _allow_pending_fork_for_repair=True,
+        )
+        if not chain._intent_path.exists():
+            return chain
+        intent = json.loads(chain._intent_path.read_text(encoding="utf-8"))
+        target_id = str(intent.get("target_release_id", "")).strip()
+        if not target_id or target_id not in chain._releases:
+            raise ReleaseChainError(f"Cannot repair pending rollback: unknown target_release_id={target_id!r}")
+        target = chain._releases[target_id]
+        restore_hook(target)
+        if chain._head != target.release_id:
+            ts = (now_utc or datetime.now(timezone.utc)).isoformat()
+            chain._append_wal(
+                {
+                    "action": "rollback",
+                    "release_id": target.release_id,
+                    "parent_id": chain._head,
+                    "target_release_id": target.release_id,
+                    "strategy_version": target.strategy_version,
+                    "harness_hash": target.harness_hash,
+                    "risk_limits_hash": target.risk_limits_hash,
+                    "memory_hash": target.memory_hash,
+                    "reason": f"repaired_reverse_fork: {intent.get('reason', '')}",
+                    "ts_utc": ts,
+                }
+            )
+            chain._head = target.release_id
+        chain._clear_rollback_intent()
+        return chain
 
     def _bump_seq_from_id(self, release_id: str) -> None:
         if release_id.startswith("rel-"):
@@ -294,7 +469,7 @@ class ReleaseChain:
         notes: str = "initial_release",
         now_utc: datetime | None = None,
     ) -> TradingReleaseSnapshot:
-        """Publish genesis release rel-0000 after verifying artifact hashes."""
+        """Publish genesis release rel-0000 after verifying recomputed disk hashes."""
         if self._head is not None:
             raise ReleaseChainError("ReleaseChain already initialized")
         self._verify_artifact_hashes(
@@ -339,8 +514,9 @@ class ReleaseChain:
         """
         Publish a new release strictly checking:
           1. parent_id == current head
-          2. gate_summary proves selected=True and every gate passed
-          3. artifact hashes match recomputed disk hashes (when paths configured)
+          2. gate_summary is an authentic judge-sealed GateEvaluationOutcome proving selected=True,
+             non-zero trades, all required gates passed, and matching candidate identity
+          3. artifact hashes match recomputed disk hashes (always enforced)
         """
         if self._head is None:
             raise ReleaseChainError("Cannot publish before initialize()")
@@ -348,7 +524,13 @@ class ReleaseChain:
             raise ReleaseChainError(
                 f"Stale candidate parent_id={parent_id!r} != current head {self._head!r}"
             )
-        verified_gate = _validate_passing_gate_summary(gate_summary)
+        verified_gate = _validate_passing_gate_summary(
+            gate_summary,
+            strategy_version=strategy_version,
+            harness_hash=harness_hash,
+            risk_limits_hash=risk_limits_hash,
+            memory_hash=memory_hash,
+        )
         self._verify_artifact_hashes(
             strategy_version=strategy_version,
             harness_hash=harness_hash,
@@ -391,6 +573,8 @@ class ReleaseChain:
         now_utc: datetime | None = None,
     ) -> None:
         """Append an immutable rejection audit entry without moving head."""
+        if not risk_limits_hash.strip():
+            raise ReleaseChainError("record_reject() requires non-empty risk_limits_hash")
         ts = (now_utc or datetime.now(timezone.utc)).isoformat()
         self._append_wal(
             {
@@ -415,19 +599,33 @@ class ReleaseChain:
         now_utc: datetime | None = None,
     ) -> TradingReleaseSnapshot:
         """
-        Atomic joint rollback (R6 P0 #24):
-          1. Execute restore_hook(target) FIRST so failed disk/config restoration NEVER pollutes WAL or head.
-          2. Only AFTER restore_hook succeeds, write & fsync rollback WAL entry.
-          3. Move in-memory head to target.release_id.
+        Two-phase atomic joint rollback (R6 P0 #24 + S3-3 reverse-fork detection):
+          1. Require non-None `restore_hook` (head-only rollback is unconditionally forbidden).
+          2. Write & fsync durable `rollback_in_progress` intent marker BEFORE invoking `restore_hook`.
+          3. Execute `restore_hook(target)`. If hook fails, clear intent marker cleanly & re-raise
+             (WAL and head stay untouched).
+          4. After hook succeeds, append & fsync `action="rollback"` WAL line.
+             (If process crashes between step 3 and step 4, lingering intent marker triggers
+             fail-closed reverse-fork detection on next startup until `repair_pending_rollback()`.)
+          5. Clear intent marker and move in-memory head to `target.release_id`.
         """
         if self._head is None:
             raise ReleaseChainError("Cannot rollback an empty chain")
         if target_release_id not in self._releases:
             raise ReleaseChainError(f"Unknown rollback target_release_id={target_release_id!r}")
+        if restore_hook is None:
+            raise ReleaseChainError(
+                "rollback() requires a non-None restore_hook (head-only rollback without restoring disk state is forbidden)"
+            )
 
         target = self._releases[target_release_id]
-        if restore_hook is not None:
+        self._write_rollback_intent(target, reason=reason)
+        try:
             restore_hook(target)
+        except Exception:
+            # Hook failed before mutating/committing WAL -> clean up intent and leave head untouched
+            self._clear_rollback_intent()
+            raise
 
         ts = (now_utc or datetime.now(timezone.utc)).isoformat()
         self._append_wal(
@@ -444,5 +642,6 @@ class ReleaseChain:
                 "ts_utc": ts,
             }
         )
+        self._clear_rollback_intent()
         self._head = target.release_id
         return target

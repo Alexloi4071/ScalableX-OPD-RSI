@@ -64,12 +64,12 @@ class EvaluationResult:
         )
         for idx, (c_score, i_score) in enumerate(zip(self.candidate_scores, self.incumbent_scores, strict=True)):
             require(
-                math.isfinite(c_score) and 0.0 <= c_score <= 1.0,
-                f"candidate_scores[{idx}]={c_score!r} must be finite and in [0, 1]",
+                not isinstance(c_score, bool) and math.isfinite(c_score) and 0.0 <= c_score <= 1.0,
+                f"candidate_scores[{idx}]={c_score!r} must be a finite non-bool number in [0, 1]",
             )
             require(
-                math.isfinite(i_score) and 0.0 <= i_score <= 1.0,
-                f"incumbent_scores[{idx}]={i_score!r} must be finite and in [0, 1]",
+                not isinstance(i_score, bool) and math.isfinite(i_score) and 0.0 <= i_score <= 1.0,
+                f"incumbent_scores[{idx}]={i_score!r} must be a finite non-bool number in [0, 1]",
             )
 
     @property

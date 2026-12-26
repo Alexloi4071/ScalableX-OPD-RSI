@@ -1,0 +1,121 @@
+{
+  "experiment_id": "EXP-20261224-01",
+  "evaluation_kind": "1m_kline_path_aware_proxy_blind_screen",
+  "source": "https://data.binance.vision/data/futures/um/daily/klines/{SYMBOL}/1m/{SYMBOL}-1m-{DATE}.zip",
+  "blind_dates_utc": [
+    "2026-11-28",
+    "2026-11-29",
+    "2026-11-30",
+    "2026-12-01"
+  ],
+  "symbols": [
+    "WIFUSDT",
+    "DOGEUSDT",
+    "SUIUSDT"
+  ],
+  "bundle_file": "rsi_core/evidence/exp_20261224_01_blind_klines_1m.csv.gz",
+  "bundle_sha256": "d9eaa4583279c08f8297bddb7bfad025bad21f5012731a2604ff47a953b3cb11",
+  "uncompressed_csv_sha256": "f1c7137b9a71d38d139ee6207e09dff678c0d3923b33f3c64a7c0c6a986b84ae",
+  "total_rows": 17280,
+  "barrier_spec": {
+    "bid_depth_atr_multiplier": 3.0,
+    "take_profit_pct": 0.0065,
+    "hard_stop_pct": 0.015,
+    "ttl_minutes": 30,
+    "resting_ttl_bars": 5,
+    "maker_fee_rate": 0.0002,
+    "taker_fee_rate": 0.0005,
+    "stop_slippage_pct": 0.0007
+  },
+  "proxy_params": {
+    "atr_period": 14,
+    "shock_atr_mult": 1.5,
+    "shock_vol_mult": 2.0
+  },
+  "expected_per_symbol": {
+    "WIFUSDT": {
+      "bars_total": 5760,
+      "signals_placed": 113,
+      "filled_trades": 16,
+      "take_profit_count": 4,
+      "hard_stop_count": 0,
+      "ttl_flatten_count": 12,
+      "win_count": 5,
+      "fill_rate": 0.141593,
+      "fill_rate_ci95": [
+        0.089073,
+        0.21768
+      ],
+      "win_rate": 0.3125,
+      "win_rate_ci95": [
+        0.141646,
+        0.555956
+      ],
+      "mean_net_return_pct": -0.00115267
+    },
+    "DOGEUSDT": {
+      "bars_total": 5760,
+      "signals_placed": 107,
+      "filled_trades": 13,
+      "take_profit_count": 0,
+      "hard_stop_count": 1,
+      "ttl_flatten_count": 12,
+      "win_count": 4,
+      "fill_rate": 0.121495,
+      "fill_rate_ci95": [
+        0.072394,
+        0.196832
+      ],
+      "win_rate": 0.307692,
+      "win_rate_ci95": [
+        0.126807,
+        0.576307
+      ],
+      "mean_net_return_pct": -0.00256874
+    },
+    "SUIUSDT": {
+      "bars_total": 5760,
+      "signals_placed": 95,
+      "filled_trades": 12,
+      "take_profit_count": 1,
+      "hard_stop_count": 0,
+      "ttl_flatten_count": 11,
+      "win_count": 3,
+      "fill_rate": 0.126316,
+      "fill_rate_ci95": [
+        0.073757,
+        0.207921
+      ],
+      "win_rate": 0.25,
+      "win_rate_ci95": [
+        0.088942,
+        0.532305
+      ],
+      "mean_net_return_pct": -0.001871
+    }
+  },
+  "expected_aggregate": {
+    "bars_total": 17280,
+    "signals_placed": 315,
+    "filled_trades": 41,
+    "take_profit_count": 5,
+    "hard_stop_count": 1,
+    "ttl_flatten_count": 35,
+    "win_count": 12,
+    "fill_rate": 0.130159,
+    "fill_rate_ci95": [
+      0.097414,
+      0.171816
+    ],
+    "win_rate": 0.292683,
+    "win_rate_ci95": [
+      0.176092,
+      0.444795
+    ],
+    "mean_net_return_pct": -0.00181191,
+    "avg_win_return_pct": 0.00346004,
+    "avg_loss_return_pct": 0.00399341,
+    "tp_vs_sl_binary_break_even_win_rate": 0.728889,
+    "empirical_ttl_mixed_break_even_win_rate": 0.53578
+  }
+}

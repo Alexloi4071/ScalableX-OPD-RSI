@@ -16,34 +16,138 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
+logger = logging.getLogger(__name__)
 
 CST = dt.timezone(dt.timedelta(hours=8))
 REQUIRED_CREATE_FIELDS = ("id", "change", "method", "prediction", "gate", "worst_case", "judge_by")
+# Maximum allowed clock jitter when caller passes an explicit locked_at_utc
+_MAX_LOCK_BACKDATE_SKEW_SEC = 5.0
 
 
 def _today_cst(today: str | None = None) -> str:
     return today or dt.datetime.now(CST).date().isoformat()
 
 
-class Registry:
-    """Manages rsi_core/registry.json with pre-registration, paired-task locking, and failure retention."""
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
-    def __init__(self, path: Path | str = "rsi_core/registry.json") -> None:
+
+class Registry:
+    """
+    Manages rsi_core/registry.json with:
+      - Pre-registration (7 core fields required) & permanent failure retention
+      - Authoritative system-clock `paired_tasks_locked_at` (blocks backdating)
+      - Automatic lock stamping when `paired_tasks` is supplied in `add()`
+      - Mandatory `evaluation_ts_utc` on `verdict()`
+      - On-read SHA-256 verification of both `paired_tasks_sha256` and `row_integrity_sha256`
+        (legacy pre-S3 rows load backward-compatibly flagged as unverified without mutating history).
+    """
+
+    def __init__(
+        self,
+        path: Path | str = "rsi_core/registry.json",
+        *,
+        clock_fn: Callable[[], dt.datetime] | None = None,
+    ) -> None:
         self.path = Path(path)
+        self._clock_fn: Callable[[], dt.datetime] = clock_fn or (lambda: dt.datetime.now(dt.timezone.utc))
+        self.legacy_unverified_ids: set[str] = set()
         if self.path.exists():
             raw = self.path.read_text(encoding="utf-8").strip()
-            self.rows: list[dict[str, Any]] = json.loads(raw) if raw else []
+            loaded: list[dict[str, Any]] = json.loads(raw) if raw else []
+            self._verify_rows_on_load(loaded)
+            self.rows = loaded
         else:
             self.rows = []
 
+    @staticmethod
+    def _validate_paired_tasks(task_ids: Sequence[str]) -> list[str]:
+        cleaned = [str(t).strip() for t in task_ids]
+        if any(not t for t in cleaned):
+            raise ValueError("paired_tasks must not contain empty task IDs")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("paired_tasks must not contain duplicate task IDs")
+        return cleaned
+
+    @staticmethod
+    def _tasks_sha256(task_ids: Sequence[str]) -> str:
+        raw = json.dumps(list(task_ids), separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _row_integrity_sha256(row: Mapping[str, Any]) -> str:
+        """Compute canonical SHA-256 over all immutable/governed fields of a registry row."""
+        core = {
+            "id": row.get("id"),
+            "change": row.get("change"),
+            "method": row.get("method"),
+            "prediction": row.get("prediction"),
+            "gate": row.get("gate"),
+            "worst_case": row.get("worst_case"),
+            "judge_by": row.get("judge_by"),
+            "added": row.get("added"),
+            "progress": row.get("progress", []),
+            "verdict": row.get("verdict"),
+            "paired_tasks": row.get("paired_tasks", []),
+            "paired_tasks_locked_at": row.get("paired_tasks_locked_at"),
+            "paired_tasks_sha256": row.get("paired_tasks_sha256"),
+        }
+        return hashlib.sha256(_canonical_json(core).encode("utf-8")).hexdigest()
+
+    def _verify_rows_on_load(self, rows: Sequence[dict[str, Any]]) -> None:
+        if not isinstance(rows, list):
+            raise ValueError("registry.json root must be a JSON array")
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise ValueError(f"registry.json row[{idx}] must be a JSON object")
+            rid = str(row.get("id", f"row[{idx}]"))
+            tasks = row.get("paired_tasks") or []
+            stored_tasks_hash = row.get("paired_tasks_sha256")
+            if stored_tasks_hash is not None:
+                expected_tasks_hash = self._tasks_sha256(tasks)
+                if str(stored_tasks_hash) != expected_tasks_hash:
+                    raise ValueError(
+                        f"Registry tamper detected for {rid!r}: paired_tasks_sha256 mismatch "
+                        f"(stored={stored_tasks_hash!r}, recomputed={expected_tasks_hash!r})"
+                    )
+            elif tasks:
+                # Legacy row locked before S3 without SHA-256 proof: allow read, mark unverified
+                self.legacy_unverified_ids.add(rid)
+
+            stored_row_hash = row.get("row_integrity_sha256")
+            if stored_row_hash is not None:
+                expected_row_hash = self._row_integrity_sha256(row)
+                if str(stored_row_hash) != expected_row_hash:
+                    raise ValueError(
+                        f"Registry tamper detected for {rid!r}: row_integrity_sha256 mismatch "
+                        f"(stored={stored_row_hash!r}, recomputed={expected_row_hash!r})"
+                    )
+            else:
+                self.legacy_unverified_ids.add(rid)
+
+    def _now_utc(self) -> dt.datetime:
+        ts = self._clock_fn()
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=dt.timezone.utc)
+        return ts.astimezone(dt.timezone.utc)
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        for row in self.rows:
+            rid = str(row.get("id", ""))
+            # Preserve legacy unverified rows untouched unless they were explicitly modified via Registry API
+            if rid not in self.legacy_unverified_ids:
+                row["row_integrity_sha256"] = self._row_integrity_sha256(row)
         tmp = self.path.with_name(f".{self.path.name}.tmp")
-        tmp.write_text(json.dumps(self.rows, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(self.rows, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, self.path)
 
     def get(self, rid: str) -> dict[str, Any] | None:
@@ -97,23 +201,15 @@ class Registry:
             "verdict": None,
             "paired_tasks": locked_tasks,
         }
+        # S3-4: Direct paired_tasks passed to add() MUST be stamped immediately with system clock & SHA-256!
+        if locked_tasks:
+            row["paired_tasks_locked_at"] = self._now_utc().isoformat()
+            row["paired_tasks_sha256"] = self._tasks_sha256(locked_tasks)
+
+        self.legacy_unverified_ids.discard(row["id"])
         self.rows.append(row)
         self.save()
         return row
-
-    @staticmethod
-    def _validate_paired_tasks(task_ids: Sequence[str]) -> list[str]:
-        cleaned = [str(t).strip() for t in task_ids]
-        if any(not t for t in cleaned):
-            raise ValueError("paired_tasks must not contain empty task IDs")
-        if len(set(cleaned)) != len(cleaned):
-            raise ValueError("paired_tasks must not contain duplicate task IDs")
-        return cleaned
-
-    @staticmethod
-    def _tasks_sha256(task_ids: Sequence[str]) -> str:
-        raw = json.dumps(list(task_ids), separators=(",", ":"), ensure_ascii=False)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def lock_paired_tasks(
         self,
@@ -122,7 +218,11 @@ class Registry:
         *,
         locked_at_utc: dt.datetime | None = None,
     ) -> list[str]:
-        """Lock paired task IDs and order prior to scoring with UTC timestamp & SHA-256 proof; immutable once locked or judged."""
+        """
+        Lock paired task IDs and order prior to scoring with authoritative UTC system-clock
+        timestamp & SHA-256 proof; immutable once locked or judged.
+        S3-4: Caller-supplied backdated `locked_at_utc` (< system clock - 5s) is strictly REJECTED.
+        """
         row = self.get(rid)
         if row is None:
             raise KeyError(f"Experiment {rid!r} not found")
@@ -136,12 +236,30 @@ class Registry:
             if list(existing) == cleaned:
                 return list(existing)
             raise ValueError(f"paired_tasks for {rid!r} are already locked and cannot be mutated")
-        lock_ts = locked_at_utc or dt.datetime.now(dt.timezone.utc)
-        if lock_ts.tzinfo is None:
-            lock_ts = lock_ts.replace(tzinfo=dt.timezone.utc)
+
+        sys_now = self._now_utc()
+        if locked_at_utc is not None:
+            req_ts = (
+                locked_at_utc
+                if locked_at_utc.tzinfo is not None
+                else locked_at_utc.replace(tzinfo=dt.timezone.utc)
+            ).astimezone(dt.timezone.utc)
+            if req_ts < sys_now - dt.timedelta(seconds=_MAX_LOCK_BACKDATE_SKEW_SEC):
+                logger.warning(
+                    "Rejected backdated locked_at_utc=%s for %s (authoritative system_utc=%s)",
+                    req_ts.isoformat(),
+                    rid,
+                    sys_now.isoformat(),
+                )
+                raise ValueError(
+                    f"Backdated locked_at_utc ({req_ts.isoformat()}) rejected for {rid!r}: "
+                    f"earlier than authoritative system clock ({sys_now.isoformat()})"
+                )
+        lock_ts = sys_now
         row["paired_tasks"] = cleaned
-        row["paired_tasks_locked_at"] = lock_ts.astimezone(dt.timezone.utc).isoformat()
+        row["paired_tasks_locked_at"] = lock_ts.isoformat()
         row["paired_tasks_sha256"] = self._tasks_sha256(cleaned)
+        self.legacy_unverified_ids.discard(rid)
         self.save()
         return cleaned
 
@@ -154,6 +272,7 @@ class Registry:
         stamp = at or dt.datetime.now(CST).isoformat(timespec="minutes")
         entry = {"at": stamp, "note": note.strip()}
         row.setdefault("progress", []).append(entry)
+        self.legacy_unverified_ids.discard(rid)
         self.save()
         return entry
 
@@ -165,12 +284,15 @@ class Registry:
         *,
         at: str | None = None,
         evaluation_ts_utc: dt.datetime | None = None,
+        status: str | None = None,
     ) -> dict[str, Any]:
         """
-        Record final write-once immutable verdict.
+        Record final write-once immutable verdict (S3-4):
           - Refuses overwriting an already recorded verdict (reject can NEVER be flipped to selected).
-          - Selecting (`selected=True`) strictly requires pre-locked non-empty `paired_tasks`.
-          - When `evaluation_ts_utc` is provided, verifies `paired_tasks_locked_at <= evaluation_ts_utc`
+          - Selecting (`selected=True`) strictly requires pre-locked non-empty `paired_tasks` with
+            valid `paired_tasks_sha256` and `paired_tasks_locked_at` proof (never legacy unverified).
+          - `evaluation_ts_utc` is MANDATORY (fail-closed if omitted).
+          - Verifies `paired_tasks_locked_at <= evaluation_ts_utc` when `paired_tasks` are locked
             (prevents post-hoc task locking).
         """
         row = self.get(rid)
@@ -186,13 +308,26 @@ class Registry:
             raise ValueError(
                 f"Cannot record selected=True verdict for {rid!r}: paired_tasks must be locked before scoring"
             )
-        locked_at_str = row.get("paired_tasks_locked_at")
-        if locked_tasks and evaluation_ts_utc is not None:
-            eval_ts = (
-                evaluation_ts_utc
-                if evaluation_ts_utc.tzinfo is not None
-                else evaluation_ts_utc.replace(tzinfo=dt.timezone.utc)
+        if selected and rid in self.legacy_unverified_ids:
+            raise ValueError(
+                f"Cannot record selected=True verdict for legacy unverified experiment {rid!r}"
             )
+        if evaluation_ts_utc is None:
+            raise ValueError(
+                f"evaluation_ts_utc is mandatory when recording verdict for {rid!r} (fail-closed)"
+            )
+
+        eval_ts = (
+            evaluation_ts_utc
+            if evaluation_ts_utc.tzinfo is not None
+            else evaluation_ts_utc.replace(tzinfo=dt.timezone.utc)
+        ).astimezone(dt.timezone.utc)
+
+        locked_at_str = row.get("paired_tasks_locked_at")
+        if locked_tasks:
+            stored_hash = row.get("paired_tasks_sha256")
+            if not stored_hash or str(stored_hash) != self._tasks_sha256(locked_tasks):
+                raise ValueError(f"Experiment {rid!r} failed paired_tasks_sha256 verification")
             if not locked_at_str:
                 raise ValueError(f"Experiment {rid!r} missing paired_tasks_locked_at proof")
             locked_dt = dt.datetime.fromisoformat(str(locked_at_str))
@@ -204,13 +339,17 @@ class Registry:
                     f"is earlier than paired_tasks_locked_at ({locked_dt.isoformat()})"
                 )
 
+        resolved_status = (status or ("selected" if selected else "rejected")).strip()
         entry = {
             "at": _today_cst(at),
+            "status": resolved_status,
             "text": text.strip(),
             "selected": bool(selected),
-            "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "evaluation_ts_utc": eval_ts.isoformat(),
+            "recorded_at_utc": self._now_utc().isoformat(),
         }
         row["verdict"] = entry
+        self.legacy_unverified_ids.discard(rid)
         self.save()
         return entry
 

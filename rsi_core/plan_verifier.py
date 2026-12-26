@@ -309,3 +309,171 @@ def load_kline_parquets(root_dir: Path | str, dates: Sequence[str], symbol: str)
             )
     out.sort(key=lambda b: b.open_time_ms)
     return out
+
+
+def load_kline_csv_gz(bundle_path: Path | str) -> tuple[dict[str, list[KlineBar]], str, str]:
+    """
+    Load an offline gzipped CSV kline evidence bundle without any network access.
+    Returns `(bars_by_symbol, bundle_sha256, uncompressed_csv_sha256)`.
+    """
+    import csv
+    import gzip
+    import hashlib
+    import io
+
+    p = Path(bundle_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Offline blind evidence bundle not found: {p}")
+    raw_gz = p.read_bytes()
+    bundle_sha256 = hashlib.sha256(raw_gz).hexdigest()
+    csv_bytes = gzip.decompress(raw_gz)
+    csv_sha256 = hashlib.sha256(csv_bytes).hexdigest()
+
+    bars_by_symbol: dict[str, list[KlineBar]] = {}
+    reader = csv.DictReader(io.StringIO(csv_bytes.decode("utf-8")))
+    for row in reader:
+        sym = str(row["symbol"]).upper().strip()
+        bars_by_symbol.setdefault(sym, []).append(
+            KlineBar(
+                open_time_ms=int(row["open_time_ms"]),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=float(row["volume"]),
+            )
+        )
+    for sym in bars_by_symbol:
+        bars_by_symbol[sym].sort(key=lambda b: b.open_time_ms)
+    return bars_by_symbol, bundle_sha256, csv_sha256
+
+
+def verify_blind_evidence_bundle(
+    manifest_path: Path | str = "rsi_core/evidence/exp_20261224_01_manifest.json",
+) -> dict[str, object]:
+    """
+    Offline, zero-network verification of the EXP-20261224-01 blind-set evidence bundle (S3-5):
+      1. Verifies both compressed `.csv.gz` SHA-256 and uncompressed CSV SHA-256 against manifest.
+      2. Recomputes per-symbol and aggregate path-aware metrics directly from the bundle.
+      3. Asserts exact agreement with `expected_per_symbol` and `expected_aggregate`.
+    """
+    import json
+
+    m_path = Path(manifest_path)
+    if not m_path.exists():
+        raise FileNotFoundError(f"Blind evidence manifest not found: {m_path}")
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+
+    bundle_path = Path(manifest["bundle_file"])
+    if not bundle_path.is_absolute() and not bundle_path.exists():
+        bundle_path = m_path.parent / bundle_path.name
+
+    bars_by_symbol, actual_bundle_sha, actual_csv_sha = load_kline_csv_gz(bundle_path)
+    if actual_bundle_sha != manifest["bundle_sha256"]:
+        raise ValueError(
+            f"Offline bundle SHA-256 mismatch: actual={actual_bundle_sha}, manifest={manifest['bundle_sha256']}"
+        )
+    if actual_csv_sha != manifest["uncompressed_csv_sha256"]:
+        raise ValueError(
+            f"Uncompressed CSV SHA-256 mismatch: actual={actual_csv_sha}, manifest={manifest['uncompressed_csv_sha256']}"
+        )
+
+    spec_raw = manifest["barrier_spec"]
+    spec = BarrierSpec(**spec_raw)
+    proxy_params = manifest.get("proxy_params", {})
+    atr_period = int(proxy_params.get("atr_period", 14))
+    shock_atr_mult = float(proxy_params.get("shock_atr_mult", 1.5))
+    shock_vol_mult = float(proxy_params.get("shock_vol_mult", 2.0))
+
+    recomputed_per_symbol: dict[str, dict[str, object]] = {}
+    all_trades: list[SimulatedTrade] = []
+    total_rows = 0
+    tot_sig = tot_fill = tot_tp = tot_sl = tot_ttl = tot_win = 0
+
+    for sym in manifest["symbols"]:
+        bars = bars_by_symbol.get(sym, [])
+        if not bars:
+            raise ValueError(f"Bundle missing bars for symbol {sym!r}")
+        total_rows += len(bars)
+        res = evaluate_path_aware_bars(
+            bars,
+            spec,
+            atr_period=atr_period,
+            shock_atr_mult=shock_atr_mult,
+            shock_vol_mult=shock_vol_mult,
+        )
+        recomputed_per_symbol[sym] = {
+            "bars_total": res.bars_total,
+            "signals_placed": res.signals_placed,
+            "filled_trades": res.filled_trades,
+            "take_profit_count": res.take_profit_count,
+            "hard_stop_count": res.hard_stop_count,
+            "ttl_flatten_count": res.ttl_flatten_count,
+            "win_count": res.win_count,
+            "fill_rate": round(res.fill_rate, 6),
+            "fill_rate_ci95": [round(res.fill_rate_ci95[0], 6), round(res.fill_rate_ci95[1], 6)],
+            "win_rate": round(res.win_rate, 6),
+            "win_rate_ci95": [round(res.win_rate_ci95[0], 6), round(res.win_rate_ci95[1], 6)],
+            "mean_net_return_pct": round(res.mean_net_return_pct, 8),
+        }
+        tot_sig += res.signals_placed
+        tot_fill += res.filled_trades
+        tot_tp += res.take_profit_count
+        tot_sl += res.hard_stop_count
+        tot_ttl += res.ttl_flatten_count
+        tot_win += res.win_count
+        all_trades.extend(res.trades)
+
+    if total_rows != int(manifest["total_rows"]):
+        raise ValueError(f"Row count mismatch: actual={total_rows}, manifest={manifest['total_rows']}")
+
+    fr_ci = wilson_ci_95(tot_fill, tot_sig)
+    wr_ci = wilson_ci_95(tot_win, tot_fill)
+    mean_ret = (sum(t.net_return_pct for t in all_trades) / len(all_trades)) if all_trades else 0.0
+    wins = [t.net_return_pct for t in all_trades if t.net_return_pct > 0.0]
+    losses = [abs(t.net_return_pct) for t in all_trades if t.net_return_pct <= 0.0]
+    avg_win = (sum(wins) / len(wins)) if wins else 0.0
+    avg_loss = (sum(losses) / len(losses)) if losses else 0.0
+    emp_be = (avg_loss / (avg_win + avg_loss)) if (avg_win + avg_loss) > 0.0 else 1.0
+
+    recomputed_agg = {
+        "bars_total": total_rows,
+        "signals_placed": tot_sig,
+        "filled_trades": tot_fill,
+        "take_profit_count": tot_tp,
+        "hard_stop_count": tot_sl,
+        "ttl_flatten_count": tot_ttl,
+        "win_count": tot_win,
+        "fill_rate": round(tot_fill / tot_sig, 6) if tot_sig > 0 else 0.0,
+        "fill_rate_ci95": [round(fr_ci[0], 6), round(fr_ci[1], 6)],
+        "win_rate": round(tot_win / tot_fill, 6) if tot_fill > 0 else 0.0,
+        "win_rate_ci95": [round(wr_ci[0], 6), round(wr_ci[1], 6)],
+        "mean_net_return_pct": round(mean_ret, 8),
+        "avg_win_return_pct": round(avg_win, 8),
+        "avg_loss_return_pct": round(avg_loss, 8),
+        "tp_vs_sl_binary_break_even_win_rate": round(compute_break_even_win_rate(spec), 6),
+        "empirical_ttl_mixed_break_even_win_rate": round(emp_be, 6),
+    }
+
+    expected_per_sym = manifest.get("expected_per_symbol", {})
+    for sym, exp_vals in expected_per_sym.items():
+        if recomputed_per_symbol.get(sym) != exp_vals:
+            raise ValueError(
+                f"Recomputed per-symbol blind metrics diverged for {sym}: "
+                f"actual={recomputed_per_symbol.get(sym)}, expected={exp_vals}"
+            )
+    expected_agg = manifest.get("expected_aggregate", {})
+    if recomputed_agg != expected_agg:
+        raise ValueError(
+            f"Recomputed aggregate blind metrics diverged: actual={recomputed_agg}, expected={expected_agg}"
+        )
+
+    return {
+        "verified": True,
+        "experiment_id": manifest["experiment_id"],
+        "bundle_file": str(bundle_path),
+        "bundle_sha256": actual_bundle_sha,
+        "uncompressed_csv_sha256": actual_csv_sha,
+        "per_symbol": recomputed_per_symbol,
+        "aggregate": recomputed_agg,
+    }

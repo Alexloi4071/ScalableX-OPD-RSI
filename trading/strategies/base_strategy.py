@@ -559,12 +559,19 @@ class StrategyExecutionCoordinator:
         rollout_logger: RolloutLogger,
         strategy_version: str,
         memory_hash: str = "genesis",
+        risk_limits_hash: str | None = None,
     ) -> None:
         self.order_guard = order_guard
         self.fsm_store = fsm_store
         self.rollout_logger = rollout_logger
         self.strategy_version = strategy_version
         self.memory_hash = memory_hash
+        if risk_limits_hash is not None and str(risk_limits_hash).strip():
+            self.risk_limits_hash = str(risk_limits_hash).strip()
+        else:
+            from rsi_core.chain import compute_risk_limits_hash
+
+            self.risk_limits_hash = compute_risk_limits_hash("config/risk_limits.yaml")
 
     def request_entry(
         self,
@@ -666,6 +673,7 @@ class StrategyExecutionCoordinator:
             strategy_version=pos.strategy_version,
             harness_hash=pos.harness_hash,
             memory_hash=pos.memory_hash,
+            risk_limits_hash=self.risk_limits_hash,
             fallback_funding_rate=fallback_funding_rate,
             metadata=metadata,
         )

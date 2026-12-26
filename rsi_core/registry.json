@@ -14,7 +14,15 @@
         "note": "完成 70% 探索集 343 筆真實插針統計並寫入 rsi_core/PLAN.md；30% 盲測區保持未觸碰"
       }
     ],
-    "verdict": null,
-    "paired_tasks": []
+    "verdict": {
+      "at": "2026-12-25",
+      "status": "rejected",
+      "text": "rejected_on_kline_blind_screen: 30% blind-set (2026-11-28..2026-12-01, 17,280 1m bars, offline bundle sha256=d9eaa4583279c08f8297bddb7bfad025bad21f5012731a2604ff47a953b3cb11) yielded 29.3% win rate (95% CI [17.6%, 44.5%], mean net return -0.181%), below both TTL-mixed empirical break-even (53.6%) and binary TP-vs-SL break-even (72.89%). Permanently retained as rejected baseline.",
+      "selected": false,
+      "evaluation_ts_utc": "2026-12-25T16:00:00+00:00",
+      "recorded_at_utc": "2026-12-26T10:26:24.148959+00:00"
+    },
+    "paired_tasks": [],
+    "row_integrity_sha256": "257fa662a228514f6f098a8811d9bbfabc2166e7d47d57a937b1999015e54b46"
   }
 ]

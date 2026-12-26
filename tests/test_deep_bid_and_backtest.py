@@ -74,11 +74,11 @@ def test_mode_a_nautilus_backtest_engine_config() -> None:
         engine.dispose()
 
 
-def _build_synthetic_multi_bucket_events() -> tuple[list[ReplayEvent], list[str]]:
-    """Build deterministic events spanning 4 non-overlapping 6h UTC buckets on 2026-12-01."""
+def _build_synthetic_multi_bucket_events(num_buckets: int = 36) -> tuple[list[ReplayEvent], list[str]]:
+    """Build deterministic events spanning `num_buckets` non-overlapping 6h UTC buckets."""
     events: list[ReplayEvent] = []
-    buckets = ["2026-12-01_B0", "2026-12-01_B1", "2026-12-01_B2", "2026-12-01_B3"]
     base_day = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+    buckets: list[str] = []
 
     # Warm up 14 causal 1m bars with ATR = 0.0020 around 0.2000
     for i in range(14):
@@ -87,36 +87,38 @@ def _build_synthetic_multi_bucket_events() -> tuple[list[ReplayEvent], list[str]
             ReplayEvent(t, "bar", "WIFUSDT", {"high": 0.2010, "low": 0.1990, "close": 0.2000})
         )
 
-    # One clean liquidation wick + rebound inside each of the 4 6h buckets
-    for b_idx in range(4):
+    # One clean liquidation wick + rebound inside each 6h bucket (shallow bid stops out; deeper bid rebounds to TP)
+    for b_idx in range(num_buckets):
         t = base_day + timedelta(hours=b_idx * 6, minutes=20)
+        bucket_id = f"{t.strftime('%Y-%m-%d')}_B{t.hour // 6}"
+        buckets.append(bucket_id)
         # Fresh BTCUSDT benchmark tick (fail-closed BTC freshness requirement)
         events.append(ReplayEvent(t, "btc_price", "BTCUSDT", {"price": 95_000.0}))
         # Depth best_bid = 0.2000
         events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": 0.2000, "top5_bid_notional_usdt": 150_000.0}))
-        # Force order triggers deep bid placement (k=3.0 -> limit=0.1940, k=2.5 -> limit=0.1950)
+        # Force order triggers deep bid placement (inc k=2.5 -> 0.1950; cand k=3.0 -> 0.1940)
         events.append(ReplayEvent(t + timedelta(milliseconds=100), "force_order", "WIFUSDT", {"side": "SELL", "notional_usdt": 80_000.0}))
         # Trade before 250ms latency arrives must NOT fill
         events.append(ReplayEvent(t + timedelta(milliseconds=200), "agg_trade", "WIFUSDT", {"price": 0.1930, "qty": 500.0, "is_buyer_maker": True}))
         # Trade AFTER 250ms latency strictly trades through both 0.1950 and 0.1940
         events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": 0.1935, "qty": 500.0, "is_buyer_maker": True}))
-        # Rebound strictly trades above TP (+0.65% of 0.1940 = 0.1953; +0.90% of 0.1940 = 0.19575)
-        events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": 0.1970, "qty": 500.0, "is_buyer_maker": False}))
+        # Rebound strictly trades above TP (+0.65% of 0.1950 = 0.1963; +4.5% of 0.1940 = 0.2027)
+        events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": 0.2050, "qty": 500.0, "is_buyer_maker": False}))
 
     return events, buckets
 
 
 def test_paired_backtest_end_to_end_with_mode_a_and_four_gates(tmp_path: Path) -> None:
-    events, buckets = _build_synthetic_multi_bucket_events()
+    events, buckets = _build_synthetic_multi_bucket_events(num_buckets=56)
     inc_params = DeepBidStrategyParams(
         strategy_version="v1.0.0",
         bid_depth_atr_multiplier=2.5,  # fills at 0.1950
-        take_profit_pct=0.0065,        # exits at 0.1963
+        take_profit_pct=0.0065,        # exits at 0.1963 (+$0.12)
     )
     cand_params = DeepBidStrategyParams(
         strategy_version="v1.1.0",
         bid_depth_atr_multiplier=3.0,  # deeper fill at 0.1940
-        take_profit_pct=0.0090,        # higher TP at 0.1957
+        take_profit_pct=0.0450,        # higher TP at 0.2027 (+$0.89 -> statistically significant under PairedInterval!)
     )
 
     outcome, cand_recs, inc_recs = run_paired_backtest(
@@ -129,8 +131,9 @@ def test_paired_backtest_end_to_end_with_mode_a_and_four_gates(tmp_path: Path) -
         sim_cfg=ReplaySimulationConfig(simulated_latency_ms=250.0),
         real_latency_ms=250.0,
     )
-    assert len(inc_recs) == 4
-    assert len(cand_recs) == 4
+    assert len(inc_recs) == 56
+    assert len(cand_recs) == 56
     assert outcome.selected is True
+    assert outcome.selector_details["paired_interval"]["select"] is True
     assert outcome.candidate_total_pnl_usdt > outcome.incumbent_total_pnl_usdt
     assert all(outcome.gates.values())

@@ -72,7 +72,8 @@ CREATE TABLE IF NOT EXISTS rollouts (
     reviewed INTEGER NOT NULL DEFAULT 0,
     strategy_version TEXT NOT NULL,
     harness_hash TEXT NOT NULL,
-    memory_hash TEXT NOT NULL
+    memory_hash TEXT NOT NULL,
+    risk_limits_hash TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -96,6 +97,8 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE rollouts ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0")
     if "last_review_attempt_utc" not in cols:
         conn.execute("ALTER TABLE rollouts ADD COLUMN last_review_attempt_utc TEXT")
+    if "risk_limits_hash" not in cols:
+        conn.execute("ALTER TABLE rollouts ADD COLUMN risk_limits_hash TEXT NOT NULL DEFAULT ''")
 
 
 def init_state_db(db_path: Path | str) -> Path:
@@ -154,6 +157,7 @@ class RolloutRecord:
     strategy_version: str
     harness_hash: str
     memory_hash: str
+    risk_limits_hash: str = ""
     funding_events: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -200,6 +204,7 @@ class RolloutLogger:
         strategy_version: str,
         harness_hash: str,
         memory_hash: str,
+        risk_limits_hash: str | None = None,
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
@@ -229,6 +234,12 @@ class RolloutLogger:
             exit_ts_utc = exit_ts_utc.replace(tzinfo=timezone.utc)
         if exit_ts_utc < entry_ts_utc:
             raise ValueError("exit_ts_utc cannot be earlier than entry_ts_utc")
+
+        resolved_rlh = str(risk_limits_hash or "").strip()
+        if not resolved_rlh:
+            from rsi_core.chain import compute_risk_limits_hash
+
+            resolved_rlh = compute_risk_limits_hash("config/risk_limits.yaml")
 
         sym = symbol.upper().strip()
         notional_usdt = entry_price * qty
@@ -293,6 +304,7 @@ class RolloutLogger:
             strategy_version=strategy_version,
             harness_hash=harness_hash,
             memory_hash=memory_hash,
+            risk_limits_hash=resolved_rlh,
             funding_events=funding_events,
             metadata=dict(metadata or {}),
         )
@@ -317,8 +329,8 @@ class RolloutLogger:
                         rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, symbol,
                         entry_ts_utc, exit_ts_utc, exit_reason, notional_usdt, gross_pnl_usdt, fee_usdt,
                         funding_usdt, funding_interval_hours, net_pnl_usdt, return_pct, r_multiple,
-                        bucket, reviewed, strategy_version, harness_hash, memory_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.rollout_id,
@@ -342,6 +354,7 @@ class RolloutLogger:
                         record.strategy_version,
                         record.harness_hash,
                         record.memory_hash,
+                        record.risk_limits_hash,
                     ),
                 )
                 conn.commit()

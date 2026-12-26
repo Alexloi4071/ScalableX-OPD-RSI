@@ -21,7 +21,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import math
+import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import fmean
@@ -36,15 +40,89 @@ DEFAULT_SINGLE_SCALE_USDT = 1.00
 DEFAULT_BUCKET_SCALE_USDT = 3.00
 DEFAULT_MAX_REGRESSION = 0.01
 DEFAULT_CONCENTRATION_WARN_SHARE = 0.60
+# S3-1: Minimum fraction of pre-locked time buckets that MUST contain >= 1 candidate rollout.
+DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
+
+REQUIRED_GATE_NAMES: tuple[str, ...] = (
+    "selector_passed",
+    "no_crossed_ends",
+    "mean_pnl_not_worse",
+    "worst_rollout_not_worse",
+    "worst_day_not_worse",
+    "split_half_positive",
+    "non_zero_diff",
+    "candidate_non_empty",
+    "candidate_bucket_coverage",
+)
+
+# Module-private runtime HMAC key so hand-crafted GateEvaluationOutcome instances cannot spoof judge_paired_rollouts().
+_JUDGE_SEAL_KEY: bytes = os.urandom(32)
 
 
 def to_unit(pnl_usdt: float, scale_usdt: float) -> float:
-    """Map finite PnL (USDT) to [0.0, 1.0] where 0.5 = break-even so betting interval bounds hold."""
-    if not math.isfinite(pnl_usdt):
-        raise ValueError(f"pnl_usdt must be finite, got {pnl_usdt}")
-    if not math.isfinite(scale_usdt) or scale_usdt <= 0.0:
-        raise ValueError(f"scale_usdt must be finite > 0, got {scale_usdt}")
-    return min(1.0, max(0.0, 0.5 + pnl_usdt / (2.0 * scale_usdt)))
+    """Map finite non-bool PnL (USDT) to [0.0, 1.0] where 0.5 = break-even so betting interval bounds hold."""
+    if isinstance(pnl_usdt, bool) or not isinstance(pnl_usdt, (int, float)) or not math.isfinite(pnl_usdt):
+        raise ValueError(f"pnl_usdt must be a finite non-bool number, got {pnl_usdt!r}")
+    if isinstance(scale_usdt, bool) or not isinstance(scale_usdt, (int, float)) or not math.isfinite(scale_usdt) or scale_usdt <= 0.0:
+        raise ValueError(f"scale_usdt must be a finite non-bool number > 0, got {scale_usdt!r}")
+    return min(1.0, max(0.0, 0.5 + float(pnl_usdt) / (2.0 * float(scale_usdt))))
+
+
+def _canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def compute_locked_buckets_sha256(locked_bucket_ids: Sequence[str]) -> str:
+    return hashlib.sha256(
+        json.dumps(list(locked_bucket_ids), separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def compute_gate_decision_digest(
+    *,
+    selected: bool,
+    kind: str,
+    scale_usdt: float,
+    candidate_id: str,
+    candidate_strategy_version: str,
+    candidate_harness_hash: str,
+    candidate_memory_hash: str,
+    candidate_risk_limits_hash: str,
+    locked_bucket_ids_sha256: str,
+    bucket_count: int,
+    candidate_trade_count: int,
+    candidate_covered_buckets: int,
+    min_candidate_bucket_coverage: float,
+    gates: Mapping[str, bool],
+    selector_details: Mapping[str, Any],
+) -> str:
+    payload = {
+        "selected": bool(selected),
+        "kind": str(kind),
+        "scale_usdt": round(float(scale_usdt), 8),
+        "candidate_id": str(candidate_id),
+        "candidate_strategy_version": str(candidate_strategy_version),
+        "candidate_harness_hash": str(candidate_harness_hash),
+        "candidate_memory_hash": str(candidate_memory_hash),
+        "candidate_risk_limits_hash": str(candidate_risk_limits_hash),
+        "locked_bucket_ids_sha256": str(locked_bucket_ids_sha256),
+        "bucket_count": int(bucket_count),
+        "candidate_trade_count": int(candidate_trade_count),
+        "candidate_covered_buckets": int(candidate_covered_buckets),
+        "min_candidate_bucket_coverage": round(float(min_candidate_bucket_coverage), 8),
+        "gates": {str(k): bool(v) for k, v in sorted(gates.items())},
+        "selector_outcomes": {
+            str(k): bool(v.get("select", False))
+            for k, v in sorted(selector_details.items())
+            if isinstance(v, Mapping)
+        },
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _sign_judge_seal(decision_digest: str, candidate_strategy_version: str, candidate_trade_count: int) -> str:
+    msg = f"{decision_digest}|{candidate_strategy_version}|{candidate_trade_count}".encode("utf-8")
+    return hmac.new(_JUDGE_SEAL_KEY, msg, hashlib.sha256).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -68,6 +146,55 @@ class GateEvaluationOutcome:
     second_half_mean_diff_usdt: float
     symbol_utc_day_diagnostic: dict[str, Any] = field(default_factory=dict)
     zero_diff_anomaly: bool = False
+    # S3-1 / S3-3 candidate binding, coverage, and cryptographic proof fields
+    candidate_id: str = ""
+    candidate_strategy_version: str = ""
+    candidate_harness_hash: str = ""
+    candidate_memory_hash: str = ""
+    candidate_risk_limits_hash: str = ""
+    candidate_trade_count: int = 0
+    candidate_covered_buckets: int = 0
+    candidate_bucket_coverage_ratio: float = 0.0
+    min_candidate_bucket_coverage: float = DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE
+    locked_bucket_ids_sha256: str = ""
+    decision_digest: str = ""
+    _judge_seal: str = field(default="", repr=False)
+
+
+def verify_gate_outcome_seal(outcome: GateEvaluationOutcome) -> bool:
+    """
+    Verify that a GateEvaluationOutcome was genuinely produced by `judge_paired_rollouts()`
+    in this process and that none of its decision fields were altered after evaluation.
+    """
+    if not isinstance(outcome, GateEvaluationOutcome):
+        return False
+    if not outcome.decision_digest or not outcome._judge_seal:
+        return False
+    expected_digest = compute_gate_decision_digest(
+        selected=outcome.selected,
+        kind=outcome.kind,
+        scale_usdt=outcome.scale_usdt,
+        candidate_id=outcome.candidate_id,
+        candidate_strategy_version=outcome.candidate_strategy_version,
+        candidate_harness_hash=outcome.candidate_harness_hash,
+        candidate_memory_hash=outcome.candidate_memory_hash,
+        candidate_risk_limits_hash=outcome.candidate_risk_limits_hash,
+        locked_bucket_ids_sha256=outcome.locked_bucket_ids_sha256,
+        bucket_count=outcome.bucket_count,
+        candidate_trade_count=outcome.candidate_trade_count,
+        candidate_covered_buckets=outcome.candidate_covered_buckets,
+        min_candidate_bucket_coverage=outcome.min_candidate_bucket_coverage,
+        gates=outcome.gates,
+        selector_details=outcome.selector_details,
+    )
+    if not hmac.compare_digest(outcome.decision_digest, expected_digest):
+        return False
+    expected_seal = _sign_judge_seal(
+        outcome.decision_digest,
+        outcome.candidate_strategy_version,
+        outcome.candidate_trade_count,
+    )
+    return hmac.compare_digest(outcome._judge_seal, expected_seal)
 
 
 def _filter_locked_rollouts(
@@ -78,7 +205,10 @@ def _filter_locked_rollouts(
     for r in rollouts:
         bid = str(r["bucket_window_id"])
         if bid in locked_set:
-            pnl = float(r["net_pnl_usdt"])
+            raw_pnl = r["net_pnl_usdt"]
+            if isinstance(raw_pnl, bool) or not isinstance(raw_pnl, (int, float)):
+                raise ValueError(f"Rollout net_pnl_usdt must be a finite non-bool number, got {raw_pnl!r} in bucket {bid}")
+            pnl = float(raw_pnl)
             if not math.isfinite(pnl):
                 raise ValueError(f"Rollout net_pnl_usdt must be finite, got {pnl} in bucket {bid}")
             filtered.append(r)
@@ -94,7 +224,10 @@ def aggregate_rollouts_by_bucket(
     for r in rollouts:
         bid = str(r["bucket_window_id"])
         if bid in totals:
-            pnl = float(r["net_pnl_usdt"])
+            raw_pnl = r["net_pnl_usdt"]
+            if isinstance(raw_pnl, bool) or not isinstance(raw_pnl, (int, float)):
+                raise ValueError(f"Rollout net_pnl_usdt must be a finite non-bool number, got {raw_pnl!r} in bucket {bid}")
+            pnl = float(raw_pnl)
             if not math.isfinite(pnl):
                 raise ValueError(f"Rollout net_pnl_usdt must be finite, got {pnl} in bucket {bid}")
             totals[bid] += pnl
@@ -165,6 +298,13 @@ def detect_zero_diff_anomaly(
     return all(abs(cand_bucket_pnls.get(k, 0.0) - inc_bucket_pnls.get(k, 0.0)) <= tol for k in keys)
 
 
+def _extract_unique_field(rollouts: Sequence[Mapping[str, Any]], key: str) -> str:
+    vals = {str(r.get(key, "")).strip() for r in rollouts if str(r.get(key, "")).strip()}
+    if len(vals) > 1:
+        raise ValueError(f"Mixed {key} values inside candidate rollout batch: {sorted(vals)}")
+    return next(iter(vals)) if vals else ""
+
+
 def judge_paired_rollouts(
     *,
     cand_rollouts: Sequence[Mapping[str, Any]],
@@ -177,41 +317,99 @@ def judge_paired_rollouts(
     planned_tasks: int | None = None,
     replay_latency_ms: float = 250.0,
     real_latency_ms: float = 250.0,
-    require_paired_interval: bool = False,
+    min_candidate_bucket_coverage: float = DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE,
     candidate_meta: UpdateCandidate | None = None,
     tolerance_usdt: float = 1e-9,
 ) -> GateEvaluationOutcome:
     """
-    Unified paired evaluation gate enforcing ALL locked criteria:
-      - Pre-locked bucket task order & count (rollouts outside locked_bucket_ids are strictly excluded!)
+    Unified paired evaluation gate enforcing ALL locked criteria (S3-1, S3-2 Option i, S3-3):
+      - Pre-locked bucket task order & count (rollouts outside locked_bucket_ids are strictly excluded)
       - Replay latency >= real latency (finite non-negative)
-      - Primary 6h portfolio time-bucket scoring with judge_bucket_scale_usdt (default $3.00)
-      - llm-honing selectors (strengthened WinLoss / PairedInterval / NoRegression + Crossed Ends rejection)
+      - S3-1: Non-empty candidate trades AND candidate bucket coverage >= min_candidate_bucket_coverage
+        (default 50% of locked buckets; zero trades against losing incumbent ALWAYS rejected!)
+      - S3-2 Option (i): `PairedIntervalSelector` is MANDATORY for `kind="improve"` (no weak OR bypass);
+        `WinLossSelector` is retained strictly as `role="diagnostic_only"`.
       - Four mandatory promotion gates:
           (1) Mean PnL per rollout not worse (for improve)
           (2) Worst single rollout not worse
           (3) Worst single day not worse
           (4) Both chronological halves positive (split-half positive)
-      - Secondary symbol × UTC day concentration diagnostic
+      - S3-1 / S3-3: Candidate version/hashes, locked_bucket_ids_sha256, decision_digest, and runtime
+        HMAC seal are cryptographically bound into the returned GateEvaluationOutcome.
     """
     if kind not in ("improve", "cut_risk"):
         raise ValueError(f"kind must be 'improve' or 'cut_risk', got {kind!r}")
     if len(locked_bucket_ids) < 2:
         raise ValueError("locked_bucket_ids must have at least 2 time buckets for split-half validation")
+    if (
+        isinstance(min_candidate_bucket_coverage, bool)
+        or not isinstance(min_candidate_bucket_coverage, (int, float))
+        or not math.isfinite(min_candidate_bucket_coverage)
+        or min_candidate_bucket_coverage <= 0.0
+        or min_candidate_bucket_coverage > 1.0
+    ):
+        raise ValueError(
+            f"min_candidate_bucket_coverage must be finite in (0, 1], got {min_candidate_bucket_coverage!r}"
+        )
 
     check_replay_latency(replay_latency_ms, real_latency_ms)
 
     task_ids = tuple(locked_bucket_ids)
     check_paired_tasks_locked(task_ids, task_ids)
     locked_set = frozenset(task_ids)
+    locked_sha = compute_locked_buckets_sha256(task_ids)
 
-    # Strictly filter rollouts to pre-locked buckets BEFORE computing any gate metrics!
+    # Strictly filter rollouts to pre-locked buckets BEFORE computing any gate metrics
     scoped_cand = _filter_locked_rollouts(cand_rollouts, locked_set)
     scoped_inc = _filter_locked_rollouts(inc_rollouts, locked_set)
+
+    # Bind candidate identity & provenance hashes
+    inferred_sv = _extract_unique_field(scoped_cand, "strategy_version")
+    inferred_hh = _extract_unique_field(scoped_cand, "harness_hash")
+    inferred_mh = _extract_unique_field(scoped_cand, "memory_hash")
+    inferred_rlh = _extract_unique_field(scoped_cand, "risk_limits_hash")
+
+    eff_sv = (candidate_meta.strategy_version.strip() if candidate_meta and candidate_meta.strategy_version else "") or inferred_sv
+    eff_hh = (candidate_meta.harness_hash.strip() if candidate_meta and candidate_meta.harness_hash else "") or inferred_hh
+    eff_mh = (candidate_meta.memory_hash.strip() if candidate_meta and candidate_meta.memory_hash else "") or inferred_mh
+    eff_rlh = inferred_rlh
+    eff_cand_id = (
+        candidate_meta.candidate_id.strip()
+        if candidate_meta and candidate_meta.candidate_id.strip()
+        else (eff_sv or "unidentified_candidate")
+    )
+
+    # Reject mismatch between candidate_meta and actual candidate rollouts when both are present
+    if candidate_meta is not None:
+        if candidate_meta.strategy_version and inferred_sv and candidate_meta.strategy_version != inferred_sv:
+            raise ValueError(
+                f"candidate_meta.strategy_version ({candidate_meta.strategy_version!r}) != rollout ({inferred_sv!r})"
+            )
+        if candidate_meta.harness_hash and inferred_hh and candidate_meta.harness_hash != inferred_hh:
+            raise ValueError(
+                f"candidate_meta.harness_hash ({candidate_meta.harness_hash!r}) != rollout ({inferred_hh!r})"
+            )
+        if candidate_meta.memory_hash and inferred_mh and candidate_meta.memory_hash != inferred_mh:
+            raise ValueError(
+                f"candidate_meta.memory_hash ({candidate_meta.memory_hash!r}) != rollout ({inferred_mh!r})"
+            )
+
+    bound_candidate = candidate_meta or UpdateCandidate(
+        candidate_id=eff_cand_id,
+        strategy_version=eff_sv,
+        harness_hash=eff_hh,
+        memory_hash=eff_mh,
+    )
 
     cand_buckets = aggregate_rollouts_by_bucket(scoped_cand, task_ids)
     inc_buckets = aggregate_rollouts_by_bucket(scoped_inc, task_ids)
     zero_diff = detect_zero_diff_anomaly(cand_buckets, inc_buckets)
+
+    cand_trade_count = len(scoped_cand)
+    cand_active_buckets = {str(r["bucket_window_id"]) for r in scoped_cand}
+    cand_covered_count = len(cand_active_buckets)
+    cand_coverage_ratio = cand_covered_count / float(len(task_ids))
+    min_required_covered = max(1, math.ceil(len(task_ids) * float(min_candidate_bucket_coverage)))
 
     cand_scores = tuple(to_unit(cand_buckets[t], bucket_scale_usdt) for t in task_ids)
     inc_scores = tuple(to_unit(inc_buckets[t], bucket_scale_usdt) for t in task_ids)
@@ -223,25 +421,42 @@ def judge_paired_rollouts(
         evaluated_variant="portfolio_6h_bucket",
     )
 
-    wl_dec = WinLossSelector().decide(candidate_meta, evaluation)
-    nr_dec = NoRegressionSelector(max_regression=max_regression).decide(candidate_meta, evaluation)
+    wl_dec = WinLossSelector().decide(bound_candidate, evaluation)
+    nr_dec = NoRegressionSelector(max_regression=max_regression).decide(bound_candidate, evaluation)
     pi_dec = PairedIntervalSelector(min_effect=0.0, confidence=confidence).decide(
-        candidate_meta, evaluation, planned=planned_tasks or len(task_ids)
+        bound_candidate, evaluation, planned=planned_tasks or len(task_ids)
     )
 
-    selector_details = {
-        wl_dec.policy: {"select": wl_dec.outcome == "select", "why": wl_dec.reason, "metrics": dict(wl_dec.metrics)},
-        nr_dec.policy: {"select": nr_dec.outcome == "select", "why": nr_dec.reason, "metrics": dict(nr_dec.metrics)},
-        pi_dec.policy: {"select": pi_dec.outcome == "select", "why": pi_dec.reason, "metrics": dict(pi_dec.metrics)},
+    selector_details: dict[str, dict[str, Any]] = {
+        wl_dec.policy: {
+            "select": wl_dec.outcome == "select",
+            "role": "diagnostic_only",
+            "candidate_id": wl_dec.candidate_id,
+            "why": wl_dec.reason,
+            "metrics": dict(wl_dec.metrics),
+        },
+        nr_dec.policy: {
+            "select": nr_dec.outcome == "select",
+            "role": "primary" if kind == "cut_risk" else "diagnostic_only",
+            "candidate_id": nr_dec.candidate_id,
+            "why": nr_dec.reason,
+            "metrics": dict(nr_dec.metrics),
+        },
+        pi_dec.policy: {
+            "select": pi_dec.outcome == "select",
+            "role": "primary" if kind == "improve" else "diagnostic_only",
+            "candidate_id": pi_dec.candidate_id,
+            "why": pi_dec.reason,
+            "metrics": dict(pi_dec.metrics),
+        },
     }
 
     crossed_ends = bool(pi_dec.metrics.get("crossed_ends", 0.0) > 0.5)
+    # S3-2 Option (i): PairedIntervalSelector is MANDATORY for improve (WinLoss is diagnostic-only).
     if kind == "cut_risk":
         selector_ok = nr_dec.outcome == "select" and not crossed_ends
-    elif require_paired_interval:
-        selector_ok = pi_dec.outcome == "select" and not crossed_ends
     else:
-        selector_ok = (wl_dec.outcome == "select" or pi_dec.outcome == "select") and not crossed_ends
+        selector_ok = pi_dec.outcome == "select" and not crossed_ends
 
     # Gate metrics strictly from locked-bucket scoped rollouts in USDT
     cand_pnls = [float(r["net_pnl_usdt"]) for r in scoped_cand] or [0.0]
@@ -267,13 +482,18 @@ def judge_paired_rollouts(
     first_half_mean = fmean(first_diffs)
     second_half_mean = fmean(second_diffs)
 
+    candidate_non_empty = cand_trade_count > 0
+    candidate_coverage_ok = cand_covered_count >= min_required_covered
     mean_not_worse = (cand_mean >= inc_mean - tolerance_usdt) if kind == "improve" else True
     worst_rollout_ok = worst_rollout_cand >= worst_rollout_inc - tolerance_usdt
     worst_day_ok = worst_day_cand >= worst_day_inc - tolerance_usdt
     split_half_ok = (
         (first_half_mean > 0.0 and second_half_mean > 0.0)
         if kind == "improve"
-        else (first_half_mean >= -max_regression * 2.0 * bucket_scale_usdt and second_half_mean >= -max_regression * 2.0 * bucket_scale_usdt)
+        else (
+            first_half_mean >= -max_regression * 2.0 * bucket_scale_usdt
+            and second_half_mean >= -max_regression * 2.0 * bucket_scale_usdt
+        )
     )
     not_zero_diff = not zero_diff
 
@@ -285,11 +505,20 @@ def judge_paired_rollouts(
         "worst_day_not_worse": worst_day_ok,
         "split_half_positive": split_half_ok,
         "non_zero_diff": not_zero_diff,
+        "candidate_non_empty": candidate_non_empty,
+        "candidate_bucket_coverage": candidate_coverage_ok,
     }
 
     reasons: list[str] = []
+    if not candidate_non_empty:
+        reasons.append("candidate_rollouts_empty_zero_trades")
+    if not candidate_coverage_ok:
+        reasons.append(
+            f"candidate_bucket_coverage_too_low ({cand_covered_count}/{len(task_ids)} = "
+            f"{cand_coverage_ratio:.1%} < {min_candidate_bucket_coverage:.1%})"
+        )
     if not selector_ok:
-        reasons.append(f"selector_rejected ({kind})")
+        reasons.append(f"selector_rejected ({kind}; paired_interval_required)")
     if crossed_ends:
         reasons.append("crossed_ends_regime_drift_detected")
     if not mean_not_worse:
@@ -305,6 +534,25 @@ def judge_paired_rollouts(
 
     selected = all(gates.values())
     sym_diag = build_symbol_utc_day_diagnostic(scoped_cand, scoped_inc)
+
+    digest = compute_gate_decision_digest(
+        selected=selected,
+        kind=kind,
+        scale_usdt=bucket_scale_usdt,
+        candidate_id=eff_cand_id,
+        candidate_strategy_version=eff_sv,
+        candidate_harness_hash=eff_hh,
+        candidate_memory_hash=eff_mh,
+        candidate_risk_limits_hash=eff_rlh,
+        locked_bucket_ids_sha256=locked_sha,
+        bucket_count=len(task_ids),
+        candidate_trade_count=cand_trade_count,
+        candidate_covered_buckets=cand_covered_count,
+        min_candidate_bucket_coverage=float(min_candidate_bucket_coverage),
+        gates=gates,
+        selector_details=selector_details,
+    )
+    seal = _sign_judge_seal(digest, eff_sv, cand_trade_count)
 
     return GateEvaluationOutcome(
         selected=selected,
@@ -326,4 +574,16 @@ def judge_paired_rollouts(
         second_half_mean_diff_usdt=second_half_mean,
         symbol_utc_day_diagnostic=sym_diag,
         zero_diff_anomaly=zero_diff,
+        candidate_id=eff_cand_id,
+        candidate_strategy_version=eff_sv,
+        candidate_harness_hash=eff_hh,
+        candidate_memory_hash=eff_mh,
+        candidate_risk_limits_hash=eff_rlh,
+        candidate_trade_count=cand_trade_count,
+        candidate_covered_buckets=cand_covered_count,
+        candidate_bucket_coverage_ratio=cand_coverage_ratio,
+        min_candidate_bucket_coverage=float(min_candidate_bucket_coverage),
+        locked_bucket_ids_sha256=locked_sha,
+        decision_digest=digest,
+        _judge_seal=seal,
     )

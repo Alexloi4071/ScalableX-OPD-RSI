@@ -60,7 +60,13 @@ def test_registry_contract_lock_and_permanent_failure_retention(tmp_path: Path):
     assert len(reg.stale(days=3, today="2026-12-25")) == 1
 
     # Failed verdict stays permanently in registry.json
-    reg.verdict("EXP-20261225-01", "Rejected: H2 negative", selected=False, at="2026-12-25")
+    reg.verdict(
+        "EXP-20261225-01",
+        "Rejected: H2 negative",
+        selected=False,
+        at="2026-12-25",
+        evaluation_ts_utc=datetime.now(timezone.utc) + timedelta(minutes=1),
+    )
     reloaded = Registry(reg_path)
     row = reloaded.get("EXP-20261225-01")
     assert row is not None
