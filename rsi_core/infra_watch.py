@@ -62,8 +62,13 @@ def check_sources(
     *,
     fetcher: Callable[[str], str] = fetch_url_text,
     today: str | None = None,
+    on_diff: Callable[[InfraDiffResult], None] | None = None,
 ) -> list[InfraDiffResult]:
-    """Fetch all configured changelog sources, update snapshots, and compute unified diffs."""
+    """
+    Fetch all configured changelog sources, compute unified diffs, persist `.diff` and invoke
+    optional `on_diff` callback BEFORE overwriting the baseline snapshot (S7-5: prevents failed
+    diff write or failed notification from swallowing a platform change!).
+    """
     targets = dict(sources or DEFAULT_SOURCES)
     snap_root = Path(snap_dir)
     snap_root.mkdir(parents=True, exist_ok=True)
@@ -75,22 +80,23 @@ def check_sources(
         new_lines = strip_html_lines(raw_html)
         snap_file = snap_root / f"{name}.txt"
         old_lines = snap_file.read_text(encoding="utf-8").splitlines() if snap_file.exists() else None
-
-        tmp = snap_root / f".{name}.txt.tmp"
-        tmp.write_text("\n".join(new_lines) + ("\n" if new_lines else ""), encoding="utf-8")
-        os.replace(tmp, snap_file)
+        snap_payload = "\n".join(new_lines) + ("\n" if new_lines else "")
 
         if old_lines is None:
-            results.append(
-                InfraDiffResult(
-                    name=name,
-                    url=url,
-                    is_baseline=True,
-                    added_lines=(),
-                    diff_text="",
-                    snapshot_path=snap_file,
-                )
+            res = InfraDiffResult(
+                name=name,
+                url=url,
+                is_baseline=True,
+                added_lines=(),
+                diff_text="",
+                snapshot_path=snap_file,
             )
+            if on_diff is not None:
+                on_diff(res)
+            tmp = snap_root / f".{name}.txt.tmp"
+            tmp.write_text(snap_payload, encoding="utf-8")
+            os.replace(tmp, snap_file)
+            results.append(res)
             continue
 
         diff_lines = list(
@@ -116,15 +122,21 @@ def check_sources(
             tmp_diff.write_text(diff_text + "\n", encoding="utf-8")
             os.replace(tmp_diff, diff_path)
 
-        results.append(
-            InfraDiffResult(
-                name=name,
-                url=url,
-                is_baseline=False,
-                added_lines=added,
-                diff_text=diff_text,
-                snapshot_path=snap_file,
-                diff_path=diff_path,
-            )
+        res = InfraDiffResult(
+            name=name,
+            url=url,
+            is_baseline=False,
+            added_lines=added,
+            diff_text=diff_text,
+            snapshot_path=snap_file,
+            diff_path=diff_path,
         )
+        # Notify/process diff BEFORE replacing snapshot so a notification failure never swallows the diff!
+        if on_diff is not None:
+            on_diff(res)
+
+        tmp = snap_root / f".{name}.txt.tmp"
+        tmp.write_text(snap_payload, encoding="utf-8")
+        os.replace(tmp, snap_file)
+        results.append(res)
     return results

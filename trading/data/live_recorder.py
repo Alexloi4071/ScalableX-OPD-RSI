@@ -365,14 +365,32 @@ class DedupWindow:
 
 
 class ParquetBufferWriter:
-    """Buffers parsed WS records and atomically flushes Zstd-compressed Parquet partitions."""
+    """
+    Buffers parsed WS records and atomically flushes Zstd-compressed Parquet partitions.
+    S7-2 Crash-Safety & Loss-Window Disclosure:
+      - When `enable_wal=True` (default in LiveMarketRecorder), every appended event is mirrored to
+        `<catalog_dir>/live/.buffer.wal.jsonl` and replayed on restart if the process crashed before
+        the periodic 300s Parquet flush. Worst-case loss window is bounded by OS page flush rather
+        than the full 300s flush interval; if `enable_wal=False`, worst-case loss window equals
+        `parquet_flush_interval_sec`.
+    """
 
-    def __init__(self, catalog_dir: Path | str, retention_days: int = 45) -> None:
+    def __init__(
+        self,
+        catalog_dir: Path | str,
+        retention_days: int = 45,
+        *,
+        enable_wal: bool = False,
+    ) -> None:
         self.live_root = Path(catalog_dir) / "live"
         self.live_root.mkdir(parents=True, exist_ok=True)
         self.retention_days = retention_days
+        self.enable_wal = bool(enable_wal)
+        self.wal_path: Path | None = (self.live_root / ".buffer.wal.jsonl") if self.enable_wal else None
         self._buffers: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         self._seq = 0
+        if self.enable_wal:
+            self._replay_wal()
 
     @staticmethod
     def _utc_date_from_ms(ts_ms: int) -> str:
@@ -380,15 +398,75 @@ class ParquetBufferWriter:
             return datetime.now(timezone.utc).strftime("%Y-%m-%d")
         return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d")
 
+    def _replay_wal(self) -> int:
+        """Replay un-flushed buffered events persisted in `.buffer.wal.jsonl` after a crash."""
+        if self.wal_path is None or not self.wal_path.exists():
+            return 0
+        replayed = 0
+        try:
+            for line in self.wal_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if not isinstance(entry, dict):
+                        continue
+                    stream_type = str(entry.get("stream_type") or "")
+                    date_str = str(entry.get("date_str") or "")
+                    rec = entry.get("record")
+                    if stream_type and date_str and isinstance(rec, dict):
+                        self._buffers[(stream_type, date_str)].append(rec)
+                        replayed += 1
+                except json.JSONDecodeError:
+                    # Ignore truncated trailing WAL line from abrupt crash
+                    continue
+        except OSError:
+            return replayed
+        return replayed
+
+    def _rewrite_wal_from_buffers(self) -> None:
+        if self.wal_path is None:
+            return
+        if not self._buffers:
+            self.wal_path.unlink(missing_ok=True)
+            return
+        tmp = self.wal_path.with_name(f".{self.wal_path.name}.tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            for (stream_type, date_str), rows in self._buffers.items():
+                for rec in rows:
+                    fh.write(
+                        json.dumps(
+                            {"stream_type": stream_type, "date_str": date_str, "record": rec},
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.wal_path)
+
     def append(self, event: ParsedStreamEvent) -> None:
         date_str = self._utc_date_from_ms(event.event_time_ms)
         self._buffers[(event.stream_type, date_str)].append(event.record)
+        if self.wal_path is not None:
+            with self.wal_path.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {"stream_type": event.stream_type, "date_str": date_str, "record": event.record},
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                fh.flush()
 
     def pending_count(self) -> int:
         return sum(len(rows) for rows in self._buffers.values())
 
     def flush(self) -> list[Path]:
-        """Atomically write all buffered rows to Zstd Parquet files; preserve buffer on write failure."""
+        """Atomically write all buffered rows to Zstd Parquet files; preserve buffer & WAL on write failure."""
         written: list[Path] = []
         now_ms = int(time.time() * 1000)
         keys = list(self._buffers.keys())
@@ -419,6 +497,8 @@ class ParquetBufferWriter:
             if not buf:
                 self._buffers.pop((stream_type, date_str), None)
             written.append(final_path)
+        if self.wal_path is not None:
+            self._rewrite_wal_from_buffers()
         return written
 
     def cleanup_old_partitions(self, today_utc: date | None = None) -> list[Path]:
@@ -483,6 +563,8 @@ class RecorderConfig:
     ping_timeout_sec: float = DEFAULT_PING_TIMEOUT_SEC
     max_msg_per_sec: float = DEFAULT_MAX_MSG_PER_SEC
     handoff_confirm_timeout_sec: float = 15.0
+    handoff_drain_sec: float = 0.25
+    subscribe_ack_timeout_sec: float = 10.0
     reconnect_backoff_sec: float = 2.0
 
     def __post_init__(self) -> None:
@@ -498,8 +580,9 @@ GapCallback = Callable[[dict[str, Any]], None]
 class DualConnectionEndpoint:
     """
     Manages a single Binance routed WS endpoint (/public/stream or /market/stream)
-    with JSON SUBSCRIBE rate-limiting, ACK/error verification, 3m ping/10m pong keepalive,
-    disconnect gap marker recording, and 23h seamless dual-connection rolling handoff.
+    with JSON SUBSCRIBE rate-limiting, full multi-batch ACK verification, 3m ping/10m pong keepalive,
+    disconnect gap marker persistence, standby failure isolation, and 23h seamless dual-connection
+    rolling handoff with old-connection drain before close.
     """
 
     def __init__(
@@ -525,9 +608,12 @@ class DualConnectionEndpoint:
         self._gap_log_path = Path(gap_log_path) if gap_log_path is not None else None
 
         self.handoff_count = 0
+        self.standby_failure_count = 0
         self.messages_received = 0
         self.duplicates_dropped = 0
         self.confirmed_subscribe_ids: set[int] = set()
+        self.expected_subscribe_ids: set[int] = set()
+        self.subscribe_fully_confirmed: bool = False
         self.gap_events: list[dict[str, Any]] = []
         self._stop_event = asyncio.Event()
 
@@ -541,13 +627,16 @@ class DualConnectionEndpoint:
             max_size=2**23,
         )
 
-    async def _subscribe(self, ws: Any, start_id: int = 1) -> None:
+    async def _subscribe(self, ws: Any, start_id: int = 1) -> set[int]:
         batches = build_subscribe_messages(self.streams, start_id=start_id)
         min_gap = 1.0 / max(1.0, self.config.max_msg_per_sec)
+        expected_ids: set[int] = set()
         for idx, msg in enumerate(batches):
             if idx > 0:
                 await asyncio.sleep(min_gap)
             await ws.send(json.dumps(msg))
+            expected_ids.add(int(msg["id"]))
+        return expected_ids
 
     def _record_gap(self, reason: str, connected_duration_sec: float | None = None) -> dict[str, Any]:
         gap = {
@@ -568,7 +657,7 @@ class DualConnectionEndpoint:
                 os.fsync(fh.fileno())
         return gap
 
-    def _inspect_control_frame(self, raw: str | bytes) -> bool:
+    def _inspect_control_frame(self, raw: str | bytes, pending_ack_ids: set[int] | None = None) -> bool:
         """Inspect control/ACK frames; raise RuntimeError on Binance SUBSCRIBE errors."""
         try:
             msg = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
@@ -584,14 +673,19 @@ class DualConnectionEndpoint:
             if msg["result"] is not None:
                 raise RuntimeError(f"[{self.name}] WS SUBSCRIBE non-null error result: {msg}")
             try:
-                self.confirmed_subscribe_ids.add(int(msg["id"]))
+                ack_id = int(msg["id"])
+                self.confirmed_subscribe_ids.add(ack_id)
+                if pending_ack_ids is not None:
+                    pending_ack_ids.discard(ack_id)
             except (TypeError, ValueError):
                 pass
             return True
         return False
 
-    def _dispatch_raw(self, raw: str | bytes) -> ParsedStreamEvent | None:
-        if self._inspect_control_frame(raw):
+    def _dispatch_raw(self, raw: str | bytes, pending_ack_ids: set[int] | None = None) -> ParsedStreamEvent | None:
+        if self._inspect_control_frame(raw, pending_ack_ids=pending_ack_ids):
+            if pending_ack_ids is not None and not pending_ack_ids:
+                self.subscribe_fully_confirmed = True
             return None
         ev = parse_ws_message(raw)
         if ev is None:
@@ -603,20 +697,54 @@ class DualConnectionEndpoint:
         self.on_event(ev)
         return ev
 
-    async def _open_and_confirm_standby(self, start_id: int) -> tuple[Any, ParsedStreamEvent | None]:
-        """Open standby WS, send SUBSCRIBE, and wait until first valid market event arrives."""
+    async def _drain_old_connection(self, old_ws: Any) -> int:
+        """
+        S7-2: Drain remaining in-flight frames from old_ws BEFORE closing during 23h handoff
+        so no message between standby confirmation and old_ws shutdown is silently lost.
+        Deduplication via DedupWindow ensures overlap frames are never duplicated.
+        """
+        drained = 0
+        drain_deadline = time.monotonic() + max(0.02, self.config.handoff_drain_sec)
+        while time.monotonic() < drain_deadline:
+            remain = max(0.01, min(0.05, drain_deadline - time.monotonic()))
+            try:
+                raw = await asyncio.wait_for(old_ws.recv(), timeout=remain)
+            except (asyncio.TimeoutError, StopAsyncIteration):
+                break
+            except Exception as exc:
+                self._record_gap(f"handoff_drain_error: {type(exc).__name__}: {exc}")
+                break
+            ev = self._dispatch_raw(raw)
+            if ev is not None:
+                drained += 1
+        return drained
+
+    async def _open_and_confirm_standby(self, start_id: int) -> tuple[Any, ParsedStreamEvent | None, set[int]]:
+        """Open standby WS, send SUBSCRIBE, verify ACKs, and wait until first valid market event arrives."""
         standby = await self._connect_fn(self.url)
         try:
-            await self._subscribe(standby, start_id=start_id)
+            expected_ids = await self._subscribe(standby, start_id=start_id)
+            pending_acks = set(expected_ids)
             deadline = time.monotonic() + self.config.handoff_confirm_timeout_sec
+            first_ev: ParsedStreamEvent | None = None
             while time.monotonic() < deadline and not self._stop_event.is_set():
                 remain = max(0.05, deadline - time.monotonic())
                 raw = await asyncio.wait_for(standby.recv(), timeout=remain)
-                if self._inspect_control_frame(raw):
+                if self._inspect_control_frame(raw, pending_ack_ids=pending_acks):
+                    if first_ev is not None and not pending_acks:
+                        return standby, first_ev, pending_acks
                     continue
                 ev = parse_ws_message(raw)
                 if ev is not None:
-                    return standby, ev
+                    if first_ev is None:
+                        first_ev = ev
+                    if not pending_acks:
+                        return standby, first_ev, pending_acks
+                    # Wait briefly for any remaining batch ACKs if multiple batches were sent
+                    if len(expected_ids) <= 1:
+                        return standby, first_ev, pending_acks
+            if first_ev is not None:
+                return standby, first_ev, pending_acks
             raise TimeoutError(f"[{self.name}] standby WS did not receive confirmed data within timeout")
         except Exception:
             await standby.close()
@@ -626,7 +754,7 @@ class DualConnectionEndpoint:
         self._stop_event.set()
 
     async def run(self, max_handoffs: int | None = None) -> None:
-        """Run the endpoint loop with seamless 23h dual-connection rolling reconnect."""
+        """Run the endpoint loop with seamless 23h dual-connection rolling reconnect & standby isolation."""
         if not self.streams:
             return
 
@@ -634,36 +762,82 @@ class DualConnectionEndpoint:
         req_seq = 1
         active_ws: Any | None = None
         connected_at: float | None = None
+        pending_ack_ids: set[int] = set()
+        ack_deadline: float | None = None
+        ack_timeout_reported = False
+        next_handoff_retry_at: float = 0.0
 
         try:
             while not self._stop_event.is_set():
                 try:
                     if active_ws is None:
                         active_ws = await self._connect_fn(self.url)
-                        await self._subscribe(active_ws, start_id=req_seq)
+                        expected_ids = await self._subscribe(active_ws, start_id=req_seq)
+                        self.expected_subscribe_ids = set(expected_ids)
+                        pending_ack_ids = set(expected_ids)
+                        self.subscribe_fully_confirmed = len(pending_ack_ids) == 0
+                        ack_deadline = time.monotonic() + self.config.subscribe_ack_timeout_sec
+                        ack_timeout_reported = False
                         req_seq += 10
                         connected_at = time.monotonic()
+                        next_handoff_retry_at = 0.0
 
                     while not self._stop_event.is_set():
-                        # Check 23h rolling reconnect trigger
-                        if connected_at is not None and time.monotonic() - connected_at >= reconnect_sec:
-                            standby_ws, first_ev = await self._open_and_confirm_standby(start_id=req_seq)
-                            req_seq += 10
-                            if first_ev is not None and self.dedup.mark_if_new(first_ev.dedup_key):
-                                self.messages_received += 1
-                                self.on_event(first_ev)
-                            old_ws = active_ws
-                            active_ws = standby_ws
-                            connected_at = time.monotonic()
-                            self.handoff_count += 1
-                            await old_ws.close()
-                            if max_handoffs is not None and self.handoff_count >= max_handoffs:
-                                self._stop_event.set()
-                                break
-                            continue
+                        now_mono = time.monotonic()
+                        # S7-2: Check SUBSCRIBE ACK completeness deadline
+                        if (
+                            pending_ack_ids
+                            and not ack_timeout_reported
+                            and ack_deadline is not None
+                            and now_mono >= ack_deadline
+                        ):
+                            ack_timeout_reported = True
+                            self.subscribe_fully_confirmed = False
+                            self._record_gap(
+                                f"subscribe_ack_incomplete: missing_ids={sorted(pending_ack_ids)}",
+                                connected_duration_sec=(now_mono - connected_at) if connected_at else None,
+                            )
+
+                        # Check 23h rolling reconnect trigger (standby failure MUST NOT kill active_ws!)
+                        if (
+                            connected_at is not None
+                            and now_mono - connected_at >= reconnect_sec
+                            and now_mono >= next_handoff_retry_at
+                        ):
+                            try:
+                                standby_ws, first_ev, standby_pending = await self._open_and_confirm_standby(start_id=1)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                self.standby_failure_count += 1
+                                self._record_gap(
+                                    f"standby_handoff_failed: {type(exc).__name__}: {exc}",
+                                    connected_duration_sec=now_mono - connected_at,
+                                )
+                                next_handoff_retry_at = time.monotonic() + max(0.05, self.config.reconnect_backoff_sec)
+                            else:
+                                # S7-2: Drain old_ws BEFORE switching & closing so in-flight messages aren't dropped!
+                                old_ws = active_ws
+                                await self._drain_old_connection(old_ws)
+                                if first_ev is not None and self.dedup.mark_if_new(first_ev.dedup_key):
+                                    self.messages_received += 1
+                                    self.on_event(first_ev)
+                                active_ws = standby_ws
+                                connected_at = time.monotonic()
+                                pending_ack_ids = set(standby_pending)
+                                self.subscribe_fully_confirmed = len(pending_ack_ids) == 0
+                                ack_deadline = time.monotonic() + self.config.subscribe_ack_timeout_sec
+                                ack_timeout_reported = False
+                                next_handoff_retry_at = 0.0
+                                self.handoff_count += 1
+                                await old_ws.close()
+                                if max_handoffs is not None and self.handoff_count >= max_handoffs:
+                                    self._stop_event.set()
+                                    break
+                                continue
 
                         try:
-                            raw = await asyncio.wait_for(active_ws.recv(), timeout=0.25)
+                            raw = await asyncio.wait_for(active_ws.recv(), timeout=0.05)
                         except asyncio.TimeoutError:
                             continue
                         except StopAsyncIteration:
@@ -676,7 +850,7 @@ class DualConnectionEndpoint:
                             active_ws = None
                             connected_at = None
                             break
-                        self._dispatch_raw(raw)
+                        self._dispatch_raw(raw, pending_ack_ids=pending_ack_ids)
 
                 except asyncio.CancelledError:
                     raise
@@ -704,7 +878,8 @@ class DualConnectionEndpoint:
 class LiveMarketRecorder:
     """
     Coordinates both Binance USDS-M routed endpoints (/public/stream + /market/stream),
-    feeds parsed events into ParquetBufferWriter (300s Zstd flush + 45d cleanup),
+    feeds parsed events into ParquetBufferWriter (WAL + 300s Zstd flush + 45d cleanup),
+    persists gap markers on disk by default, isolates flush failures without killing gather,
     and optionally notifies an external hook (e.g., FundingTracker.apply_mark_price_event).
     """
 
@@ -718,10 +893,21 @@ class LiveMarketRecorder:
         connect_fn: ConnectFn | None = None,
         on_gap: GapCallback | None = None,
         gap_log_path: Path | str | None = None,
+        *,
+        enable_wal: bool = True,
     ) -> None:
         self.config = config or RecorderConfig()
-        self.writer = ParquetBufferWriter(catalog_dir, retention_days=self.config.data_retention_days)
+        self.writer = ParquetBufferWriter(
+            catalog_dir,
+            retention_days=self.config.data_retention_days,
+            enable_wal=enable_wal,
+        )
         self.on_event_hook = on_event_hook
+        self._on_gap = on_gap
+        # S7-2: Production gap_log_path ALWAYS defaults to an on-disk JSONL file
+        self.gap_log_path = Path(gap_log_path) if gap_log_path is not None else (Path(catalog_dir) / "live" / "ws_gaps.jsonl")
+        self.flush_error_count = 0
+
         public_streams, market_streams = build_stream_lists(
             symbols=symbols,
             benchmark_symbols=benchmark_symbols,
@@ -737,7 +923,7 @@ class LiveMarketRecorder:
             dedup=self.dedup,
             connect_fn=connect_fn,
             on_gap=on_gap,
-            gap_log_path=gap_log_path,
+            gap_log_path=self.gap_log_path,
         )
         self.market_endpoint = DualConnectionEndpoint(
             name="market",
@@ -748,9 +934,26 @@ class LiveMarketRecorder:
             dedup=self.dedup,
             connect_fn=connect_fn,
             on_gap=on_gap,
-            gap_log_path=gap_log_path,
+            gap_log_path=self.gap_log_path,
         )
         self._stop_event = asyncio.Event()
+
+    def _record_recorder_alert(self, reason: str) -> dict[str, Any]:
+        entry = {
+            "endpoint": "recorder",
+            "url": "",
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "reason": reason,
+            "connected_duration_sec": None,
+        }
+        if self._on_gap is not None:
+            self._on_gap(entry)
+        self.gap_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.gap_log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return entry
 
     def _handle_event(self, event: ParsedStreamEvent) -> None:
         self.writer.append(event)
@@ -762,6 +965,15 @@ class LiveMarketRecorder:
         self.public_endpoint.stop()
         self.market_endpoint.stop()
 
+    def _safe_flush_once(self, *, cleanup: bool = True) -> None:
+        try:
+            self.writer.flush()
+            if cleanup:
+                self.writer.cleanup_old_partitions()
+        except Exception as exc:
+            self.flush_error_count += 1
+            self._record_recorder_alert(f"parquet_flush_failed: {type(exc).__name__}: {exc}")
+
     async def _flush_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -770,10 +982,9 @@ class LiveMarketRecorder:
                     timeout=self.config.parquet_flush_interval_sec,
                 )
             except asyncio.TimeoutError:
-                self.writer.flush()
-                self.writer.cleanup_old_partitions()
-        # Final flush on graceful shutdown
-        self.writer.flush()
+                self._safe_flush_once(cleanup=True)
+        # Final flush on graceful shutdown (isolated so shutdown completes cleanly)
+        self._safe_flush_once(cleanup=False)
 
     async def run(self) -> None:
         await asyncio.gather(
@@ -788,8 +999,29 @@ def _load_symbols_for_cli(
     settings_path: Path | str,
     universe_path: Path | str = "config/universe.yaml",
     cache_file: Path | str = "storage/universe.json",
+    *,
+    max_age_hours: float = 26.0,
+    allow_degraded_recorder: bool = True,
+    on_alert: Callable[[str], None] | None = None,
 ) -> tuple[list[str], list[str]]:
+    """
+    S7-4 Fail-Closed Universe Symbol Loader (NO hardcoded 3-coin fallback!):
+      - If `explicit_symbols` is supplied, uses it directly.
+      - Checks `cache_file` freshness via `load_universe_for_consumer(max_age_hours=...)`.
+      - If cache is missing or stale, attempts live REST universe refresh.
+      - If REST refresh fails:
+          * Trading consumers (`allow_degraded_recorder=False`) raise `StaleUniverseError` + alert!
+          * Recorder consumers (`allow_degraded_recorder=True`) enter explicit `degraded_benchmark_only`
+            mode (`symbols=[]`, `benchmark_symbols=["BTCUSDT"]`) + alert, NEVER fabricating 3 altcoins.
+    """
     import yaml
+
+    from trading.data.universe_selector import (
+        StaleUniverseError,
+        UniverseConfig,
+        load_universe_for_consumer,
+        refresh_universe_file,
+    )
 
     if explicit_symbols:
         syms = [s.strip().upper() for s in explicit_symbols.split(",") if s.strip()]
@@ -797,16 +1029,33 @@ def _load_symbols_for_cli(
 
     cache = Path(cache_file)
     if cache.exists():
-        data = json.loads(cache.read_text(encoding="utf-8"))
-        selected = [str(s).upper() for s in data.get("selected_symbols", []) if str(s).strip()]
-        bench = [str(s).upper() for s in data.get("benchmark_symbols", ["BTCUSDT"]) if str(s).strip()]
-        if selected:
-            return selected, bench
+        try:
+            fresh = load_universe_for_consumer(
+                cache_file=cache,
+                max_age_hours=max_age_hours,
+                allow_degraded_recorder=False,
+            )
+            return list(fresh.symbols), list(fresh.benchmark_symbols)
+        except StaleUniverseError as stale_exc:
+            # Stale cache -> attempt live REST refresh before failing closed
+            try:
+                u_cfg = UniverseConfig.from_yaml(universe_path)
+                s_raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
+                rest_url = str(s_raw["binance"]["rest_base_url"])
+                res = asyncio.run(refresh_universe_file(u_cfg, cache, base_url=rest_url))
+                if res.selected_symbols:
+                    return list(res.selected_symbols), list(res.benchmark_symbols)
+            except Exception as rest_exc:
+                msg = f"{stale_exc}; REST refresh also failed ({rest_exc})"
+                if on_alert is not None:
+                    on_alert(msg)
+                raise StaleUniverseError(msg) from rest_exc
+            if on_alert is not None:
+                on_alert(str(stale_exc))
+            raise
 
-    # Attempt live REST universe refresh; gracefully fall back if geo-blocked (e.g. HTTP 451 in devbox)
+    # Cache missing -> attempt live REST universe refresh
     try:
-        from trading.data.universe_selector import UniverseConfig, refresh_universe_file
-
         u_cfg = UniverseConfig.from_yaml(universe_path)
         s_raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
         rest_url = str(s_raw["binance"]["rest_base_url"])
@@ -814,9 +1063,20 @@ def _load_symbols_for_cli(
         if res.selected_symbols:
             return list(res.selected_symbols), list(res.benchmark_symbols)
     except Exception as exc:
-        print(f"[live_recorder] Universe REST refresh skipped ({exc}); using fallback altcoin set.")
+        msg = f"[live_recorder] Universe REST refresh failed ({exc}); cache {cache} missing."
+        if on_alert is not None:
+            on_alert(msg)
+        print(msg)
 
-    return ["WIFUSDT", "DOGEUSDT", "SUIUSDT"], ["BTCUSDT"]
+    # No fresh universe available -> NEVER substitute hardcoded 3-coin altcoin list!
+    outcome = load_universe_for_consumer(
+        cache_file=cache,
+        max_age_hours=max_age_hours,
+        allow_degraded_recorder=allow_degraded_recorder,
+        on_alert=on_alert,
+    )
+    print(f"[live_recorder] DEGRADED MODE ({outcome.status}): benchmark_only={outcome.benchmark_symbols}")
+    return list(outcome.symbols), list(outcome.benchmark_symbols)
 
 
 async def _run_cli_async(
@@ -847,12 +1107,14 @@ async def _run_cli_async(
             tracker.apply_mark_price_event(ev.record)
 
     catalog_root = Path(paths["catalog_dir"]) / "live_ws"
+    gap_log = Path(paths["logs_dir"]) / "ws_gaps.jsonl"
     recorder = LiveMarketRecorder(
         symbols=symbols,
         catalog_dir=catalog_root,
         config=cfg,
         benchmark_symbols=benchmark_symbols,
         on_event_hook=_on_event,
+        gap_log_path=gap_log,
     )
 
     task = asyncio.create_task(recorder.run())
@@ -872,6 +1134,8 @@ async def _run_cli_async(
         "public_messages": recorder.public_endpoint.messages_received,
         "market_messages": recorder.market_endpoint.messages_received,
         "duplicates_dropped": recorder.public_endpoint.duplicates_dropped + recorder.market_endpoint.duplicates_dropped,
+        "flush_errors": recorder.flush_error_count,
+        "gap_log_path": str(gap_log),
         "catalog_dir": str(catalog_root),
     }
 
@@ -888,7 +1152,7 @@ def main() -> None:
     parser.add_argument("--duration-sec", type=float, default=None, help="Optional duration for smoke testing")
     args = parser.parse_args()
 
-    symbols, bench = _load_symbols_for_cli(args.symbols, args.settings)
+    symbols, bench = _load_symbols_for_cli(args.symbols, args.settings, allow_degraded_recorder=True)
     print(f"[live_recorder] Starting mainnet WS recording for symbols={symbols}, benchmark={bench}")
     try:
         stats = asyncio.run(

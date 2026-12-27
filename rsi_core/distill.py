@@ -11,7 +11,44 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
+
+
+_UNCERTAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?im)^\s*[-*]\s*\[\s*x\s*\]\s*[*_`]*uncertain[*_`]*\b"),
+    re.compile(r"(?im)^\s*cause\s*:\s*['\"]?uncertain['\"]?\s*$"),
+    re.compile(r"(?i)歸因\s*[：:]\s*[*_`]*uncertain[*_`]*\b"),
+    re.compile(r"(?i)归因\s*[：:]\s*[*_`]*uncertain[*_`]*\b"),
+)
+
+_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9._-]+"),
+    re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]{16,}"),
+    re.compile(
+        r"(?i)(\b(?:API_KEY|API_SECRET|SECRET_KEY|BOT_TOKEN|DISCORD_TOKEN|OPENAI_API_KEY|BINANCE_API_KEY|BINANCE_API_SECRET|REEF_TOKEN|PASSWORD|PASSWD)\s*[=:]\s*)([^\s'\",;]+)"
+    ),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
+)
+
+
+def is_uncertain_postmortem(text: str) -> bool:
+    """S7-5: Robust uncertain detection across markdown checkbox, YAML frontmatter, and Chinese attribution variants."""
+    return any(pat.search(text) is not None for pat in _UNCERTAIN_PATTERNS)
+
+
+def redact_secrets(text: str) -> str:
+    """S7-5: Redact secret tokens, API keys, webhooks, and private keys before exporting training samples."""
+    out = text
+    for pat in _SECRET_PATTERNS:
+        if pat.groups >= 2:
+            out = pat.sub(r"\1[REDACTED]", out)
+        else:
+            out = pat.sub("[REDACTED]", out)
+    return out
 
 
 def export(
@@ -19,7 +56,7 @@ def export(
     postmortem_dir: Path | str = "rsi_core/postmortems",
     out: Path | str = "storage/distill.jsonl",
 ) -> tuple[Path, int]:
-    """Export memory rules and resolved postmortems as OpenAI chat JSONL samples."""
+    """Export memory rules and resolved postmortems as secret-redacted OpenAI chat JSONL samples."""
     rows: list[dict[str, object]] = []
 
     mem_root = Path(mem_dir)
@@ -35,7 +72,7 @@ def export(
                 {
                     "messages": [
                         {"role": "user", "content": "你要遵守的一条规则是什么，为什么，什么时候用？"},
-                        {"role": "assistant", "content": body},
+                        {"role": "assistant", "content": redact_secrets(body)},
                     ]
                 }
             )
@@ -44,8 +81,8 @@ def export(
     if pm_root.exists():
         for f in sorted(pm_root.glob("*.md")):
             t = f.read_text(encoding="utf-8")
-            # Skip uncertain abstentions so unresolved guesses never enter training weights
-            if "- [x] uncertain" in t:
+            # Skip uncertain abstentions (across all formatting variants) so guesses never enter training weights
+            if is_uncertain_postmortem(t):
                 continue
             marker = "## 錯在哪一層" if "## 錯在哪一層" in t else "## 错在哪一层"
             if marker in t:
@@ -58,8 +95,8 @@ def export(
             rows.append(
                 {
                     "messages": [
-                        {"role": "user", "content": q.strip() + "\n\n這次錯在哪一層，怎麼改？"},
-                        {"role": "assistant", "content": assistant_text},
+                        {"role": "user", "content": redact_secrets(q.strip()) + "\n\n這次錯在哪一層，怎麼改？"},
+                        {"role": "assistant", "content": redact_secrets(assistant_text)},
                     ]
                 }
             )

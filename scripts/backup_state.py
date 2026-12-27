@@ -86,8 +86,15 @@ def is_allowed_restore_path(rel_path: str) -> bool:
     return any(norm.startswith(prefix) for prefix in ALLOWED_RESTORE_PREFIXES)
 
 
+PROTECTED_RISK_PATHS: frozenset[str] = frozenset({"config/risk_limits.yaml"})
+
+
 class BackupIntegrityError(RuntimeError):
     """Raised on checksum/HMAC mismatch, missing manifest, unsafe/disallowed path, or active engine lock."""
+
+
+class StaleEngineLockError(BackupIntegrityError):
+    """Raised when engine.pid.lock exists for a dead/unlocked process (never silently auto-deleted)."""
 
 
 @dataclass(frozen=True)
@@ -126,27 +133,77 @@ def _manifest_hmac(files_map: dict[str, str], git_commit: str, hmac_key: str) ->
     return hmac.new(hmac_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
 
 
-def _assert_no_running_engine(target_root: Path) -> None:
-    """Refuse to overwrite live SQLite state while the trading engine PID lock is active."""
-    lock_file = target_root / "storage/logs/engine.pid.lock"
+def _inspect_engine_lock(lock_file: Path) -> tuple[str, int | None]:
+    """
+    S7-6 unified lock inspector aligned with ops/supervisor.py:
+      - Probes OS-level flock (`_probe_lock_held`) first.
+      - Parses both canonical JSON (`{"pid": ..., "owner_pid": ..., "state": "locked"}`) and legacy int PID.
+      - Returns (status, pid): "absent" | "active" | "stale".
+    """
     if not lock_file.exists():
-        return
+        return "absent", None
+
+    from ops.supervisor import _parse_pid_from_text, _probe_lock_held
+
     try:
-        data = json.loads(lock_file.read_text(encoding="utf-8"))
-        pid = int(data.get("pid", 0))
-    except Exception as exc:
-        raise BackupIntegrityError(
-            f"Found unreadable engine PID lock {lock_file}; stop the engine and clear lock before restore."
-        ) from exc
-    if pid > 0 and psutil.pid_exists(pid):
+        raw = lock_file.read_text(encoding="utf-8")
+    except Exception:
+        return "stale", None
+
+    pid = _parse_pid_from_text(raw)
+    if _probe_lock_held(lock_file):
+        return "active", pid
+    if pid is not None and pid > 0 and psutil.pid_exists(pid):
         try:
             proc = psutil.Process(pid)
             if proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE:
-                raise BackupIntegrityError(
-                    f"Cannot restore while trading engine is running (active PID {pid} in {lock_file})."
-                )
+                return "active", pid
         except psutil.NoSuchProcess:
-            return
+            pass
+    return "stale", pid
+
+
+def _assert_no_running_engine(target_root: Path) -> None:
+    """
+    S7-6: Refuse to overwrite live SQLite state while engine lock is active,
+    AND explicitly report stale locks via StaleEngineLockError without auto-deleting!
+    """
+    lock_file = target_root / "storage/logs/engine.pid.lock"
+    status, pid = _inspect_engine_lock(lock_file)
+    if status == "absent":
+        return
+    if status == "active":
+        raise BackupIntegrityError(
+            f"Cannot restore while trading engine is running (active PID {pid} / flock held on {lock_file})."
+        )
+    raise StaleEngineLockError(
+        f"Stale engine PID lock detected at {lock_file} (dead/unheld pid={pid}); "
+        f"refusing automatic deletion. After verifying no engine is running, operator must explicitly "
+        f"run clear_stale_engine_lock(target, approve_clear=True) or pass --clear-stale-lock."
+    )
+
+
+def clear_stale_engine_lock(target_root: Path | str, *, approve_clear: bool = False) -> bool:
+    """
+    S7-6 Operator-approved safe stale lock cleanup:
+      - Requires explicit `approve_clear=True` (never auto-runs silently).
+      - Refuses if OS flock is held or recorded PID is still alive.
+      - Returns True if a stale lock was removed, False if no lock existed.
+    """
+    if not approve_clear:
+        raise BackupIntegrityError(
+            "Refusing to clear stale engine lock without explicit operator approval (approve_clear=True)."
+        )
+    lock_file = Path(target_root).resolve() / "storage/logs/engine.pid.lock"
+    status, pid = _inspect_engine_lock(lock_file)
+    if status == "absent":
+        return False
+    if status == "active":
+        raise BackupIntegrityError(
+            f"Cannot clear lock {lock_file}: trading engine is actively running (pid={pid})."
+        )
+    lock_file.unlink(missing_ok=True)
+    return True
 
 
 def _git_info(project_root: Path) -> tuple[str, str]:
@@ -292,12 +349,13 @@ def restore_backup(
     *,
     confirm_overwrite: bool = False,
     hmac_key: str | None = None,
+    expected_manifest_sha256: str | None = None,
 ) -> RestoreResult:
     """
     Extract archive into target_dir with:
-      1. Active engine PID lock check (refuses restore while engine is running).
-      2. Strict path allowlist (blocks overwriting repo Python code / .env / .git / symlinks).
-      3. Full SHA-256 + optional HMAC verification BEFORE touching target_dir.
+      1. Unified active/stale engine lock check (refuses active engine AND raises StaleEngineLockError on stale lock without auto-delete).
+      2. Strict path allowlist (blocks overwriting repo Python code / .env / .git / symlinks / unlisted files).
+      3. Full SHA-256 + external trust anchor (HMAC or expected_manifest_sha256 REQUIRED before restoring/overwriting protected risk files).
       4. Overwrite confirmation guard when target_dir already contains storage/state.db.
     """
     archive = Path(archive_path)
@@ -314,32 +372,49 @@ def restore_backup(
 
     with tempfile.TemporaryDirectory(prefix="nautilus-restore-") as tmp_str:
         tmp_dir = Path(tmp_str)
+        extracted_members: set[str] = set()
         with tarfile.open(archive, mode="r:gz") as tf:
             for member in tf.getmembers():
                 if member.issym() or member.islnk():
                     raise BackupIntegrityError(f"Symlink/hardlink rejected in archive: {member.name!r}")
                 if not member.isfile():
                     continue
-                if member.name != "manifest.json" and not is_allowed_restore_path(member.name):
+                norm_name = Path(member.name).as_posix().lstrip("./")
+                if norm_name != "manifest.json" and not is_allowed_restore_path(norm_name):
                     raise BackupIntegrityError(
                         f"Disallowed restore path (outside allowlist): {member.name!r}"
                     )
-                out_file = _safe_member_path(tmp_dir, member.name)
+                out_file = _safe_member_path(tmp_dir, norm_name)
                 out_file.parent.mkdir(parents=True, exist_ok=True)
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     continue
                 with extracted, out_file.open("wb") as fh:
                     shutil.copyfileobj(extracted, fh)
+                if norm_name != "manifest.json":
+                    extracted_members.add(norm_name)
 
         manifest_file = tmp_dir / "manifest.json"
         if not manifest_file.exists():
             raise BackupIntegrityError("Backup archive is missing manifest.json")
-        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        manifest_bytes = manifest_file.read_bytes()
+        actual_manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         files_map: dict[str, str] = manifest.get("files") or {}
         git_commit = str(manifest.get("git_commit", "unknown"))
 
+        # Verify external manifest SHA-256 trust anchor if provided
+        manifest_hash_verified = False
+        if expected_manifest_sha256 is not None:
+            exp_norm = str(expected_manifest_sha256).strip().lower()
+            if not hmac.compare_digest(actual_manifest_sha256, exp_norm):
+                raise BackupIntegrityError(
+                    f"Manifest SHA-256 mismatch: expected={exp_norm}, actual={actual_manifest_sha256}"
+                )
+            manifest_hash_verified = True
+
         # Verify HMAC if key provided or archive carries an HMAC signature
+        hmac_verified = False
         stored_hmac = manifest.get("manifest_hmac_sha256")
         if hmac_key is not None or stored_hmac is not None:
             if not hmac_key or not stored_hmac:
@@ -347,6 +422,25 @@ def restore_backup(
             expected_hmac = _manifest_hmac(files_map, git_commit, hmac_key)
             if not hmac.compare_digest(str(stored_hmac), expected_hmac):
                 raise BackupIntegrityError("Manifest HMAC-SHA256 verification failed")
+            hmac_verified = True
+
+        # Reject any smuggled unmanifested file in archive
+        unlisted = extracted_members - set(files_map.keys())
+        if unlisted:
+            raise BackupIntegrityError(f"Archive contains unlisted files not in manifest: {sorted(unlisted)}")
+
+        # S7-6: Protected risk files (e.g. config/risk_limits.yaml) or overwriting existing config/*
+        # MUST be authenticated by HMAC signature OR external expected_manifest_sha256!
+        touches_risk = any(
+            (Path(rel).as_posix().lstrip("./") in PROTECTED_RISK_PATHS)
+            or (Path(rel).as_posix().lstrip("./").startswith("config/") and (dest / rel).exists())
+            for rel in files_map
+        )
+        if touches_risk and not (hmac_verified or manifest_hash_verified):
+            raise BackupIntegrityError(
+                "Refusing to restore/overwrite protected risk/config file from unsigned archive: "
+                "provide a valid hmac_key or expected_manifest_sha256 trust anchor."
+            )
 
         # Verify every single file allowlist + checksum BEFORE touching target_dir
         for rel_path, expected_sha in files_map.items():
@@ -392,6 +486,16 @@ def main() -> None:
     p_res.add_argument("--target", default=".", help="Target project root directory")
     p_res.add_argument("--confirm-restore", action="store_true", help="Required confirmation flag to execute restore")
     p_res.add_argument("--hmac-env", default=None, help="Optional env var name holding backup HMAC signing key")
+    p_res.add_argument(
+        "--expected-manifest-sha256",
+        default=None,
+        help="External manifest SHA-256 digest required for unsigned archives touching risk/config files",
+    )
+    p_res.add_argument(
+        "--clear-stale-lock",
+        action="store_true",
+        help="Explicit operator approval to clear a verified stale (non-running) engine.pid.lock before restore",
+    )
 
     args = parser.parse_args()
     hmac_key = os.environ.get(args.hmac_env) if getattr(args, "hmac_env", None) else None
@@ -415,11 +519,14 @@ def main() -> None:
     elif args.command == "restore":
         if not args.confirm_restore:
             raise SystemExit("Refusing restore without explicit --confirm-restore flag.")
+        if args.clear_stale_lock:
+            clear_stale_engine_lock(args.target, approve_clear=True)
         res = restore_backup(
             archive_path=args.archive,
             target_dir=args.target,
             confirm_overwrite=True,
             hmac_key=hmac_key,
+            expected_manifest_sha256=args.expected_manifest_sha256,
         )
         print(
             json.dumps(

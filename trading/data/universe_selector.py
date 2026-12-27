@@ -300,6 +300,116 @@ def save_universe_snapshot(result: UniverseSelectionResult, output_path: Path | 
     return path
 
 
+DEFAULT_UNIVERSE_MAX_AGE_HOURS = 26.0
+
+
+class StaleUniverseError(RuntimeError):
+    """Raised fail-closed when universe cache is missing, malformed, or exceeds freshness ceiling."""
+
+
+@dataclass(frozen=True)
+class UniverseLoadOutcome:
+    symbols: list[str]
+    benchmark_symbols: list[str]
+    status: str  # "fresh_cache" | "live_refreshed" | "explicit" | "degraded_benchmark_only"
+    age_hours: float | None = None
+    generated_at_utc: str | None = None
+    reason: str = ""
+
+
+def load_universe_for_consumer(
+    *,
+    cache_file: Path | str = "storage/universe.json",
+    max_age_hours: float = DEFAULT_UNIVERSE_MAX_AGE_HOURS,
+    now_utc: datetime | None = None,
+    allow_degraded_recorder: bool = False,
+    on_alert: Any | None = None,
+) -> UniverseLoadOutcome:
+    """
+    S7-4 Fail-Closed Universe Consumer Loader:
+      - Enforces freshness cap (`max_age_hours`, default 26h) on cached universe snapshots.
+      - Stale or malformed cache ALWAYS fires `on_alert` and raises `StaleUniverseError`.
+      - Missing cache NEVER falls back to hardcoded 3-coin lists:
+          * Trading consumers (`allow_degraded_recorder=False`) halt fail-closed (`StaleUniverseError`).
+          * Recorder consumers (`allow_degraded_recorder=True`) emit an explicit alert and return
+            `status="degraded_benchmark_only"` (`symbols=[]`, `benchmark_symbols=["BTCUSDT"]`).
+    """
+    if not math.isfinite(max_age_hours) or max_age_hours <= 0.0:
+        raise ValueError(f"max_age_hours must be finite > 0, got {max_age_hours}")
+
+    ref_now = now_utc or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+
+    cache = Path(cache_file)
+    if not cache.exists():
+        msg = f"Universe cache missing at {cache}; refusing silent hardcoded altcoin fallback."
+        if on_alert is not None:
+            on_alert(msg)
+        if allow_degraded_recorder:
+            return UniverseLoadOutcome(
+                symbols=[],
+                benchmark_symbols=["BTCUSDT"],
+                status="degraded_benchmark_only",
+                age_hours=None,
+                generated_at_utc=None,
+                reason=msg,
+            )
+        raise StaleUniverseError(msg)
+
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("universe cache JSON root must be an object")
+        gen_raw = str(data.get("generated_at_utc") or "").strip()
+        if not gen_raw:
+            raise ValueError("universe cache missing generated_at_utc")
+        gen_dt = datetime.fromisoformat(gen_raw)
+        if gen_dt.tzinfo is None:
+            gen_dt = gen_dt.replace(tzinfo=timezone.utc)
+        selected = [str(s).upper().strip() for s in data.get("selected_symbols", []) if str(s).strip()]
+        bench = [str(s).upper().strip() for s in data.get("benchmark_symbols", ["BTCUSDT"]) if str(s).strip()] or ["BTCUSDT"]
+    except Exception as exc:
+        msg = f"Malformed universe cache {cache}: {exc}"
+        if on_alert is not None:
+            on_alert(msg)
+        raise StaleUniverseError(msg) from exc
+
+    age_hours = (ref_now - gen_dt).total_seconds() / 3600.0
+    if age_hours < -0.25 or age_hours > max_age_hours:
+        msg = (
+            f"Stale or future universe cache {cache}: generated_at_utc={gen_raw}, "
+            f"age_hours={age_hours:.2f}h (limit={max_age_hours:.2f}h)"
+        )
+        if on_alert is not None:
+            on_alert(msg)
+        raise StaleUniverseError(msg)
+
+    if not selected:
+        msg = f"Universe cache {cache} contains zero selected_symbols."
+        if on_alert is not None:
+            on_alert(msg)
+        if allow_degraded_recorder:
+            return UniverseLoadOutcome(
+                symbols=[],
+                benchmark_symbols=bench,
+                status="degraded_benchmark_only",
+                age_hours=age_hours,
+                generated_at_utc=gen_raw,
+                reason=msg,
+            )
+        raise StaleUniverseError(msg)
+
+    return UniverseLoadOutcome(
+        symbols=selected,
+        benchmark_symbols=bench,
+        status="fresh_cache",
+        age_hours=age_hours,
+        generated_at_utc=gen_raw,
+        reason="ok",
+    )
+
+
 async def refresh_universe_file(
     config: UniverseConfig,
     output_path: Path | str = "storage/universe.json",
@@ -318,4 +428,5 @@ async def refresh_universe_file(
     )
     save_universe_snapshot(result, output_path)
     return result
+
 

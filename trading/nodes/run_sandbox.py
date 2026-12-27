@@ -1065,7 +1065,12 @@ async def run_shadow_paper_daemon(
     if symbols:
         target_syms, bench_syms = [s.upper() for s in symbols], ["BTCUSDT"]
     else:
-        target_syms, bench_syms = _load_symbols_for_cli(None, settings_path)
+        target_syms, bench_syms = _load_symbols_for_cli(
+            None,
+            settings_path,
+            allow_degraded_recorder=False,
+            on_alert=lambda msg: _send_alert_sync("🔴 選幣快取失效/過期：拒絕啟動交易", msg),
+        )
 
     def _schedule_emergency(coro: Any) -> None:
         try:
@@ -1138,12 +1143,18 @@ async def run_shadow_paper_daemon(
         parquet_flush_interval_sec=float(b_cfg["parquet_flush_interval_sec"]),
         data_retention_days=int(b_cfg["data_retention_days"]),
     )
+    gap_log = Path(paths["logs_dir"]) / "ws_gaps.jsonl"
     recorder = LiveMarketRecorder(
         symbols=target_syms,
         catalog_dir=Path(paths["catalog_dir"]) / "sandbox_ws",
         config=rec_cfg,
         benchmark_symbols=bench_syms,
         on_event_hook=ws_handler.handle_event,
+        on_gap=lambda g: _send_alert_sync(
+            f"⚠️ WS 錄盤缺口/異常（{g.get('endpoint', '?')}）",
+            str(g.get("reason", "")),
+        ),
+        gap_log_path=gap_log,
     )
 
     stop_event = asyncio.Event()

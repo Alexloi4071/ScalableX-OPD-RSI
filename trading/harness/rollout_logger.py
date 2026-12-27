@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -29,6 +30,25 @@ from trading.harness.kelly_guard import ACCOUNT_STATE_TABLE_SQL, CST
 
 
 VALID_EXIT_REASONS = frozenset({"TAKE_PROFIT", "HARD_STOP", "TTL_FLATTEN", "KILL_SWITCH"})
+BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"  # Every rollout belongs to the UTC 6h bucket of its exit_ts_utc (consistent with rsi_core/judge.py)
+ALLOWED_ROLLOUT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_MAKER_REBATE_RATE_PER_SIDE = 0.0002  # 2 bps per side -> max round-trip rebate = 4 bps (0.04% of notional)
+MAX_OVERRIDE_FUNDING_NOTIONAL_FRACTION = 0.05  # Max |override_funding_usdt| <= 5% of notional_usdt
+
+
+def validate_rollout_id(rollout_id: str) -> str:
+    """S7-3: Strict allowlist sanitizing rollout_id to block path traversal (.., /, \\, spaces, control chars)."""
+    rid = str(rollout_id or "")
+    if not rid or rid != rid.strip():
+        raise ValueError(f"Invalid rollout_id {rollout_id!r}: must be non-empty without surrounding whitespace")
+    if ".." in rid or "/" in rid or "\\" in rid or "\x00" in rid:
+        raise ValueError(f"Invalid rollout_id {rollout_id!r}: path traversal characters forbidden")
+    if not ALLOWED_ROLLOUT_ID_RE.fullmatch(rid):
+        raise ValueError(
+            f"Invalid rollout_id {rollout_id!r}: must match allowlist {ALLOWED_ROLLOUT_ID_RE.pattern}"
+        )
+    return rid
+
 
 POSITIONS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS positions (
@@ -56,7 +76,12 @@ CREATE TABLE IF NOT EXISTS rollouts (
     trade_date_cst TEXT NOT NULL,
     trade_date_utc TEXT NOT NULL,
     bucket_window_id TEXT NOT NULL,
+    bucket_attribution_rule TEXT NOT NULL DEFAULT 'exit_ts_utc',
     symbol TEXT NOT NULL,
+    side TEXT NOT NULL DEFAULT 'BUY',
+    entry_price REAL,
+    exit_price REAL,
+    qty REAL,
     entry_ts_utc TEXT NOT NULL,
     exit_ts_utc TEXT NOT NULL,
     exit_reason TEXT NOT NULL,
@@ -65,6 +90,7 @@ CREATE TABLE IF NOT EXISTS rollouts (
     fee_usdt REAL NOT NULL,
     funding_usdt REAL NOT NULL,
     funding_interval_hours INTEGER NOT NULL DEFAULT 8,
+    funding_source TEXT NOT NULL DEFAULT '',
     net_pnl_usdt REAL NOT NULL,
     return_pct REAL,
     r_multiple REAL NOT NULL,
@@ -89,16 +115,25 @@ CREATE TABLE IF NOT EXISTS reconcile_logs (
 
 def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
-    if "notional_usdt" not in cols:
-        conn.execute("ALTER TABLE rollouts ADD COLUMN notional_usdt REAL")
-    if "return_pct" not in cols:
-        conn.execute("ALTER TABLE rollouts ADD COLUMN return_pct REAL")
-    if "review_attempts" not in cols:
-        conn.execute("ALTER TABLE rollouts ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0")
-    if "last_review_attempt_utc" not in cols:
-        conn.execute("ALTER TABLE rollouts ADD COLUMN last_review_attempt_utc TEXT")
-    if "risk_limits_hash" not in cols:
-        conn.execute("ALTER TABLE rollouts ADD COLUMN risk_limits_hash TEXT NOT NULL DEFAULT ''")
+    migrations = [
+        ("notional_usdt", "ALTER TABLE rollouts ADD COLUMN notional_usdt REAL"),
+        ("return_pct", "ALTER TABLE rollouts ADD COLUMN return_pct REAL"),
+        ("review_attempts", "ALTER TABLE rollouts ADD COLUMN review_attempts INTEGER NOT NULL DEFAULT 0"),
+        ("last_review_attempt_utc", "ALTER TABLE rollouts ADD COLUMN last_review_attempt_utc TEXT"),
+        ("risk_limits_hash", "ALTER TABLE rollouts ADD COLUMN risk_limits_hash TEXT NOT NULL DEFAULT ''"),
+        ("side", "ALTER TABLE rollouts ADD COLUMN side TEXT NOT NULL DEFAULT 'BUY'"),
+        ("entry_price", "ALTER TABLE rollouts ADD COLUMN entry_price REAL"),
+        ("exit_price", "ALTER TABLE rollouts ADD COLUMN exit_price REAL"),
+        ("qty", "ALTER TABLE rollouts ADD COLUMN qty REAL"),
+        ("funding_source", "ALTER TABLE rollouts ADD COLUMN funding_source TEXT NOT NULL DEFAULT ''"),
+        (
+            "bucket_attribution_rule",
+            "ALTER TABLE rollouts ADD COLUMN bucket_attribution_rule TEXT NOT NULL DEFAULT 'exit_ts_utc'",
+        ),
+    ]
+    for col, ddl in migrations:
+        if col not in cols:
+            conn.execute(ddl)
 
 
 def init_state_db(db_path: Path | str) -> Path:
@@ -120,7 +155,7 @@ def init_state_db(db_path: Path | str) -> Path:
 
 def compute_bucket_window_id(ts_utc: datetime, bucket_hours: int = 6) -> str:
     """
-    Compute non-overlapping UTC portfolio time-bucket ID.
+    Compute non-overlapping UTC portfolio time-bucket ID (attributed by exit_ts_utc per BUCKET_ATTRIBUTION_RULE).
     Default bucket_hours=6 -> UTC 00/06/12/18 => YYYY-MM-DD_B0..B3 (4 buckets/day).
     """
     if bucket_hours <= 0 or 24 % bucket_hours != 0:
@@ -158,6 +193,9 @@ class RolloutRecord:
     harness_hash: str
     memory_hash: str
     risk_limits_hash: str = ""
+    side: str = "BUY"
+    funding_source: str = ""
+    bucket_attribution_rule: str = BUCKET_ATTRIBUTION_RULE
     funding_events: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -173,6 +211,7 @@ class RolloutLogger:
         loss_unit_r_usdt: float = 0.50,
         bad_rollout_threshold_r: float = 1.0,
         bucket_hours: int = 6,
+        max_maker_rebate_rate: float = MAX_MAKER_REBATE_RATE_PER_SIDE,
     ) -> None:
         self.db_path = init_state_db(db_path)
         self.rollouts_dir = Path(rollouts_dir)
@@ -181,6 +220,7 @@ class RolloutLogger:
         self.loss_unit_r_usdt = float(loss_unit_r_usdt)
         self.bad_rollout_threshold_r = float(bad_rollout_threshold_r)
         self.bucket_hours = int(bucket_hours)
+        self.max_maker_rebate_rate = float(max_maker_rebate_rate)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -208,13 +248,15 @@ class RolloutLogger:
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
+        fallback_funding_source: str | None = None,
         override_funding_usdt: float | None = None,
+        override_funding_source: str | None = None,
+        require_settlement_mark_price: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> RolloutRecord:
         import math
 
-        if not rollout_id or not rollout_id.strip():
-            raise ValueError("rollout_id must be non-empty")
+        rollout_id = validate_rollout_id(rollout_id)
         if exit_reason not in VALID_EXIT_REASONS:
             raise ValueError(f"Invalid exit_reason {exit_reason!r}; allowed={sorted(VALID_EXIT_REASONS)}")
         if not (
@@ -243,6 +285,14 @@ class RolloutLogger:
 
         sym = symbol.upper().strip()
         notional_usdt = entry_price * qty
+        # S7-3: Lower bound on negative fee_usdt (Maker rebate cap) to block fake PnL injection
+        max_round_trip_rebate_usdt = 2.0 * self.max_maker_rebate_rate * notional_usdt
+        if fee_usdt < -max_round_trip_rebate_usdt - 1e-9:
+            raise ValueError(
+                f"Negative fee_usdt ({fee_usdt:.6f}) exceeds maximum Maker rebate cap "
+                f"(-{max_round_trip_rebate_usdt:.6f} USDT = 2x {self.max_maker_rebate_rate:.4%} of notional)"
+            )
+
         side_norm = side.upper().strip()
         if side_norm in ("BUY", "LONG"):
             gross_pnl_usdt = (exit_price - entry_price) * qty
@@ -251,10 +301,28 @@ class RolloutLogger:
         else:
             raise ValueError(f"Unsupported side {side!r}")
 
-        interval_hours = self.funding_tracker.get_interval_hours(sym)
+        sched = self.funding_tracker.get_schedule(sym)
+        interval_hours = sched.funding_interval_hours
+        meta_out = dict(metadata or {})
+        meta_out.setdefault("bucket_attribution_rule", BUCKET_ATTRIBUTION_RULE)
+        meta_out.setdefault("funding_interval_source", sched.interval_source)
+
         if override_funding_usdt is not None:
+            ovr_src = str(override_funding_source or "").strip()
+            if not ovr_src:
+                raise ValueError(
+                    "override_funding_usdt requires a non-empty override_funding_source for audit traceability"
+                )
+            max_override_abs = MAX_OVERRIDE_FUNDING_NOTIONAL_FRACTION * notional_usdt
+            if abs(float(override_funding_usdt)) > max_override_abs + 1e-9:
+                raise ValueError(
+                    f"override_funding_usdt ({override_funding_usdt:.6f}) exceeds allowed range "
+                    f"[{-max_override_abs:.6f}, +{max_override_abs:.6f}] (5% of notional)"
+                )
             funding_usdt = float(override_funding_usdt)
             funding_events: list[dict[str, Any]] = []
+            funding_source = ovr_src
+            meta_out["funding_override_source"] = ovr_src
         else:
             entry_ms = int(entry_ts_utc.timestamp() * 1000)
             exit_ms = int(exit_ts_utc.timestamp() * 1000)
@@ -266,11 +334,22 @@ class RolloutLogger:
                 exit_ts_ms=exit_ms,
                 rates_by_ts_ms=funding_rates_by_ts_ms,
                 fallback_rate=fallback_funding_rate,
+                fallback_rate_source=fallback_funding_source,
                 qty=qty,
                 mark_prices_by_ts_ms=mark_prices_by_ts_ms,
+                require_settlement_mark_price=require_settlement_mark_price,
             )
+            if funding_events:
+                sources = sorted({str(ev.get("rate_source", "unknown")) for ev in funding_events})
+                funding_source = ",".join(sources)
+                if any(bool(ev.get("is_estimated")) for ev in funding_events):
+                    meta_out["funding_mark_price_status"] = "unknown_estimated_from_entry_notional"
+                else:
+                    meta_out["funding_mark_price_status"] = "observed"
+            else:
+                funding_source = "no_settlement_crossed"
 
-        # Signed fee_usdt: positive = fee paid; negative = Maker rebate credited (NEVER abs(fee)!)
+        # Signed fee_usdt: positive = fee paid; negative = Maker rebate credited (bounded above; NEVER abs(fee)!)
         net_pnl_usdt = gross_pnl_usdt - fee_usdt + funding_usdt
         r_multiple = net_pnl_usdt / self.loss_unit_r_usdt if self.loss_unit_r_usdt > 0 else 0.0
         bad_threshold_usdt = -(self.loss_unit_r_usdt * self.bad_rollout_threshold_r)
@@ -305,14 +384,19 @@ class RolloutLogger:
             harness_hash=harness_hash,
             memory_hash=memory_hash,
             risk_limits_hash=resolved_rlh,
+            side=side_norm,
+            funding_source=funding_source,
+            bucket_attribution_rule=BUCKET_ATTRIBUTION_RULE,
             funding_events=funding_events,
-            metadata=dict(metadata or {}),
+            metadata=meta_out,
         )
 
         # Stage JSON temp file BEFORE DB insert, then append-only INSERT into SQLite, then atomic rename
-        day_dir = self.rollouts_dir / record.trade_date_cst
+        day_dir = (self.rollouts_dir / record.trade_date_cst).resolve()
         day_dir.mkdir(parents=True, exist_ok=True)
-        final_json = day_dir / f"{record.rollout_id}.json"
+        final_json = (day_dir / f"{record.rollout_id}.json").resolve()
+        if day_dir not in final_json.parents:
+            raise ValueError(f"rollout_id path traversal blocked: {record.rollout_id!r}")
         tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
         with open(tmp_json, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(asdict(record), indent=2, ensure_ascii=False))
@@ -326,18 +410,24 @@ class RolloutLogger:
                 conn.execute(
                     """
                     INSERT INTO rollouts (
-                        rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, symbol,
+                        rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, bucket_attribution_rule,
+                        symbol, side, entry_price, exit_price, qty,
                         entry_ts_utc, exit_ts_utc, exit_reason, notional_usdt, gross_pnl_usdt, fee_usdt,
-                        funding_usdt, funding_interval_hours, net_pnl_usdt, return_pct, r_multiple,
+                        funding_usdt, funding_interval_hours, funding_source, net_pnl_usdt, return_pct, r_multiple,
                         bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.rollout_id,
                         record.trade_date_cst,
                         record.trade_date_utc,
                         record.bucket_window_id,
+                        record.bucket_attribution_rule,
                         record.symbol,
+                        record.side,
+                        record.entry_price,
+                        record.exit_price,
+                        record.qty,
                         record.entry_ts_utc,
                         record.exit_ts_utc,
                         record.exit_reason,
@@ -346,6 +436,7 @@ class RolloutLogger:
                         record.fee_usdt,
                         record.funding_usdt,
                         record.funding_interval_hours,
+                        record.funding_source,
                         record.net_pnl_usdt,
                         return_pct,
                         record.r_multiple,
@@ -371,7 +462,8 @@ class RolloutLogger:
         return record
 
     def get_rollout(self, rollout_id: str) -> RolloutRecord | None:
-        """Load an already-persisted RolloutRecord from SQLite (or JSON sidecar for extra fields)."""
+        """Load a complete RolloutRecord from SQLite (full DB reconstruction even without JSON sidecar)."""
+        rollout_id = validate_rollout_id(rollout_id)
         with self._connect() as conn:
             _ensure_rollout_columns(conn)
             conn.row_factory = sqlite3.Row
@@ -388,9 +480,9 @@ class RolloutLogger:
             except Exception:
                 sidecar = {}
         notional = float(row["notional_usdt"] or 0.0)
-        entry_px = float(sidecar.get("entry_price") or 0.0)
-        exit_px = float(sidecar.get("exit_price") or 0.0)
-        qty = float(sidecar.get("qty") or 0.0)
+        entry_px = float(row["entry_price"] if row["entry_price"] is not None else (sidecar.get("entry_price") or 0.0))
+        exit_px = float(row["exit_price"] if row["exit_price"] is not None else (sidecar.get("exit_price") or 0.0))
+        qty = float(row["qty"] if row["qty"] is not None else (sidecar.get("qty") or 0.0))
         return RolloutRecord(
             rollout_id=str(row["rollout_id"]),
             trade_date_cst=str(row["trade_date_cst"]),
@@ -416,15 +508,21 @@ class RolloutLogger:
             harness_hash=str(row["harness_hash"]),
             memory_hash=str(row["memory_hash"]),
             risk_limits_hash=str(row["risk_limits_hash"] or ""),
+            side=str(row["side"] or "BUY"),
+            funding_source=str(row["funding_source"] or ""),
+            bucket_attribution_rule=str(row["bucket_attribution_rule"] or BUCKET_ATTRIBUTION_RULE),
             funding_events=list(sidecar.get("funding_events") or []),
             metadata=dict(sidecar.get("metadata") or {}),
         )
 
     def ensure_rollout_json(self, record: RolloutRecord) -> Path:
         """Materialize final rollout JSON atomically if a crash occurred between DB commit and os.replace."""
-        day_dir = self.rollouts_dir / record.trade_date_cst
+        validate_rollout_id(record.rollout_id)
+        day_dir = (self.rollouts_dir / record.trade_date_cst).resolve()
         day_dir.mkdir(parents=True, exist_ok=True)
-        final_json = day_dir / f"{record.rollout_id}.json"
+        final_json = (day_dir / f"{record.rollout_id}.json").resolve()
+        if day_dir not in final_json.parents:
+            raise ValueError(f"rollout_id path traversal blocked: {record.rollout_id!r}")
         tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
         if not final_json.exists():
             if tmp_json.exists():
@@ -459,7 +557,10 @@ class RolloutLogger:
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
+        fallback_funding_source: str | None = None,
         override_funding_usdt: float | None = None,
+        override_funding_source: str | None = None,
+        require_settlement_mark_price: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> tuple[RolloutRecord, bool]:
         """
@@ -469,6 +570,7 @@ class RolloutLogger:
             or before FSM CLOSING->CLOSED), loads the canonical DB record, guarantees final JSON exists
             on disk without modifying DB, and returns (canonical_record, True).
         """
+        rollout_id = validate_rollout_id(rollout_id)
         existing = self.get_rollout(rollout_id)
         if existing is not None:
             # Fill in price/qty for sidecar reconstruction if JSON was lost before os.replace
@@ -501,7 +603,10 @@ class RolloutLogger:
                 funding_rates_by_ts_ms=funding_rates_by_ts_ms,
                 mark_prices_by_ts_ms=mark_prices_by_ts_ms,
                 fallback_funding_rate=fallback_funding_rate,
+                fallback_funding_source=fallback_funding_source,
                 override_funding_usdt=override_funding_usdt,
+                override_funding_source=override_funding_source,
+                require_settlement_mark_price=require_settlement_mark_price,
                 metadata=metadata,
             )
             return rec, False

@@ -142,6 +142,7 @@ def test_bad_rollout_closed_loop_model_and_uncertain_into_0753_dual_report(tmp_p
         harness_hash="h_abc",
         memory_hash="m_000",
         override_funding_usdt=0.0,
+        override_funding_source="test_fixture",
         metadata={"liquidation_ts_utc": t0.isoformat(), "bid_depth_atr": 3.0, "slippage_pct": 0.0007},
     )
     # 2. Bad rollout #2 -> uncertain cause (must NOT mutate memory/distill, MUST show in 07:53 report)
@@ -160,6 +161,7 @@ def test_bad_rollout_closed_loop_model_and_uncertain_into_0753_dual_report(tmp_p
         harness_hash="h_abc",
         memory_hash="m_000",
         override_funding_usdt=-0.01,
+        override_funding_source="test_fixture",
     )
 
     mock_responses = iter(

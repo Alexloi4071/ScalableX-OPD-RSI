@@ -42,6 +42,8 @@ DEFAULT_MAX_REGRESSION = 0.01
 DEFAULT_CONCENTRATION_WARN_SHARE = 0.60
 # S3-1: Minimum fraction of pre-locked time buckets that MUST contain >= 1 candidate rollout.
 DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
+# S7-3: Canonical bucket attribution rule aligned with trading/harness/rollout_logger.py (exit_ts_utc UTC 6h window).
+BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"
 
 REQUIRED_GATE_NAMES: tuple[str, ...] = (
     "selector_passed",

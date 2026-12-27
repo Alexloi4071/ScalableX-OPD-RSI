@@ -41,6 +41,9 @@ class ReplayDiffCheck:
         return all(abs(c - b) <= tol for b, c in zip(self.incumbent_pnls, self.candidate_pnls))
 
 
+import math
+
+
 @dataclass(frozen=True)
 class WhipReport:
     date_cst: str
@@ -53,6 +56,8 @@ class WhipReport:
     equity_drift_usdt: float | None
     equity_drift_alert: bool
     zero_diff_anomalies: list[str] = field(default_factory=list)
+    missing_pnl_rollouts: list[str] = field(default_factory=list)
+    equity_missing_alert: bool = False
 
     @property
     def has_alerts(self) -> bool:
@@ -61,14 +66,22 @@ class WhipReport:
             or self.stale
             or self.unreviewed_bad
             or self.equity_drift_alert
+            or self.equity_missing_alert
+            or self.missing_pnl_rollouts
             or self.zero_diff_anomalies
         )
 
 
-def _rollout_pnl(row: Mapping[str, Any]) -> float:
-    if "net_pnl_usdt" in row:
-        return float(row["net_pnl_usdt"])
-    return float(row.get("pnl", 0.0))
+def _rollout_pnl_optional(row: Mapping[str, Any]) -> float | None:
+    """S7-5: Return finite float PnL or None when missing/invalid (NEVER silently fallback to 0.0!)."""
+    raw = row.get("net_pnl_usdt") if "net_pnl_usdt" in row else row.get("pnl")
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
 
 
 def _rollout_id(row: Mapping[str, Any]) -> str:
@@ -89,7 +102,8 @@ def write_memo(
     stale_days: int = 3,
 ) -> WhipReport:
     """
-    Run all 5 deterministic whip checks and write rsi_core/memos/YYYY-MM-DD.md.
+    Run all 5 deterministic whip checks (plus S7-5 missing-PnL / missing-equity fail-closed alerts)
+    and write rsi_core/memos/YYYY-MM-DD.md.
     """
     date_cst = today or dt.datetime.now(CST).date().isoformat()
     out = Path(out_dir)
@@ -101,20 +115,35 @@ def write_memo(
     # 2. Stale (>= 3 days without progress)
     stale_rows = registry.stale(days=stale_days, today=date_cst)
 
-    # 3. Unreviewed Bad rollouts (net_pnl < -loss_unit and reviewed == 0)
-    unreviewed_bad = [
-        dict(x)
-        for x in rollouts
-        if (_rollout_pnl(x) < -loss_unit - 1e-12 or str(x.get("bucket", "")).lower() == "bad")
-        and int(x.get("reviewed", 0)) == 0
-    ]
+    # 3. Unreviewed Bad rollouts & missing-PnL detection (NEVER silently fallback missing PnL to 0.0!)
+    unreviewed_bad: list[dict[str, Any]] = []
+    missing_pnl_rollouts: list[str] = []
+    valid_pnls: list[float] = []
+    for x in rollouts:
+        pnl = _rollout_pnl_optional(x)
+        if pnl is None:
+            missing_pnl_rollouts.append(_rollout_id(x))
+            if int(x.get("reviewed", 0)) == 0 and str(x.get("bucket", "")).lower() == "bad":
+                unreviewed_bad.append(dict(x))
+            continue
+        valid_pnls.append(pnl)
+        if (pnl < -loss_unit - 1e-12 or str(x.get("bucket", "")).lower() == "bad") and int(x.get("reviewed", 0)) == 0:
+            unreviewed_bad.append(dict(x))
 
-    # 4. Equity back-calculation drift check (> $0.05 USDT)
+    # 4. Equity back-calculation drift check (> $0.05 USDT) + missing equity fail-closed alert
     expected_equity: float | None = None
     drift_usdt: float | None = None
     drift_alert = False
-    if initial_equity_usdt is not None and recorded_equity_usdt is not None:
-        total_net_pnl = sum(_rollout_pnl(x) for x in rollouts)
+    equity_missing_alert = False
+    if (
+        initial_equity_usdt is None
+        or recorded_equity_usdt is None
+        or not math.isfinite(float(initial_equity_usdt))
+        or not math.isfinite(float(recorded_equity_usdt))
+    ):
+        equity_missing_alert = True
+    elif not missing_pnl_rollouts:
+        total_net_pnl = sum(valid_pnls)
         expected_equity = round(float(initial_equity_usdt) + total_net_pnl, 6)
         drift_usdt = round(float(recorded_equity_usdt) - expected_equity, 6)
         drift_alert = abs(drift_usdt) > float(equity_drift_tolerance_usdt) + 1e-12
@@ -141,18 +170,25 @@ def write_memo(
     lines.append("")
 
     lines += [f"## 3. 單筆淨虧超 1R（-${loss_unit:.2f} USDT）尚未復盤（Unreviewed Bad Rollouts）"]
-    lines += (
-        [
-            f"- `{_rollout_id(x)}` ({x.get('symbol', '?')}): {_rollout_pnl(x):+.4f} USDT"
-            for x in unreviewed_bad
-        ]
-        or ["- 沒有"]
-    )
+    bad_lines: list[str] = []
+    for x in unreviewed_bad:
+        pnl = _rollout_pnl_optional(x)
+        pnl_str = f"{pnl:+.4f} USDT" if pnl is not None else "MISSING_PNL"
+        bad_lines.append(f"- `{_rollout_id(x)}` ({x.get('symbol', '?')}): {pnl_str}")
+    lines += (bad_lines or ["- 沒有"])
+    if missing_pnl_rollouts:
+        lines.append(
+            f"- **[ALERT] 缺失或非有限 PnL 欄位（拒絕靜默回退 0.0）**：{', '.join(missing_pnl_rollouts)}"
+        )
     lines.append("")
 
     lines += [f"## 4. Rollout 累計 PnL vs 帳戶權益反算核對（容差 ${equity_drift_tolerance_usdt:.2f} USDT）"]
-    if expected_equity is None or recorded_equity_usdt is None or drift_usdt is None:
-        lines.append("- 未提供帳戶權益基準，略過反算")
+    if equity_missing_alert:
+        lines.append("- **[ALERT] 缺少有效帳戶權益基準（initial_equity 或 recorded_equity 缺失／非有限），無法完成反算核對**")
+    elif missing_pnl_rollouts:
+        lines.append("- **[ALERT] 因存在缺失 PnL 之 Rollout，拒絕以 0.0 填補進行反算**")
+    elif expected_equity is None or recorded_equity_usdt is None or drift_usdt is None:
+        lines.append("- **[ALERT] 反算失敗**")
     elif drift_alert:
         lines.append(
             f"- **[ALERT] 帳本漂移超標**：帳本記錄 `${recorded_equity_usdt:.4f}` vs 反算預期 `${expected_equity:.4f}`"
@@ -186,4 +222,6 @@ def write_memo(
         equity_drift_usdt=drift_usdt,
         equity_drift_alert=drift_alert,
         zero_diff_anomalies=zero_diff_anomalies,
+        missing_pnl_rollouts=missing_pnl_rollouts,
+        equity_missing_alert=equity_missing_alert,
     )

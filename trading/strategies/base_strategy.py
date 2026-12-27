@@ -790,6 +790,7 @@ class StrategyExecutionCoordinator:
         exit_reason: str,
         fee_usdt: float,
         fallback_funding_rate: float | None = None,
+        fallback_funding_source: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> tuple[RolloutRecord, bool]:
         """
@@ -850,6 +851,7 @@ class StrategyExecutionCoordinator:
                 memory_hash=pos.memory_hash,
                 risk_limits_hash=self.risk_limits_hash,
                 fallback_funding_rate=fallback_funding_rate,
+                fallback_funding_source=fallback_funding_source,
                 metadata=metadata,
             )
             if hasattr(self.rollout_logger, "log_rollout_idempotent"):
@@ -877,6 +879,7 @@ class StrategyExecutionCoordinator:
         exit_reason: str,
         fee_usdt: float,
         fallback_funding_rate: float | None = None,
+        fallback_funding_source: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> RolloutRecord:
         """Atomic, mutex-serialized, crash-idempotent exit settlement returning canonical RolloutRecord."""
@@ -887,6 +890,7 @@ class StrategyExecutionCoordinator:
             exit_reason=exit_reason,
             fee_usdt=fee_usdt,
             fallback_funding_rate=fallback_funding_rate,
+            fallback_funding_source=fallback_funding_source,
             metadata=metadata,
         )
         return rec

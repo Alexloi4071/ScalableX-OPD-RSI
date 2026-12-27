@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS funding_intervals (
     next_funding_time_ms INTEGER,
     rate_event_ts_ms INTEGER,
     is_override INTEGER NOT NULL DEFAULT 0,
+    interval_source TEXT NOT NULL DEFAULT 'default_8h',
     updated_ts_utc TEXT NOT NULL
 );
 """
@@ -50,7 +51,12 @@ class FundingSchedule:
     next_funding_time_ms: int | None = None
     rate_event_ts_ms: int | None = None
     is_override: bool = False
+    interval_source: str = "default_8h"  # "default_8h" | "funding_info_override" | "funding_info_snapshot_8h"
     updated_ts_utc: str = ""
+
+    @property
+    def is_default_interval(self) -> bool:
+        return self.interval_source == "default_8h"
 
 
 def _validate_interval_hours(interval_hours: int) -> int:
@@ -98,15 +104,23 @@ def calculate_funding_cashflow_usdt(
     *,
     qty: float | None = None,
     mark_prices_by_ts_ms: Mapping[int, float] | None = None,
+    require_settlement_mark_price: bool = False,
+    rate_source: str | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
     """
     Calculate deterministic funding cashflow (USDT) across all crossed settlement timestamps.
 
-    R7 Fail-Closed Guarantees:
+    R7 + S7-1 Fail-Closed Guarantees:
       - If any settlement timestamp is crossed without a valid finite rate in `rates_by_ts_ms`
         and without an explicit finite `funding_rate`, raises `MissingFundingDataError` (never 0.0!).
       - When `qty` and `mark_prices_by_ts_ms[ts_ms]` are provided, uses true Binance USDS-M
-        settlement-time mark notional (`qty * mark_price_at_settlement`).
+        settlement-time mark notional (`qty * mark_price_at_settlement`) with
+        `mark_price_status="observed"`, `is_estimated=False`.
+      - When settlement mark price is missing:
+          * If `require_settlement_mark_price=True`, fails closed with `MissingFundingDataError`.
+          * Otherwise NEVER silently pretends mark price was observed: tags the event with
+            `mark_price_status="unknown_estimated_from_entry_notional"`, `is_estimated=True`,
+            `settlement_mark_price=None`.
     Sign convention:
       - Negative value = trader PAYS funding (e.g., LONG when rate > 0)
       - Positive value = trader RECEIVES funding (e.g., LONG when rate < 0)
@@ -136,20 +150,33 @@ def calculate_funding_cashflow_usdt(
             rate = float(rates_by_ts_ms[ts_ms])
             if not math.isfinite(rate):
                 raise MissingFundingDataError(f"Non-finite funding rate at ts_ms={ts_ms}: {rate}")
+            ev_rate_source = "rates_by_ts_ms"
         elif funding_rate is not None:
             rate = float(funding_rate)
+            ev_rate_source = rate_source or "explicit_funding_rate"
         else:
             raise MissingFundingDataError(
                 f"Missing funding rate for crossed settlement ts_ms={ts_ms} (fail-closed; refusing silent 0.0)"
             )
 
-        if qty is not None and mark_prices_by_ts_ms and ts_ms in mark_prices_by_ts_ms:
+        if qty is not None and mark_prices_by_ts_ms is not None and ts_ms in mark_prices_by_ts_ms:
             mp = float(mark_prices_by_ts_ms[ts_ms])
             if not math.isfinite(mp) or mp <= 0.0:
                 raise MissingFundingDataError(f"Invalid settlement mark price at ts_ms={ts_ms}: {mp}")
             settlement_notional = qty * mp
+            mark_price_status = "observed"
+            settlement_mark_price: float | None = mp
+            is_estimated = False
         else:
+            if require_settlement_mark_price:
+                raise MissingFundingDataError(
+                    f"Missing settlement mark price at ts_ms={ts_ms} "
+                    f"(fail-closed; refusing silent fallback to entry notional)"
+                )
             settlement_notional = notional_usdt
+            mark_price_status = "unknown_estimated_from_entry_notional"
+            settlement_mark_price = None
+            is_estimated = True
 
         cashflow = direction * settlement_notional * rate
         total_cashflow += cashflow
@@ -158,6 +185,10 @@ def calculate_funding_cashflow_usdt(
                 "settlement_ts_ms": ts_ms,
                 "interval_hours": interval_hours,
                 "funding_rate": rate,
+                "rate_source": ev_rate_source,
+                "settlement_mark_price": settlement_mark_price,
+                "mark_price_status": mark_price_status,
+                "is_estimated": is_estimated,
                 "settlement_notional_usdt": settlement_notional,
                 "cashflow_usdt": cashflow,
             }
@@ -185,19 +216,23 @@ class FundingTracker:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(FUNDING_TABLE_SQL)
-            # Lightweight schema migration for existing DBs created before R7
+            # Lightweight schema migration for existing DBs created before R7/S7
             cols = {row[1] for row in conn.execute("PRAGMA table_info(funding_intervals)").fetchall()}
             if "rate_event_ts_ms" not in cols:
                 conn.execute("ALTER TABLE funding_intervals ADD COLUMN rate_event_ts_ms INTEGER")
             if "is_override" not in cols:
                 conn.execute("ALTER TABLE funding_intervals ADD COLUMN is_override INTEGER NOT NULL DEFAULT 0")
+            if "interval_source" not in cols:
+                conn.execute(
+                    "ALTER TABLE funding_intervals ADD COLUMN interval_source TEXT NOT NULL DEFAULT 'default_8h'"
+                )
             conn.commit()
 
     def _load_cache(self) -> None:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT symbol, funding_interval_hours, last_funding_rate, next_funding_time_ms, "
-                "rate_event_ts_ms, is_override, updated_ts_utc FROM funding_intervals"
+                "rate_event_ts_ms, is_override, interval_source, updated_ts_utc FROM funding_intervals"
             ).fetchall()
         self._cache = {
             row[0]: FundingSchedule(
@@ -207,7 +242,8 @@ class FundingTracker:
                 next_funding_time_ms=int(row[3]) if row[3] is not None else None,
                 rate_event_ts_ms=int(row[4]) if row[4] is not None else None,
                 is_override=bool(int(row[5] or 0)),
-                updated_ts_utc=str(row[6]),
+                interval_source=str(row[6] or ("funding_info_override" if int(row[5] or 0) else "default_8h")),
+                updated_ts_utc=str(row[7]),
             )
             for row in rows
         }
@@ -222,7 +258,8 @@ class FundingTracker:
         """
         Ingest /fapi/v1/fundingInfo overrides.
         Note: Binance returns ONLY symbols with adjusted cap/floor/interval;
-        symbols absent from a full snapshot are reset back to DEFAULT_FUNDING_INTERVAL_HOURS (8h).
+        symbols absent from a full snapshot are reset back to DEFAULT_FUNDING_INTERVAL_HOURS (8h)
+        with interval_source='funding_info_snapshot_8h' (distinguished from unverified 'default_8h').
         """
         ts_str = (now_utc or datetime.now(timezone.utc)).isoformat()
         seen_override_syms: set[str] = set()
@@ -245,11 +282,12 @@ class FundingTracker:
                     """
                     INSERT INTO funding_intervals (
                         symbol, funding_interval_hours, last_funding_rate,
-                        next_funding_time_ms, rate_event_ts_ms, is_override, updated_ts_utc
-                    ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                        next_funding_time_ms, rate_event_ts_ms, is_override, interval_source, updated_ts_utc
+                    ) VALUES (?, ?, ?, ?, ?, 1, 'funding_info_override', ?)
                     ON CONFLICT(symbol) DO UPDATE SET
                         funding_interval_hours = excluded.funding_interval_hours,
                         is_override = 1,
+                        interval_source = 'funding_info_override',
                         updated_ts_utc = excluded.updated_ts_utc
                     """,
                     (sym, hrs, rate, next_ts, rate_ev_ts, ts_str),
@@ -261,6 +299,7 @@ class FundingTracker:
                     next_funding_time_ms=next_ts,
                     rate_event_ts_ms=rate_ev_ts,
                     is_override=True,
+                    interval_source="funding_info_override",
                     updated_ts_utc=ts_str,
                 )
                 updated += 1
@@ -271,7 +310,8 @@ class FundingTracker:
                         conn.execute(
                             """
                             UPDATE funding_intervals
-                            SET funding_interval_hours = ?, is_override = 0, updated_ts_utc = ?
+                            SET funding_interval_hours = ?, is_override = 0,
+                                interval_source = 'funding_info_snapshot_8h', updated_ts_utc = ?
                             WHERE symbol = ?
                             """,
                             (DEFAULT_FUNDING_INTERVAL_HOURS, ts_str, sym),
@@ -283,6 +323,7 @@ class FundingTracker:
                             next_funding_time_ms=sched.next_funding_time_ms,
                             rate_event_ts_ms=sched.rate_event_ts_ms,
                             is_override=False,
+                            interval_source="funding_info_snapshot_8h",
                             updated_ts_utc=ts_str,
                         )
             conn.commit()
@@ -319,14 +360,15 @@ class FundingTracker:
         existing = self._cache.get(sym)
         hrs = existing.funding_interval_hours if existing else DEFAULT_FUNDING_INTERVAL_HOURS
         is_ovr = existing.is_override if existing else False
+        interval_source = existing.interval_source if existing else "default_8h"
 
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO funding_intervals (
                     symbol, funding_interval_hours, last_funding_rate,
-                    next_funding_time_ms, rate_event_ts_ms, is_override, updated_ts_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    next_funding_time_ms, rate_event_ts_ms, is_override, interval_source, updated_ts_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol) DO UPDATE SET
                     last_funding_rate = COALESCE(excluded.last_funding_rate, funding_intervals.last_funding_rate),
                     next_funding_time_ms = COALESCE(excluded.next_funding_time_ms, funding_intervals.next_funding_time_ms),
@@ -336,7 +378,7 @@ class FundingTracker:
                     END,
                     updated_ts_utc = excluded.updated_ts_utc
                 """,
-                (sym, hrs, rate, next_ts, ev_ts, 1 if is_ovr else 0, ts_str),
+                (sym, hrs, rate, next_ts, ev_ts, 1 if is_ovr else 0, interval_source, ts_str),
             )
             conn.commit()
 
@@ -347,17 +389,22 @@ class FundingTracker:
             next_funding_time_ms=next_ts if next_ts is not None else (existing.next_funding_time_ms if existing else None),
             rate_event_ts_ms=ev_ts if rate is not None else (existing.rate_event_ts_ms if existing else None),
             is_override=is_ovr,
+            interval_source=interval_source,
             updated_ts_utc=ts_str,
         )
         self._cache[sym] = sched
         return sched
 
     def get_schedule(self, symbol: str) -> FundingSchedule:
-        """Return stored schedule or an explicit default 8h schedule when symbol has no override."""
+        """Return stored schedule or an explicit default 8h schedule (interval_source='default_8h')."""
         sym = symbol.upper().strip()
         if sym in self._cache:
             return self._cache[sym]
-        return FundingSchedule(symbol=sym, funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS)
+        return FundingSchedule(
+            symbol=sym,
+            funding_interval_hours=DEFAULT_FUNDING_INTERVAL_HOURS,
+            interval_source="default_8h",
+        )
 
     def get_interval_hours(self, symbol: str) -> int:
         return self.get_schedule(symbol).funding_interval_hours
@@ -372,31 +419,66 @@ class FundingTracker:
         rates_by_ts_ms: Mapping[int, float] | None = None,
         fallback_rate: float | None = None,
         *,
+        fallback_rate_source: str | None = None,
         qty: float | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
+        require_settlement_mark_price: bool = False,
+        max_rate_age_ms: int | None = None,
     ) -> tuple[float, list[dict[str, Any]]]:
         """
         Compute funding cashflow using the symbol's tracked interval (default 8h) and rate.
-        Fail-closed (raises MissingFundingDataError) if any settlement timestamp is crossed without
-        a valid non-future rate (refuses silent 0.0 fallback and refuses future-rate lookahead backfill).
+
+        S7-1 Fail-Closed Guarantees:
+          - Rejects explicit `fallback_rate` when `fallback_rate_source` is missing/empty.
+          - Rejects missing funding rates on crossed settlements (never silently 0.0).
+          - Rejects future-rate lookahead backfill (`rate_event_ts_ms > settlement_ts + 60s`).
+          - Enforces funding rate freshness (`settlement_ts - rate_event_ts_ms <= max_rate_age_ms`,
+            defaulting to `interval_hours * 3_600_000` so one stale rate cannot be reused across
+            subsequent funding intervals).
+          - Rejects or explicitly marks missing settlement mark prices.
         """
         sched = self.get_schedule(symbol)
         settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, sched.funding_interval_hours)
         if not settlement_times:
             return 0.0, []
 
-        effective_fallback: float | None = fallback_rate
-        if effective_fallback is None and sched.last_funding_rate is not None:
-            # Guard against future-rate lookahead backfill when markPrice carried an explicit event timestamp
-            if sched.rate_event_ts_ms is not None and any(
-                (not rates_by_ts_ms or ts not in rates_by_ts_ms) and sched.rate_event_ts_ms > ts + 60_000
-                for ts in settlement_times
-            ):
-                raise MissingFundingDataError(
-                    f"Refusing future-rate backfill for {symbol}: tracked rate observed at "
-                    f"{sched.rate_event_ts_ms} is strictly after settlement {settlement_times}"
+        effective_fallback: float | None = None
+        effective_rate_source: str | None = None
+
+        if fallback_rate is not None:
+            src = str(fallback_rate_source or "").strip()
+            if not src:
+                raise ValueError(
+                    "Explicit fallback_rate requires a non-empty fallback_rate_source for audit traceability"
                 )
+            effective_fallback = float(fallback_rate)
+            effective_rate_source = src
+        elif sched.last_funding_rate is not None:
+            missing_settlements = [
+                ts for ts in settlement_times if not rates_by_ts_ms or ts not in rates_by_ts_ms
+            ]
+            if missing_settlements and sched.rate_event_ts_ms is not None:
+                # 1. Guard against future-rate lookahead backfill
+                if any(sched.rate_event_ts_ms > ts + 60_000 for ts in missing_settlements):
+                    raise MissingFundingDataError(
+                        f"Refusing future-rate backfill for {symbol}: tracked rate observed at "
+                        f"{sched.rate_event_ts_ms} is strictly after settlement {missing_settlements}"
+                    )
+                # 2. S7-1: Guard against stale rate reuse across intervals
+                age_limit_ms = (
+                    int(max_rate_age_ms)
+                    if max_rate_age_ms is not None
+                    else int(sched.funding_interval_hours * MS_PER_HOUR)
+                )
+                for ts in missing_settlements:
+                    age_ms = ts - sched.rate_event_ts_ms
+                    if age_ms > age_limit_ms:
+                        raise MissingFundingDataError(
+                            f"Stale funding rate for {symbol}: rate observed at {sched.rate_event_ts_ms} "
+                            f"is {age_ms}ms older than settlement {ts} (max_rate_age_ms={age_limit_ms}ms)"
+                        )
             effective_fallback = sched.last_funding_rate
+            effective_rate_source = "tracked_mark_price_ws"
 
         return calculate_funding_cashflow_usdt(
             notional_usdt=notional_usdt,
@@ -408,6 +490,8 @@ class FundingTracker:
             rates_by_ts_ms=rates_by_ts_ms,
             qty=qty,
             mark_prices_by_ts_ms=mark_prices_by_ts_ms,
+            require_settlement_mark_price=require_settlement_mark_price,
+            rate_source=effective_rate_source,
         )
 
     async def refresh_from_rest(

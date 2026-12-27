@@ -29,30 +29,32 @@ def run_job(
     url = str(settings["binance"]["changelog_url"])
     resolved_snap = snap_dir or settings["paths"]["infra_snap_dir"]
 
+    def _notify_before_commit(res: InfraDiffResult) -> None:
+        if notifier is None:
+            return
+        if res.is_baseline:
+            notifier.send_sync(
+                "infra",
+                title=f"Infra Watch 基線已建立：{res.name}",
+                description=f"已建立首份快照 `{res.snapshot_path}`，來源：{res.url}",
+                severity="info",
+            )
+        elif res.added_lines:
+            preview = "\n".join(f"+ {line}" for line in res.added_lines[:15])
+            notifier.send_sync(
+                "infra",
+                title=f"Binance 平台變更偵測（新增 {len(res.added_lines)} 行）",
+                description=f"來源：{res.url}\n```diff\n{preview[:3500]}\n```",
+                severity="warning",
+            )
+
     results = check_sources(
         sources={"binance_usds_m_changelog": url},
         snap_dir=resolved_snap,
         fetcher=fetcher,
         today=today,
+        on_diff=_notify_before_commit,
     )
-
-    if notifier is not None:
-        for res in results:
-            if res.is_baseline:
-                notifier.send_sync(
-                    "infra",
-                    title=f"Infra Watch 基線已建立：{res.name}",
-                    description=f"已建立首份快照 `{res.snapshot_path}`，來源：{res.url}",
-                    severity="info",
-                )
-            elif res.added_lines:
-                preview = "\n".join(f"+ {line}" for line in res.added_lines[:15])
-                notifier.send_sync(
-                    "infra",
-                    title=f"Binance 平台變更偵測（新增 {len(res.added_lines)} 行）",
-                    description=f"來源：{res.url}\n```diff\n{preview[:3500]}\n```",
-                    severity="warning",
-                )
     return results
 
 

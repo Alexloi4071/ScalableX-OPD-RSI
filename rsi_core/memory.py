@@ -73,10 +73,22 @@ def remember(
     return target
 
 
-def load_memory_snapshot(mem_dir: Path | str = "rsi_core/memory") -> dict[str, str]:
-    """Read all memory markdown files (including INDEX.md) into a deterministic {filename: content} dict."""
+def load_memory_snapshot(
+    mem_dir: Path | str = "rsi_core/memory",
+    *,
+    require_exists: bool = True,
+) -> dict[str, str]:
+    """
+    Read all memory markdown files (including INDEX.md) into a deterministic {filename: content} dict.
+    S7-5 Fail-Closed: raises FileNotFoundError if `mem_dir` does not exist (never treats a missing
+    directory as a valid empty memory hash!).
+    """
     d = Path(mem_dir)
-    if not d.exists():
+    if not d.exists() or not d.is_dir():
+        if require_exists:
+            raise FileNotFoundError(
+                f"Memory directory does not exist (fail-closed; refusing empty memory hash): {d}"
+            )
         return {}
     return {
         p.name: p.read_text(encoding="utf-8")
@@ -85,7 +97,7 @@ def load_memory_snapshot(mem_dir: Path | str = "rsi_core/memory") -> dict[str, s
 
 
 def compute_memory_hash(mem_dir: Path | str = "rsi_core/memory") -> str:
-    """Compute deterministic SHA-256 digest of the entire memory directory."""
-    snap = load_memory_snapshot(mem_dir)
+    """Compute deterministic SHA-256 digest of the entire memory directory (fails closed if missing)."""
+    snap = load_memory_snapshot(mem_dir, require_exists=True)
     payload = json.dumps(snap, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()

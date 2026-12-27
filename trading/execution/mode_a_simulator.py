@@ -410,6 +410,7 @@ class ModeAExecutionSimulator:
             exit_reason=exit_reason,
             fee_usdt=entry_fee + exit_fee,
             fallback_funding_rate=self.default_funding_rate,
+            fallback_funding_source="simulator_default_funding_rate" if self.default_funding_rate is not None else None,
             metadata=metadata,
         )
         if not settled_now:

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import hashlib
 import io
 import os
 import zipfile
@@ -47,6 +48,26 @@ FORBIDDEN_BINANCE_VISION_DATASETS = frozenset({"bookDepth"})
 MAX_DECIMALS_GUARDRAIL = 8  # Windows 64-bit precision safety guardrail
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_catalog_files(catalog_path: Path) -> str:
+    h = hashlib.sha256()
+    files = sorted(p for p in catalog_path.rglob("*.parquet") if p.is_file())
+    for p in files:
+        rel = p.relative_to(catalog_path).as_posix().encode("utf-8")
+        h.update(rel)
+        h.update(b"\x00")
+        h.update(_sha256_file(p).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class ConversionSummary:
     symbol: str
@@ -55,6 +76,12 @@ class ConversionSummary:
     deltas_written: int
     output_path: str
     instrument_id: str | None = None
+    truncated: bool = False
+    decode_replacement_count: int = 0
+    inferred_precision: bool = False
+    precision_capped: bool = False
+    sha256_checksum: str = ""
+    warnings: tuple[str, ...] = ()
 
 
 def build_tardis_free_url(
@@ -162,28 +189,51 @@ def convert_tardis_book_snapshot_25_rows_to_catalog(
     levels: int = 25,
     price_precision: int | None = None,
     size_precision: int | None = None,
+    *,
+    truncated: bool = False,
+    decode_replacement_count: int = 0,
+    extra_warnings: Sequence[str] = (),
 ) -> ConversionSummary:
     """
     Convert Tardis book_snapshot_25 CSV dict rows into Nautilus 1.231 OrderBookDelta objects
     and write both the CryptoPerpetual instrument and deltas to ParquetDataCatalog.
+    S7-5: Scans ALL rows and ALL levels when inferring precision, records inference/capping/truncation/
+    UTF-8 replacement warnings, and computes a deterministic SHA-256 checksum over written Parquet files.
     """
     if not rows:
         raise ValueError("No book_snapshot_25 rows provided for conversion")
 
+    warnings_list: list[str] = list(extra_warnings)
+    was_inferred = price_precision is None or size_precision is None
     inferred_p = 0
     inferred_q = 0
-    for r in rows[:200]:
-        for lvl in range(min(levels, 5)):
-            for side in ("asks", "bids"):
-                p_str = r.get(f"{side}[{lvl}].price", "")
-                q_str = r.get(f"{side}[{lvl}].amount", "")
-                if p_str:
-                    inferred_p = max(inferred_p, _count_decimals(p_str))
-                if q_str:
-                    inferred_q = max(inferred_q, _count_decimals(q_str))
+    if was_inferred:
+        for r in rows:
+            for lvl in range(levels):
+                for side in ("asks", "bids"):
+                    p_str = r.get(f"{side}[{lvl}].price", "")
+                    q_str = r.get(f"{side}[{lvl}].amount", "")
+                    if p_str:
+                        inferred_p = max(inferred_p, _count_decimals(p_str))
+                    if q_str:
+                        inferred_q = max(inferred_q, _count_decimals(q_str))
 
-    p_prec = min(MAX_DECIMALS_GUARDRAIL, price_precision if price_precision is not None else max(1, inferred_p))
-    q_prec = min(MAX_DECIMALS_GUARDRAIL, size_precision if size_precision is not None else max(0, inferred_q))
+    raw_p = price_precision if price_precision is not None else max(1, inferred_p)
+    raw_q = size_precision if size_precision is not None else max(0, inferred_q)
+    precision_capped = (raw_p > MAX_DECIMALS_GUARDRAIL) or (raw_q > MAX_DECIMALS_GUARDRAIL)
+    if precision_capped:
+        warnings_list.append(
+            f"Precision capped to {MAX_DECIMALS_GUARDRAIL} decimals (raw_p={raw_p}, raw_q={raw_q})"
+        )
+    if was_inferred:
+        warnings_list.append(f"Precision inferred from {len(rows)} rows (p={min(MAX_DECIMALS_GUARDRAIL, raw_p)}, q={min(MAX_DECIMALS_GUARDRAIL, raw_q)})")
+    if truncated:
+        warnings_list.append(f"Input stream truncated at {len(rows)} rows")
+    if decode_replacement_count > 0:
+        warnings_list.append(f"UTF-8 decode replaced {decode_replacement_count} invalid byte sequence(s)")
+
+    p_prec = min(MAX_DECIMALS_GUARDRAIL, raw_p)
+    q_prec = min(MAX_DECIMALS_GUARDRAIL, raw_q)
 
     first_ts_ns = int(rows[0]["timestamp"]) * 1_000
     instrument = make_binance_perpetual_instrument(
@@ -260,6 +310,12 @@ def convert_tardis_book_snapshot_25_rows_to_catalog(
         deltas_written=len(deltas),
         output_path=str(catalog_path),
         instrument_id=str(inst_id),
+        truncated=truncated,
+        decode_replacement_count=decode_replacement_count,
+        inferred_precision=was_inferred,
+        precision_capped=precision_capped,
+        sha256_checksum=_sha256_catalog_files(catalog_path),
+        warnings=tuple(warnings_list),
     )
 
 
@@ -268,8 +324,11 @@ def convert_tardis_liquidations_rows_to_parquet(
     symbol: str,
     catalog_dir: Path | str,
     target_date: date,
+    *,
+    truncated: bool = False,
+    decode_replacement_count: int = 0,
 ) -> ConversionSummary:
-    """Convert Tardis liquidations CSV rows into a DuckDB-readable Zstd Parquet file."""
+    """Convert Tardis liquidations CSV rows into a DuckDB-readable Zstd Parquet file with SHA-256 checksum."""
     records = []
     for r in rows:
         ts_us = int(r["timestamp"])
@@ -310,12 +369,22 @@ def convert_tardis_liquidations_rows_to_parquet(
     pq.write_table(table, tmp_path, compression="zstd")
     os.replace(tmp_path, out_path)
 
+    warnings_list: list[str] = []
+    if truncated:
+        warnings_list.append(f"Input stream truncated at {len(records)} rows")
+    if decode_replacement_count > 0:
+        warnings_list.append(f"UTF-8 decode replaced {decode_replacement_count} invalid byte sequence(s)")
+
     return ConversionSummary(
         symbol=symbol.upper(),
         dataset="liquidations",
         rows_processed=len(records),
         deltas_written=len(records),
         output_path=str(out_path),
+        truncated=truncated,
+        decode_replacement_count=decode_replacement_count,
+        sha256_checksum=_sha256_file(out_path),
+        warnings=tuple(warnings_list),
     )
 
 
@@ -370,15 +439,22 @@ def parse_binance_vision_agg_trades_csv(csv_text: str, symbol: str) -> list[dict
     return records
 
 
-async def stream_tardis_csv_rows(
+@dataclass(frozen=True)
+class StreamReadMetadata:
+    truncated: bool
+    decode_replacement_count: int
+    raw_sha256: str
+
+
+async def stream_tardis_csv_rows_with_meta(
     url: str,
     max_rows: int | None = None,
     session: aiohttp.ClientSession | None = None,
     headers: dict[str, str] | None = None,
-) -> list[dict[str, str]]:
+) -> tuple[list[dict[str, str]], StreamReadMetadata]:
     """
-    Stream-decompress a Tardis .csv.gz URL directly into dict rows.
-    Stops early once `max_rows` data rows are parsed so dev/test runs stay fast and lightweight.
+    S7-5: Stream-decompress a Tardis .csv.gz URL directly into dict rows while explicitly
+    tracking truncation (`max_rows` cutoff), UTF-8 decode replacement count, and raw SHA-256 digest.
     """
     own_session = session is None
     if own_session:
@@ -386,6 +462,10 @@ async def stream_tardis_csv_rows(
 
     assert session is not None
     rows: list[dict[str, str]] = []
+    truncated = False
+    decode_replacements = 0
+    raw_hasher = hashlib.sha256()
+
     try:
         async with session.get(url, headers=headers) as resp:
             resp.raise_for_status()
@@ -394,27 +474,36 @@ async def stream_tardis_csv_rows(
             fieldnames: list[str] | None = None
 
             async for chunk in resp.content.iter_chunked(32_768):
+                raw_hasher.update(chunk)
                 decompressed = decompressor.decompress(chunk)
                 if not decompressed:
                     continue
-                text_buf += decompressed.decode("utf-8", errors="replace")
+                decoded = decompressed.decode("utf-8", errors="replace")
+                decode_replacements += decoded.count("\ufffd")
+                text_buf += decoded
                 lines = text_buf.split("\n")
                 text_buf = lines.pop()  # Keep incomplete trailing line
 
-                for line in lines:
+                for idx, line in enumerate(lines):
                     line = line.strip()
                     if not line:
                         continue
                     if fieldnames is None:
                         fieldnames = next(csv.reader([line]))
                         continue
+                    if max_rows is not None and len(rows) >= max_rows:
+                        truncated = True
+                        return rows, StreamReadMetadata(
+                            truncated=True,
+                            decode_replacement_count=decode_replacements,
+                            raw_sha256=raw_hasher.hexdigest(),
+                        )
                     values = next(csv.reader([line]))
                     rows.append(dict(zip(fieldnames, values)))
-                    if max_rows is not None and len(rows) >= max_rows:
-                        return rows
 
             # Flush remaining bytes if stream ended naturally
             tail = decompressor.flush().decode("utf-8", errors="replace")
+            decode_replacements += tail.count("\ufffd")
             text_buf += tail
             for line in text_buf.splitlines():
                 line = line.strip()
@@ -423,14 +512,35 @@ async def stream_tardis_csv_rows(
                 if fieldnames is None:
                     fieldnames = next(csv.reader([line]))
                     continue
+                if max_rows is not None and len(rows) >= max_rows:
+                    truncated = True
+                    break
                 values = next(csv.reader([line]))
                 rows.append(dict(zip(fieldnames, values)))
-                if max_rows is not None and len(rows) >= max_rows:
-                    return rows
-        return rows
+        return rows, StreamReadMetadata(
+            truncated=truncated,
+            decode_replacement_count=decode_replacements,
+            raw_sha256=raw_hasher.hexdigest(),
+        )
     finally:
         if own_session:
             await session.close()
+
+
+async def stream_tardis_csv_rows(
+    url: str,
+    max_rows: int | None = None,
+    session: aiohttp.ClientSession | None = None,
+    headers: dict[str, str] | None = None,
+) -> list[dict[str, str]]:
+    """Stream-decompress a Tardis .csv.gz URL directly into dict rows."""
+    rows, _ = await stream_tardis_csv_rows_with_meta(
+        url=url,
+        max_rows=max_rows,
+        session=session,
+        headers=headers,
+    )
+    return rows
 
 
 async def download_tardis_free_sample(
@@ -443,18 +553,22 @@ async def download_tardis_free_sample(
 ) -> ConversionSummary:
     """Download a 1st-of-month free Tardis sample and convert it into ParquetDataCatalog / Zstd Parquet."""
     url = build_tardis_free_url(symbol=symbol, target_date=target_date, data_type=data_type)
-    rows = await stream_tardis_csv_rows(url, max_rows=max_rows, session=session)
+    rows, meta = await stream_tardis_csv_rows_with_meta(url, max_rows=max_rows, session=session)
     if data_type == "book_snapshot_25":
         return convert_tardis_book_snapshot_25_rows_to_catalog(
             rows=rows,
             symbol=symbol,
             catalog_dir=catalog_dir,
+            truncated=meta.truncated,
+            decode_replacement_count=meta.decode_replacement_count,
         )
     return convert_tardis_liquidations_rows_to_parquet(
         rows=rows,
         symbol=symbol,
         catalog_dir=catalog_dir,
         target_date=target_date,
+        truncated=meta.truncated,
+        decode_replacement_count=meta.decode_replacement_count,
     )
 
 
@@ -466,7 +580,7 @@ async def download_binance_vision_daily(
     interval: str = "1m",
     session: aiohttp.ClientSession | None = None,
 ) -> ConversionSummary:
-    """Download a data.binance.vision daily zip (klines or aggTrades ONLY) and write Zstd Parquet."""
+    """Download a data.binance.vision daily zip (klines or aggTrades ONLY) and write Zstd Parquet with checksum."""
     url = build_binance_vision_url(symbol=symbol, target_date=target_date, dataset=dataset, interval=interval)
     own_session = session is None
     if own_session:
@@ -485,7 +599,9 @@ async def download_binance_vision_daily(
         csv_names = [n for n in zf.namelist() if n.endswith(".csv")]
         if not csv_names:
             raise ValueError(f"No CSV found inside {url}")
-        csv_text = zf.read(csv_names[0]).decode("utf-8", errors="replace")
+        raw_csv_bytes = zf.read(csv_names[0])
+        csv_text = raw_csv_bytes.decode("utf-8", errors="replace")
+        decode_replacements = csv_text.count("\ufffd")
 
     if dataset == "klines":
         records = parse_binance_vision_klines_csv(csv_text, symbol=symbol)
@@ -501,12 +617,19 @@ async def download_binance_vision_daily(
     pq.write_table(table, tmp_path, compression="zstd")
     os.replace(tmp_path, out_path)
 
+    warnings_list: list[str] = []
+    if decode_replacements > 0:
+        warnings_list.append(f"UTF-8 decode replaced {decode_replacements} invalid byte sequence(s)")
+
     return ConversionSummary(
         symbol=symbol.upper(),
         dataset=dataset,
         rows_processed=len(records),
         deltas_written=len(records),
         output_path=str(out_path),
+        decode_replacement_count=decode_replacements,
+        sha256_checksum=_sha256_file(out_path),
+        warnings=tuple(warnings_list),
     )
 
 
