@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +47,11 @@ from nautilus_trader.model.identifiers import AccountId, ClientId, Venue
 from nautilus_trader.model.objects import Currency, Money
 from nautilus_trader.portfolio.base import PortfolioFacade
 
+from trading.harness.kelly_guard import require_finite_float, validate_finite_yaml_tree
+
+
+logger = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class StrictSandboxSettings:
@@ -60,6 +67,13 @@ class StrictSandboxSettings:
     trade_execution: bool = True
     reconcile_interval_sec: float = 10.0
 
+    def __post_init__(self) -> None:
+        require_finite_float("starting_balance_usdt", self.starting_balance_usdt, min_value=0.0, strict_min=True)
+        require_finite_float("prob_fill_on_limit", self.prob_fill_on_limit, min_value=0.0, max_value=0.0)
+        require_finite_float("prob_slippage", self.prob_slippage, min_value=0.0, max_value=1.0)
+        require_finite_float("simulated_latency_ms", self.simulated_latency_ms, min_value=250.0)
+        require_finite_float("reconcile_interval_sec", self.reconcile_interval_sec, min_value=0.0, strict_min=True)
+
     @classmethod
     def from_yaml(
         cls,
@@ -68,19 +82,25 @@ class StrictSandboxSettings:
     ) -> "StrictSandboxSettings":
         s = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
         r = yaml.safe_load(Path(risk_limits_path).read_text(encoding="utf-8"))
+        validate_finite_yaml_tree(s, source=str(settings_path))
+        validate_finite_yaml_tree(r, source=str(risk_limits_path))
         sim = s["execution_sim"]
-        prob_fill = float(sim["prob_fill_on_limit"])
-        latency_ms = float(sim["simulated_latency_ms"])
+        prob_fill = require_finite_float("execution_sim.prob_fill_on_limit", sim["prob_fill_on_limit"])
+        latency_ms = require_finite_float("execution_sim.simulated_latency_ms", sim["simulated_latency_ms"])
         if prob_fill != 0.0:
             raise ValueError(f"Mode A forbids prob_fill_on_limit != 0.0 (got {prob_fill})")
         if latency_ms < 250.0:
             raise ValueError(f"Mode A requires simulated_latency_ms >= 250.0 (got {latency_ms})")
         return cls(
-            starting_balance_usdt=float(r["account"]["initial_equity_usdt"]),
+            starting_balance_usdt=require_finite_float(
+                "account.initial_equity_usdt", r["account"]["initial_equity_usdt"], min_value=0.0, strict_min=True
+            ),
             default_leverage=Decimal(str(r["account"]["leverage"])),
             prob_fill_on_limit=prob_fill,
             simulated_latency_ms=latency_ms,
-            reconcile_interval_sec=float(s["binance"]["reconcile_interval_sec"]),
+            reconcile_interval_sec=require_finite_float(
+                "binance.reconcile_interval_sec", s["binance"]["reconcile_interval_sec"], min_value=0.0, strict_min=True
+            ),
         )
 
 
@@ -312,6 +332,183 @@ def write_heartbeat(heartbeat_path: Path | str, extra: dict[str, Any] | None = N
     return path
 
 
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or val == "" or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+class SandboxWsEventHandler:
+    """
+    Fail-closed WebSocket event dispatcher for Mode A Shadow Paper engine:
+      - S5-2: Isolates non-finite (NaN / Inf) or malformed BTC/altcoin WS messages without crashing
+        the WS loop, never substitutes 0.0 for NaN, increments explicit isolation counters, and alerts.
+      - S5-4: Always uses wall-clock receipt time (`clock()`) as 'now' (NEVER `ev.event_time_ms`),
+        forwarding both `event_ts_utc` and `received_at_utc` for BTC freshness & skew tracking.
+    """
+
+    def __init__(
+        self,
+        *,
+        simulator: Any,
+        funding_tracker: Any,
+        clock: Callable[[], datetime] | None = None,
+        on_alert: Callable[[str, str], None] | None = None,
+    ) -> None:
+        self.simulator = simulator
+        self.funding_tracker = funding_tracker
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._on_alert = on_alert
+        self.candle_state: dict[str, dict[str, Any]] = {}
+        self.events_processed: int = 0
+        self.last_ws_event_mono: float = 0.0
+        self.isolated_btc_nan_count: int = 0
+        self.isolated_malformed_events_count: int = 0
+        self.last_isolation_reason: str | None = None
+
+    def _emit_alert(self, title: str, description: str) -> None:
+        logger.warning("%s | %s", title, description)
+        if self._on_alert is not None:
+            try:
+                self._on_alert(title, description)
+            except Exception as exc:
+                logger.warning("SandboxWsEventHandler on_alert callback failed: %s", exc)
+
+    def _isolate(self, reason: str, *, is_btc: bool = False) -> None:
+        self.isolated_malformed_events_count += 1
+        if is_btc:
+            self.isolated_btc_nan_count += 1
+        self.last_isolation_reason = reason
+        title = "⚠️ WS 隔離異常 BTC 價格訊息" if is_btc else "⚠️ WS 隔離異常行情訊息"
+        self._emit_alert(title, reason)
+
+    def handle_event(self, ev: Any) -> None:
+        from trading.execution.mode_a_simulator import ReplayEvent
+
+        self.events_processed += 1
+        self.last_ws_event_mono = time.monotonic()
+
+        received_dt = self._clock()
+        if received_dt.tzinfo is None:
+            received_dt = received_dt.replace(tzinfo=timezone.utc)
+
+        try:
+            event_dt = datetime.fromtimestamp(float(ev.event_time_ms) / 1000.0, tz=timezone.utc)
+        except Exception as exc:
+            self._isolate(f"invalid_event_time_ms ({ev.event_time_ms!r}): {exc}", is_btc=(str(ev.symbol).upper() == "BTCUSDT"))
+            return
+
+        sym = str(ev.symbol).upper()
+        rec = ev.record if isinstance(ev.record, dict) else {}
+
+        try:
+            if ev.stream_type == "mark_price":
+                mp = _safe_finite_float(rec.get("mark_price"))
+                if mp is None or mp <= 0.0:
+                    self._isolate(f"invalid_mark_price ({sym}): raw={rec.get('mark_price')!r}")
+                    return
+                self.funding_tracker.apply_mark_price_event(rec, now_utc=received_dt)
+                self.simulator.process_event(ReplayEvent(received_dt, "mark_price", sym, {"mark_price": mp}))
+                return
+
+            if ev.stream_type == "force_order":
+                notional = _safe_finite_float(rec.get("notional_usdt"))
+                side = str(rec.get("side", "")).upper()
+                if notional is None or notional <= 0.0:
+                    self._isolate(f"invalid_force_order_notional ({sym}): raw={rec.get('notional_usdt')!r}")
+                    return
+                self.simulator.process_event(
+                    ReplayEvent(received_dt, "force_order", sym, {"side": side, "notional_usdt": notional})
+                )
+                return
+
+            if ev.stream_type == "depth20":
+                best_bid = _safe_finite_float(rec.get("best_bid_price"))
+                top5_notional = _safe_finite_float(rec.get("top5_bid_notional_usdt"))
+                if best_bid is None or best_bid <= 0.0 or top5_notional is None or top5_notional < 0.0:
+                    self._isolate(
+                        f"invalid_depth20 ({sym}): best_bid={rec.get('best_bid_price')!r}, "
+                        f"top5={rec.get('top5_bid_notional_usdt')!r}"
+                    )
+                    return
+                payload: dict[str, Any] = {
+                    "best_bid": best_bid,
+                    "top5_bid_notional_usdt": top5_notional,
+                }
+                if rec.get("bids"):
+                    payload["bids"] = rec["bids"]
+                self.simulator.process_event(ReplayEvent(received_dt, "depth", sym, payload))
+                return
+
+            if ev.stream_type == "agg_trade":
+                px = _safe_finite_float(rec.get("price"))
+                if sym == "BTCUSDT":
+                    if px is None or px <= 0.0:
+                        self._isolate(
+                            f"non_finite_or_non_positive_btc_price: raw={rec.get('price')!r} "
+                            f"(count={self.isolated_btc_nan_count + 1})",
+                            is_btc=True,
+                        )
+                        return
+                    self.simulator.process_event(
+                        ReplayEvent(
+                            received_dt,
+                            "btc_price",
+                            "BTCUSDT",
+                            {
+                                "price": px,
+                                "event_ts_utc": event_dt,
+                                "received_at_utc": received_dt,
+                            },
+                        )
+                    )
+                    return
+
+                if px is None or px <= 0.0:
+                    self._isolate(f"invalid_agg_trade_price ({sym}): raw={rec.get('price')!r}")
+                    return
+
+                qty = _safe_finite_float(rec.get("qty"))
+                if qty is None or qty <= 0.0:
+                    notional = _safe_finite_float(rec.get("notional_usdt"))
+                    qty = (notional / px) if (notional is not None and notional > 0.0) else None
+                is_bm = bool(rec.get("is_buyer_maker", False))
+
+                # Build causal 1-minute bar for RollingATR using validated finite prices only
+                minute_bucket = int(ev.event_time_ms) // 60_000
+                bar = self.candle_state.get(sym)
+                if bar is None:
+                    self.candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
+                elif bar["m"] == minute_bucket:
+                    bar["h"] = max(bar["h"], px)
+                    bar["l"] = min(bar["l"], px)
+                    bar["c"] = px
+                else:
+                    self.simulator.process_event(
+                        ReplayEvent(received_dt, "bar", sym, {"high": bar["h"], "low": bar["l"], "close": bar["c"]})
+                    )
+                    self.candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
+
+                if qty is not None and math.isfinite(qty) and qty > 0.0:
+                    self.simulator.process_event(
+                        ReplayEvent(
+                            received_dt,
+                            "agg_trade",
+                            sym,
+                            {"price": px, "qty": qty, "is_buyer_maker": is_bm},
+                        )
+                    )
+        except Exception as exc:
+            self._isolate(
+                f"ws_event_handler_exception ({ev.stream_type}/{sym}): {type(exc).__name__}: {exc}",
+                is_btc=(sym == "BTCUSDT"),
+            )
+
+
 async def run_shadow_paper_daemon(
     *,
     settings_path: Path | str = "config/settings.yaml",
@@ -321,40 +518,39 @@ async def run_shadow_paper_daemon(
 ) -> dict[str, Any]:
     """
     Boot the $1,000U Mode A Shadow Paper engine:
-      1. Recover any unfinished WAL FSM positions in < 3s.
-      2. Wire FundingTracker, KellyGuard, CorrelationGuard, OrderGuard, RolloutLogger, DeepBidStrategyLogic.
-      3. Stream live mainnet WS (/public/stream + /market/stream) to drive real-time strategy & BTC crash guard.
-      4. Emit periodic heartbeats and 10-second reconciliation logs.
+      1. Validate all YAML numeric fields are finite (refuse startup on NaN/Inf).
+      2. Recover any unfinished WAL FSM positions in < 3s.
+      3. Wire FundingTracker, KellyGuard, CorrelationGuard, OrderGuard, RolloutLogger, DeepBidStrategyLogic.
+      4. Stream live mainnet WS (/public/stream + /market/stream) with receipt-time BTC freshness & NaN isolation.
+      5. Emit periodic heartbeats, BTC feed stall cancels, and 10-second reconciliation logs.
     """
-    from rsi_core.memory import compute_memory_hash
     from trading.data.funding_tracker import FundingTracker
     from trading.data.live_recorder import (
         LiveMarketRecorder,
-        ParsedStreamEvent,
         RecorderConfig,
         _load_symbols_for_cli,
     )
-    from trading.harness.correlation_guard import CorrelationGuard, CorrelationLimits
-    from trading.harness.kelly_guard import KellyGuard, KellyLimits
-    from trading.harness.order_guard import OrderGuard
+    from trading.harness.order_guard import ExecutionMode, OrderGuard
     from trading.harness.rollout_logger import RolloutLogger, init_state_db
     from trading.strategies.base_strategy import (
-        PositionState,
         PositionStateMachineStore,
         StrategyExecutionCoordinator,
     )
-    from trading.strategies.deep_bid_strategy import DeepBidStrategyLogic, evaluate_triple_barrier_exit
+    from trading.strategies.deep_bid_strategy import DeepBidStrategyLogic
     from trading.strategies.strategy_config import DeepBidStrategyParams
 
     s_raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
     r_raw = yaml.safe_load(Path(risk_limits_path).read_text(encoding="utf-8"))
+    validate_finite_yaml_tree(s_raw, source=str(settings_path))
+    validate_finite_yaml_tree(r_raw, source=str(risk_limits_path))
+    strict_cfg = StrictSandboxSettings.from_yaml(settings_path, risk_limits_path)
+
     paths = s_raw["paths"]
     sim = s_raw["execution_sim"]
     b_cfg = s_raw["binance"]
 
     db_path = init_state_db(paths["state_db"])
     tracker = FundingTracker(db_path)
-    from trading.harness.order_guard import ExecutionMode
 
     order_guard = OrderGuard.from_config(
         risk_limits_path=risk_limits_path,
@@ -376,8 +572,6 @@ async def run_shadow_paper_daemon(
     recovery = fsm_store.recover_open_positions(datetime.now(timezone.utc))
 
     params = DeepBidStrategyParams(
-        maker_fee_rate=float(sim["maker_fee_rate"]),
-        taker_fee_rate=float(sim["taker_fee_rate"]),
         stop_loss_penalty_slippage=float(sim["stop_loss_penalty_slippage"]),
     )
     from rsi_core.chain import ReleaseChain
@@ -398,13 +592,30 @@ async def run_shadow_paper_daemon(
         memory_hash=mem_hash,
         risk_limits_hash=disk_hashes["risk_limits_hash"],
     )
-    logic = DeepBidStrategyLogic(params=params, coordinator=coordinator)
 
     from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
     from ops.notifier_discord import DiscordWebhookNotifier
 
     notifier = DiscordWebhookNotifier.from_env()
-    broker_adapter = SandboxFsmBrokerAdapter(db_path=db_path, fsm_store=fsm_store, coordinator=coordinator)
+
+    def _send_alert_sync(title: str, desc: str) -> None:
+        notifier.send_sync("alerts", title=title, description=desc, color=0xE74C3C)
+
+    logic = DeepBidStrategyLogic(
+        params=params,
+        coordinator=coordinator,
+        on_invalid_bar=lambda msg: _send_alert_sync("⚠️ RollingATR 拒絕異常 K 線", msg),
+    )
+
+    broker_adapter = SandboxFsmBrokerAdapter(
+        db_path=db_path,
+        fsm_store=fsm_store,
+        coordinator=coordinator,
+        correlation_guard=corr,
+        maker_fee_rate=float(sim["maker_fee_rate"]),
+        taker_fee_rate=float(sim["taker_fee_rate"]),
+        slippage_rate=float(sim["stop_loss_penalty_slippage"]),
+    )
     emergency_executor = EmergencyExecutor(
         broker=broker_adapter,
         correlation_guard=corr,
@@ -412,7 +623,7 @@ async def run_shadow_paper_daemon(
         notifier=notifier,
     )
 
-    from trading.execution.mode_a_simulator import ModeAExecutionSimulator, ReplayEvent
+    from trading.execution.mode_a_simulator import ModeAExecutionSimulator
 
     boot_now = datetime.now(timezone.utc)
     # Resolve any stuck transient FSM states (CANCELING / ERROR_RETRY / PLACING / expired RESTING)
@@ -441,12 +652,16 @@ async def run_shadow_paper_daemon(
         if broker_adapter.get_open_order_count() > 0:
             _schedule_emergency(emergency_executor.execute_cancel_resting_buys(reason))
 
+    def _on_sim_btc_feed_stall(reason: str) -> None:
+        _send_alert_sync("⚠️ BTC 行情斷流：已觸發撤銷所有掛單", reason)
+        if broker_adapter.get_open_order_count() > 0:
+            _schedule_emergency(emergency_executor.execute_cancel_resting_buys(reason))
+
     def _on_sim_kill_switch(reason: str) -> None:
         _schedule_emergency(
             emergency_executor.execute_flatten_and_cancel(reason=reason, lock_kill_switch=True)
         )
 
-    strict_cfg = StrictSandboxSettings.from_yaml(settings_path, risk_limits_path)
     simulator = ModeAExecutionSimulator(
         params=params,
         logic=logic,
@@ -459,90 +674,21 @@ async def run_shadow_paper_daemon(
         initial_equity_usdt=kelly.current_equity_usdt,
         order_notional_usdt=None,  # dynamically tracks KellyGuard.current_cap_usdt
         on_btc_crash_cb=_on_sim_btc_crash,
+        on_btc_feed_stall_cb=_on_sim_btc_feed_stall,
         on_kill_switch_cb=_on_sim_kill_switch,
+        on_malformed_event_cb=lambda msg: _send_alert_sync("⚠️ 模擬器隔離異常行情事件", msg),
     )
+    broker_adapter.set_price_provider(simulator._ref_price)
     simulator.sync_recovered_exchange_positions(fsm_store.active_in_position_qty())
 
-    candle_state: dict[str, dict[str, Any]] = {}
-    events_processed = 0
-    last_ws_event_mono = 0.0
     reconcile_count = 0
     heartbeat_path = Path(paths["logs_dir"]) / "engine_heartbeat.json"
-
-    def _on_ws_event(ev: ParsedStreamEvent) -> None:
-        nonlocal events_processed, last_ws_event_mono
-        events_processed += 1
-        last_ws_event_mono = time.monotonic()
-        now_dt = datetime.fromtimestamp(ev.event_time_ms / 1000.0, tz=timezone.utc)
-        sym = ev.symbol.upper()
-        rec = ev.record
-
-        if ev.stream_type == "mark_price":
-            tracker.apply_mark_price_event(rec, now_utc=now_dt)
-            mp = float(rec.get("mark_price") or 0.0)
-            if mp > 0.0:
-                simulator.process_event(ReplayEvent(now_dt, "mark_price", sym, {"mark_price": mp}))
-            return
-
-        if ev.stream_type == "force_order":
-            notional = float(rec.get("notional_usdt") or 0.0)
-            side = str(rec.get("side", "")).upper()
-            if notional > 0.0:
-                simulator.process_event(
-                    ReplayEvent(now_dt, "force_order", sym, {"side": side, "notional_usdt": notional})
-                )
-            return
-
-        if ev.stream_type == "depth20":
-            best_bid = float(rec.get("best_bid_price") or 0.0)
-            top5_notional = float(rec.get("top5_bid_notional_usdt") or 0.0)
-            if best_bid > 0.0:
-                payload: dict[str, Any] = {
-                    "best_bid": best_bid,
-                    "top5_bid_notional_usdt": top5_notional,
-                }
-                if rec.get("bids"):
-                    payload["bids"] = rec["bids"]
-                simulator.process_event(ReplayEvent(now_dt, "depth", sym, payload))
-            return
-
-        if ev.stream_type == "agg_trade":
-            px = float(rec.get("price") or 0.0)
-            qty = float(rec.get("qty") or 0.0)
-            if qty <= 0.0 and px > 0.0:
-                notional = float(rec.get("notional_usdt") or 0.0)
-                qty = notional / px if notional > 0.0 else 0.0
-            is_bm = bool(rec.get("is_buyer_maker", False))
-            if px <= 0.0:
-                return
-            if sym == "BTCUSDT":
-                simulator.process_event(ReplayEvent(now_dt, "btc_price", "BTCUSDT", {"price": px}))
-                return
-
-            # Build causal 1-minute bar for RollingATR
-            minute_bucket = ev.event_time_ms // 60_000
-            bar = candle_state.get(sym)
-            if bar is None:
-                candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
-            elif bar["m"] == minute_bucket:
-                bar["h"] = max(bar["h"], px)
-                bar["l"] = min(bar["l"], px)
-                bar["c"] = px
-            else:
-                simulator.process_event(
-                    ReplayEvent(now_dt, "bar", sym, {"high": bar["h"], "low": bar["l"], "close": bar["c"]})
-                )
-                candle_state[sym] = {"m": minute_bucket, "h": px, "l": px, "c": px}
-
-            if qty > 0.0:
-                simulator.process_event(
-                    ReplayEvent(
-                        now_dt,
-                        "agg_trade",
-                        sym,
-                        {"price": px, "qty": qty, "is_buyer_maker": is_bm},
-                    )
-                )
+    ws_handler = SandboxWsEventHandler(
+        simulator=simulator,
+        funding_tracker=tracker,
+        clock=lambda: datetime.now(timezone.utc),
+        on_alert=_send_alert_sync,
+    )
 
     rec_cfg = RecorderConfig(
         ws_public_url=str(b_cfg["ws_public_url"]),
@@ -556,7 +702,7 @@ async def run_shadow_paper_daemon(
         catalog_dir=Path(paths["catalog_dir"]) / "sandbox_ws",
         config=rec_cfg,
         benchmark_symbols=bench_syms,
-        on_event_hook=_on_ws_event,
+        on_event_hook=ws_handler.handle_event,
     )
 
     stop_event = asyncio.Event()
@@ -566,8 +712,13 @@ async def run_shadow_paper_daemon(
         nonlocal reconcile_count
         while not stop_event.is_set():
             now_dt = datetime.now(timezone.utc)
-            # Advance time-based resting expiries, cancel completions, and TTL exits
+            # Advance time-based resting expiries, BTC stall cancels, cancel completions, and TTL exits
             simulator.on_timer(now_dt)
+
+            # S5-4: Explicitly enforce BTC feed stall cancel on broker adapter if any resting buy remains open
+            feed_health = corr.check_btc_feed_stall(now_dt)
+            if feed_health.stalled and broker_adapter.get_open_order_count() > 0:
+                await emergency_executor.execute_cancel_resting_buys(reason=feed_health.reason)
 
             # Periodically evaluate realized + unrealized daily loss kill switch (even while positions stay open)
             ks_live = corr.evaluate_daily_loss(
@@ -610,19 +761,22 @@ async def run_shadow_paper_daemon(
                     color=0xE74C3C,
                 )
 
-            ws_live = last_ws_event_mono > 0.0 and (time.monotonic() - last_ws_event_mono) <= 30.0
+            ws_live = ws_handler.last_ws_event_mono > 0.0 and (time.monotonic() - ws_handler.last_ws_event_mono) <= 30.0
             write_heartbeat(
                 heartbeat_path,
                 extra={
                     "mode": "sandbox_mode_a",
                     "ws_connected": ws_live,
+                    "btc_feed_fresh": feed_health.fresh,
+                    "isolated_btc_nan_count": ws_handler.isolated_btc_nan_count,
+                    "isolated_malformed_events_count": ws_handler.isolated_malformed_events_count,
                     "paused": corr.is_paused(),
                     "kill_switch_locked": corr.is_kill_switch_locked(now_dt),
                     "reconcile_drift": reconcile_rep.drift_detected,
                     "equity_usdt": kelly.current_equity_usdt,
                     "allowed_cap_usdt": kelly.current_cap_usdt,
                     "open_positions": len(fsm_store.open_positions()),
-                    "events_processed": events_processed,
+                    "events_processed": ws_handler.events_processed,
                     "reconcile_count": reconcile_count,
                 },
             )
@@ -658,7 +812,8 @@ async def run_shadow_paper_daemon(
         "symbols": target_syms,
         "recovered_positions": len(recovery.recovered_positions),
         "recovery_elapsed_ms": recovery.elapsed_ms,
-        "events_processed": events_processed,
+        "events_processed": ws_handler.events_processed,
+        "isolated_btc_nan_count": ws_handler.isolated_btc_nan_count,
         "reconcile_count": reconcile_count,
         "heartbeat_path": str(heartbeat_path),
     }

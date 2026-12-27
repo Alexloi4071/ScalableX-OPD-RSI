@@ -20,10 +20,12 @@ V1 基準策略：強平脈衝＋aggTrade/深度突降補強＋動態 ATR 深掛
 
 from __future__ import annotations
 
+import logging
+import math
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 from trading.harness.order_guard import EntryOrderIntent, OrderApproval
 from trading.strategies.base_strategy import (
@@ -33,6 +35,9 @@ from trading.strategies.base_strategy import (
     StrategyExecutionCoordinator,
 )
 from trading.strategies.strategy_config import DeepBidStrategyParams
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -53,14 +58,55 @@ class ExitDecision:
 
 
 class RollingATR:
-    """Strictly causal (past-only) True Range / ATR estimator."""
+    """
+    Strictly causal (past-only) True Range / ATR estimator.
+    S5-2: Rejects any bar with NaN, Inf, non-positive values, or high < low without polluting
+    ATR state or substituting 0; increments rejected_bars_count and triggers warning/alert callback.
+    """
 
-    def __init__(self, lookback: int = 14) -> None:
+    def __init__(
+        self,
+        lookback: int = 14,
+        *,
+        on_invalid_bar: Callable[[str], None] | None = None,
+        symbol: str = "",
+    ) -> None:
         self.lookback = max(2, lookback)
         self._trs: deque[float] = deque(maxlen=self.lookback)
         self._prev_close: float | None = None
+        self._on_invalid_bar = on_invalid_bar
+        self.symbol = symbol
+        self.rejected_bars_count: int = 0
+        self.last_rejection_reason: str | None = None
+        self.last_bar_accepted: bool = True
+
+    def _reject_bar(self, reason: str) -> float:
+        self.rejected_bars_count += 1
+        self.last_rejection_reason = reason
+        self.last_bar_accepted = False
+        prefix = f"[{self.symbol}] " if self.symbol else ""
+        msg = f"{prefix}RollingATR rejected invalid bar: {reason}"
+        logger.warning(msg)
+        if self._on_invalid_bar is not None:
+            try:
+                self._on_invalid_bar(msg)
+            except Exception as exc:
+                logger.warning("RollingATR on_invalid_bar callback failed: %s", exc)
+        return self.value
 
     def update(self, high: float, low: float, close: float) -> float:
+        if (
+            isinstance(high, bool)
+            or isinstance(low, bool)
+            or isinstance(close, bool)
+            or not (math.isfinite(high) and math.isfinite(low) and math.isfinite(close))
+        ):
+            return self._reject_bar(f"non_finite_ohlc (high={high!r}, low={low!r}, close={close!r})")
+        if high <= 0.0 or low <= 0.0 or close <= 0.0:
+            return self._reject_bar(f"non_positive_ohlc (high={high}, low={low}, close={close})")
+        if high < low:
+            return self._reject_bar(f"inverted_high_low (high={high} < low={low})")
+
         if self._prev_close is None:
             tr = max(0.0, high - low)
         else:
@@ -69,8 +115,11 @@ class RollingATR:
                 abs(high - self._prev_close),
                 abs(low - self._prev_close),
             )
+        if not math.isfinite(tr):
+            return self._reject_bar(f"non_finite_true_range (tr={tr!r})")
         self._trs.append(tr)
-        self._prev_close = close
+        self._prev_close = float(close)
+        self.last_bar_accepted = True
         return self.value
 
     @property
@@ -282,6 +331,8 @@ class DeepBidStrategyLogic:
         coordinator: StrategyExecutionCoordinator,
         price_precision_by_symbol: dict[str, int] | None = None,
         symbol_precision_map: Mapping[str, SymbolPrecision] | None = None,
+        *,
+        on_invalid_bar: Callable[[str], None] | None = None,
     ) -> None:
         self.params = params
         self.coordinator = coordinator
@@ -291,6 +342,7 @@ class DeepBidStrategyLogic:
         self.symbol_precision_map: dict[str, SymbolPrecision] = {
             k.upper(): v for k, v in (symbol_precision_map or {}).items()
         }
+        self._on_invalid_bar = on_invalid_bar
         self._detectors: dict[str, LiquidationPulseDetector] = {}
         self._atrs: dict[str, RollingATR] = {}
         self._seq = 0
@@ -314,7 +366,11 @@ class DeepBidStrategyLogic:
     def _atr(self, symbol: str) -> RollingATR:
         sym = symbol.upper()
         if sym not in self._atrs:
-            self._atrs[sym] = RollingATR(self.params.atr_lookback_bars)
+            self._atrs[sym] = RollingATR(
+                self.params.atr_lookback_bars,
+                on_invalid_bar=self._on_invalid_bar,
+                symbol=sym,
+            )
         return self._atrs[sym]
 
     def on_bar(self, symbol: str, high: float, low: float, close: float) -> float:

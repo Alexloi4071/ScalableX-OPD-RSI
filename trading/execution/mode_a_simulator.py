@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -34,6 +35,9 @@ from trading.strategies.deep_bid_strategy import (
     evaluate_triple_barrier_exit,
 )
 from trading.strategies.strategy_config import DeepBidStrategyParams
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -97,7 +101,9 @@ class ModeAExecutionSimulator:
         order_notional_usdt: float | None = None,
         default_funding_rate: float = 0.0,
         on_btc_crash_cb: Callable[[str], None] | None = None,
+        on_btc_feed_stall_cb: Callable[[str], None] | None = None,
         on_kill_switch_cb: Callable[[str], None] | None = None,
+        on_malformed_event_cb: Callable[[str], None] | None = None,
     ) -> None:
         if not math.isfinite(simulated_latency_ms) or simulated_latency_ms < 0.0:
             raise ValueError(f"simulated_latency_ms must be finite >= 0, got {simulated_latency_ms}")
@@ -114,7 +120,13 @@ class ModeAExecutionSimulator:
         self.order_notional_usdt = order_notional_usdt
         self.default_funding_rate = float(default_funding_rate)
         self._on_btc_crash_cb = on_btc_crash_cb
+        self._on_btc_feed_stall_cb = on_btc_feed_stall_cb
         self._on_kill_switch_cb = on_kill_switch_cb
+        self._on_malformed_event_cb = on_malformed_event_cb
+
+        # S5-2: Malformed / NaN isolation counters
+        self.isolated_btc_nan_count: int = 0
+        self.isolated_malformed_events_count: int = 0
 
         # Independent simulated exchange ledger (NEVER copied from fsm_store!)
         self._exchange_positions_qty: dict[str, float] = {}
@@ -204,8 +216,24 @@ class ModeAExecutionSimulator:
                     pos = self.fsm_store.get(rid)
                     if pos is not None and pos.state == PositionState.CANCELING:
                         self.fsm_store.transition(rid, PositionState.IDLE, ts)
+                # Release any remaining resting exposure reservation now that order is terminal
+                self.coordinator.on_order_terminal(rid, reason="resting_order_canceled", now_utc=ts)
                 # Remove from resting book (if partially filled, position remains IN_POSITION with filled_qty)
                 self._resting_orders.pop(rid, None)
+
+        # 1b. S5-4: Active BTC feed stall guard -> cancel all un-canceled resting buys when feed > max age
+        if self._resting_orders and self.order_guard.correlation_guard.require_fresh_btc_feed:
+            feed_health = self.order_guard.correlation_guard.check_btc_feed_stall(ts)
+            if feed_health.stalled:
+                newly_requested = False
+                for rid, order in list(self._resting_orders.items()):
+                    if order.cancel_requested_at is None:
+                        self._request_cancel_resting(rid, ts)
+                        newly_requested = True
+                if newly_requested:
+                    cb = self._on_btc_feed_stall_cb or self._on_btc_crash_cb
+                    if cb is not None:
+                        cb(feed_health.reason)
 
         # 2. Check resting order timeouts (order_resting_timeout_sec) across ALL symbols
         for rid, order in list(self._resting_orders.items()):
@@ -234,7 +262,9 @@ class ModeAExecutionSimulator:
         if rid in self._pending_exits:
             return
         # Stop any unfilled remainder of the entry order from filling further
-        self._resting_orders.pop(rid, None)
+        if rid in self._resting_orders:
+            self._resting_orders.pop(rid, None)
+            self.coordinator.on_order_terminal(rid, reason=f"exit_scheduled:{exit_reason}", now_utc=ts)
         pos = self.fsm_store.get(rid)
         if pos is not None and pos.state == PositionState.IN_POSITION:
             self.fsm_store.transition(rid, PositionState.CLOSING, ts)
@@ -297,7 +327,12 @@ class ModeAExecutionSimulator:
 
         self.equity_usdt = round(self.equity_usdt + rec.net_pnl_usdt, 6)
         self.order_guard.kelly_guard.current_equity_usdt = self.equity_usdt
-        daily_realized = self.order_guard.correlation_guard.record_realized_pnl(rec.net_pnl_usdt, ts)
+        daily_realized = self.order_guard.correlation_guard.record_realized_pnl(
+            rec.net_pnl_usdt,
+            ts,
+            source=f"exit_{exit_reason.lower()}",
+            reference_id=rid,
+        )
         ks = self.order_guard.correlation_guard.evaluate_daily_loss(
             daily_realized_pnl_usdt=daily_realized,
             unrealized_pnl_usdt=self.compute_unrealized_pnl(),
@@ -389,11 +424,31 @@ class ModeAExecutionSimulator:
         sym = ev.symbol.upper()
         p = ev.payload
 
-        # Advance due cancels, resting expiries, and TTL barriers on EVERY event
+        # Advance due cancels, resting expiries, BTC stall cancels, and TTL barriers on EVERY event
         self._process_due_actions(ts)
 
         if ev.event_type == "btc_price":
-            crash = self.order_guard.correlation_guard.record_btc_price(float(p["price"]), ts)
+            raw_px = p.get("price")
+            try:
+                btc_px = float(raw_px) if not isinstance(raw_px, bool) else float("nan")
+            except (TypeError, ValueError):
+                btc_px = float("nan")
+            if not math.isfinite(btc_px) or btc_px <= 0.0:
+                self.isolated_btc_nan_count += 1
+                self.isolated_malformed_events_count += 1
+                msg = f"Isolated non-finite/non-positive BTC price in simulator: raw={raw_px!r}"
+                logger.warning(msg)
+                if self._on_malformed_event_cb is not None:
+                    self._on_malformed_event_cb(msg)
+                return
+
+            event_ts = _ensure_utc(p["event_ts_utc"]) if isinstance(p.get("event_ts_utc"), datetime) else ts
+            raw_receipt = p.get("received_at_utc")
+            receipt_ts = _ensure_utc(raw_receipt) if isinstance(raw_receipt, datetime) else None
+
+            crash = self.order_guard.correlation_guard.record_btc_price(
+                btc_px, event_ts, received_at_utc=receipt_ts
+            )
             if crash.cancel_all_resting_buys:
                 for rid in list(self._resting_orders):
                     self._request_cancel_resting(rid, ts)
@@ -407,13 +462,15 @@ class ModeAExecutionSimulator:
 
         if ev.event_type == "depth":
             best_bid = float(p["best_bid"])
-            if best_bid > 0.0:
+            if math.isfinite(best_bid) and best_bid > 0.0:
                 self._last_best_bid[sym] = best_bid
                 if "queue_ahead_qty_at_limit" in p and p["queue_ahead_qty_at_limit"] is not None:
                     self._last_queue_override[sym] = float(p["queue_ahead_qty_at_limit"])
                 if "bids" in p and p["bids"]:
                     self._last_l2_bids[sym] = [(float(px), float(q)) for px, q in p["bids"]]
-                self.logic.on_depth_snapshot(sym, float(p["top5_bid_notional_usdt"]), ts)
+                top5 = float(p["top5_bid_notional_usdt"])
+                if math.isfinite(top5) and top5 >= 0.0:
+                    self.logic.on_depth_snapshot(sym, top5, ts)
             return
 
         if ev.event_type == "mark_price":
@@ -443,7 +500,10 @@ class ModeAExecutionSimulator:
             return
 
         if ev.event_type == "force_order":
-            self.logic.on_force_order(sym, str(p["side"]), float(p["notional_usdt"]), ts)
+            notional = float(p["notional_usdt"])
+            if not math.isfinite(notional) or notional <= 0.0:
+                return
+            self.logic.on_force_order(sym, str(p["side"]), notional, ts)
             self._try_new_entry(sym, ts)
             return
 
@@ -497,7 +557,10 @@ class ModeAExecutionSimulator:
                             entered_this_tick.add(rid)
                         else:
                             self.fsm_store.update_filled_qty(rid, order.filled_qty, ts)
+                        # S5-1: Shrink exposure reservation by filled notional, keeping resting remainder active
+                        self.coordinator.on_order_fill(rid, fill_qty * order.limit_price, ts)
                         if order.remaining_qty <= 1e-12:
+                            self.coordinator.on_order_terminal(rid, reason="fully_filled", now_utc=ts)
                             self._resting_orders.pop(rid, None)
 
             # 3. Evaluate Triple-Barrier exits for open positions (skip same-tick entries!)
@@ -555,6 +618,7 @@ class ModeAExecutionSimulator:
                 pos = self.fsm_store.get(rid)
                 if pos is not None and pos.state == PositionState.CANCELING:
                     self.fsm_store.transition(rid, PositionState.IDLE, ts)
+            self.coordinator.on_order_terminal(rid, reason="end_of_replay_cancel", now_utc=ts)
             self._resting_orders.pop(rid, None)
 
         # 2. Settle any already-triggered pending market exits first (preserve their true exit_reason)

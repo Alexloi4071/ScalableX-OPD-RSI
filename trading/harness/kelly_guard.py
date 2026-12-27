@@ -127,6 +127,74 @@ def verify_canary_proof_from_sources(
     return True, prog, "proof_verified"
 
 
+def validate_finite_yaml_tree(data: Any, *, source: str = "yaml", _prefix: str = "") -> None:
+    """
+    Fail-closed recursive scanner rejecting ANY NaN or Inf float anywhere inside a loaded YAML config.
+    Never substitutes 0.0 for NaN/Inf.
+    """
+    if isinstance(data, bool) or data is None:
+        return
+    if isinstance(data, float):
+        if not math.isfinite(data):
+            loc = _prefix or "<root>"
+            raise ValueError(f"Non-finite numeric value ({data!r}) in {source} at '{loc}'; refusing startup.")
+        return
+    if isinstance(data, dict):
+        for k, v in data.items():
+            sub = f"{_prefix}.{k}" if _prefix else str(k)
+            validate_finite_yaml_tree(v, source=source, _prefix=sub)
+        return
+    if isinstance(data, (list, tuple)):
+        for idx, item in enumerate(data):
+            sub = f"{_prefix}[{idx}]"
+            validate_finite_yaml_tree(item, source=source, _prefix=sub)
+
+
+def require_finite_float(
+    name: str,
+    value: Any,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    """Validate that value is a finite real number (not bool, NaN, or Inf) within optional bounds."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got bool {value!r}")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be finite (got {num!r}); refusing startup.")
+    if min_value is not None:
+        if strict_min and num <= min_value:
+            raise ValueError(f"{name} must be > {min_value} (got {num})")
+        if not strict_min and num < min_value:
+            raise ValueError(f"{name} must be >= {min_value} (got {num})")
+    if max_value is not None and num > max_value:
+        raise ValueError(f"{name} must be <= {max_value} (got {num})")
+    return num
+
+
+def require_int_in_range(name: str, value: Any, *, min_value: int, max_value: int | None = None) -> int:
+    """Validate that value is a finite integer (not bool, NaN, or Inf) within bounds."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, got bool {value!r}")
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(f"{name} must be a finite integer, got {value!r}")
+    try:
+        num = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite integer, got {value!r}") from exc
+    if num < min_value:
+        raise ValueError(f"{name} must be >= {min_value} (got {num})")
+    if max_value is not None and num > max_value:
+        raise ValueError(f"{name} must be <= {max_value} (got {num})")
+    return num
+
+
 @dataclass(frozen=True)
 class KellyLimits:
     initial_equity_usdt: float = 1000.0
@@ -139,22 +207,34 @@ class KellyLimits:
     ratchet_scale_up_hour_cst: int = 3
     default_hard_stop_pct: float = 0.025
 
+    def __post_init__(self) -> None:
+        require_finite_float("initial_equity_usdt", self.initial_equity_usdt, min_value=0.0, strict_min=True)
+        require_finite_float("canary_order_usdt", self.canary_order_usdt, min_value=0.0, strict_min=True)
+        require_int_in_range("canary_min_trades", self.canary_min_trades, min_value=1)
+        require_int_in_range("canary_min_days", self.canary_min_days, min_value=1)
+        require_finite_float("kelly_fraction", self.kelly_fraction, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float("kelly_max_order_pct", self.kelly_max_order_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float("kelly_max_order_usdt", self.kelly_max_order_usdt, min_value=0.0, strict_min=True)
+        require_int_in_range("ratchet_scale_up_hour_cst", self.ratchet_scale_up_hour_cst, min_value=0, max_value=23)
+        require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
+
     @classmethod
     def from_yaml(cls, path: Path | str = "config/risk_limits.yaml") -> "KellyLimits":
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        validate_finite_yaml_tree(raw, source=str(path))
         acct = raw["account"]
         ps = raw["position_sizing"]
         rlb = raw.get("rollout_and_loss_budget", {})
         return cls(
-            initial_equity_usdt=float(acct["initial_equity_usdt"]),
-            canary_order_usdt=float(ps["canary_order_usdt"]),
-            canary_min_trades=int(ps["canary_min_trades"]),
-            canary_min_days=int(ps["canary_min_days"]),
-            kelly_fraction=float(ps["kelly_fraction"]),
-            kelly_max_order_pct=float(ps["kelly_max_order_pct"]),
-            kelly_max_order_usdt=float(ps["kelly_max_order_usdt"]),
-            ratchet_scale_up_hour_cst=int(ps["ratchet_scale_up_hour_cst"]),
-            default_hard_stop_pct=float(rlb.get("default_hard_stop_pct", 0.025)),
+            initial_equity_usdt=require_finite_float("account.initial_equity_usdt", acct["initial_equity_usdt"], min_value=0.0, strict_min=True),
+            canary_order_usdt=require_finite_float("position_sizing.canary_order_usdt", ps["canary_order_usdt"], min_value=0.0, strict_min=True),
+            canary_min_trades=require_int_in_range("position_sizing.canary_min_trades", ps["canary_min_trades"], min_value=1),
+            canary_min_days=require_int_in_range("position_sizing.canary_min_days", ps["canary_min_days"], min_value=1),
+            kelly_fraction=require_finite_float("position_sizing.kelly_fraction", ps["kelly_fraction"], min_value=0.0, max_value=1.0, strict_min=True),
+            kelly_max_order_pct=require_finite_float("position_sizing.kelly_max_order_pct", ps["kelly_max_order_pct"], min_value=0.0, max_value=1.0, strict_min=True),
+            kelly_max_order_usdt=require_finite_float("position_sizing.kelly_max_order_usdt", ps["kelly_max_order_usdt"], min_value=0.0, strict_min=True),
+            ratchet_scale_up_hour_cst=require_int_in_range("position_sizing.ratchet_scale_up_hour_cst", ps["ratchet_scale_up_hour_cst"], min_value=0, max_value=23),
+            default_hard_stop_pct=require_finite_float("rollout_and_loss_budget.default_hard_stop_pct", rlb.get("default_hard_stop_pct", 0.025), min_value=0.0, max_value=1.0, strict_min=True),
         )
 
 

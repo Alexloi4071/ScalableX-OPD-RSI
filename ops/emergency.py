@@ -52,12 +52,14 @@ class EmergencyActionResult:
     message: str = ""
     alert_sent: bool | None = None
     alert_error: str | None = None
+    realized_pnl_booked_usdt: float = 0.0
 
 
 class SandboxFsmBrokerAdapter:
     """
     Concrete broker adapter backed ONLY by local SQLite WAL PositionStateMachineStore (+ optional coordinator).
     Does NOT send live exchange REST cancel/flatten orders; `execution_scope` makes this explicit.
+    S5-3: Books realistic emergency-flatten realized PnL back into CorrelationGuard's persistent ledger.
     """
 
     execution_scope: str = "local_sqlite_fsm_only"
@@ -68,10 +70,27 @@ class SandboxFsmBrokerAdapter:
         *,
         fsm_store: PositionStateMachineStore | None = None,
         coordinator: StrategyExecutionCoordinator | None = None,
+        correlation_guard: CorrelationGuard | None = None,
+        price_provider: Any = None,
+        maker_fee_rate: float = 0.0002,
+        taker_fee_rate: float = 0.0005,
+        slippage_rate: float = 0.0007,
     ) -> None:
         self.db_path = Path(db_path)
         self.fsm_store = fsm_store or PositionStateMachineStore(self.db_path)
         self.coordinator = coordinator
+        self.correlation_guard = correlation_guard or (
+            coordinator.order_guard.correlation_guard if coordinator is not None else None
+        )
+        self.price_provider = price_provider
+        self.maker_fee_rate = float(maker_fee_rate)
+        self.taker_fee_rate = float(taker_fee_rate)
+        self.slippage_rate = float(slippage_rate)
+        self.last_flatten_records: list[tuple[str, float]] = []
+        self.last_flatten_pnl_usdt: float = 0.0
+
+    def set_price_provider(self, price_provider: Any) -> None:
+        self.price_provider = price_provider
 
     def _reload_if_detached(self) -> None:
         # Always synchronize with latest SQLite WAL rows before counting/cancelling
@@ -86,31 +105,79 @@ class SandboxFsmBrokerAdapter:
                 if pos.state in (PositionState.PLACING, PositionState.RESTING):
                     self.fsm_store.transition(pos.rollout_id, PositionState.CANCELING, now)
                 self.fsm_store.transition(pos.rollout_id, PositionState.IDLE, now)
+                if self.coordinator is not None:
+                    self.coordinator.on_order_terminal(pos.rollout_id, reason=f"emergency_cancel:{reason}", now_utc=now)
                 canceled.append(pos.rollout_id)
             elif pos.state == PositionState.CANCELING:
                 self.fsm_store.transition(pos.rollout_id, PositionState.IDLE, now)
+                if self.coordinator is not None:
+                    self.coordinator.on_order_terminal(pos.rollout_id, reason=f"emergency_cancel:{reason}", now_utc=now)
                 canceled.append(pos.rollout_id)
         return canceled
 
     def flatten_all_positions(self, reason: str = "") -> list[str]:
+        import math
+
         self._reload_if_detached()
         now = datetime.now(timezone.utc)
         flattened: list[str] = []
+        self.last_flatten_records = []
+        self.last_flatten_pnl_usdt = 0.0
         for pos in list(self.fsm_store.open_positions()):
             if pos.state in (PositionState.IN_POSITION, PositionState.CLOSING):
-                if self.coordinator is not None and pos.entry_price is not None:
-                    self.coordinator.finalize_exit(
-                        rollout_id=pos.rollout_id,
-                        exit_price=pos.entry_price,
-                        exit_ts_utc=now,
-                        exit_reason="KILL_SWITCH",
-                        fee_usdt=0.0,
-                        metadata={"emergency_reason": reason},
+                ref_px: float | None = None
+                if callable(self.price_provider):
+                    try:
+                        cand = self.price_provider(pos.symbol)
+                        if cand is not None and math.isfinite(float(cand)) and float(cand) > 0.0:
+                            ref_px = float(cand)
+                    except Exception:
+                        ref_px = None
+
+                if ref_px is not None:
+                    if pos.side.upper() == "BUY":
+                        exec_px = ref_px * (1.0 - self.slippage_rate)
+                    else:
+                        exec_px = ref_px * (1.0 + self.slippage_rate)
+                    fee_usdt = (
+                        (pos.entry_price * pos.qty * self.maker_fee_rate) + (exec_px * pos.qty * self.taker_fee_rate)
+                        if (pos.entry_price is not None and pos.qty is not None)
+                        else 0.0
                     )
                 else:
+                    exec_px = pos.entry_price if pos.entry_price is not None else 0.0
+                    fee_usdt = 0.0
+
+                realized_pnl = 0.0
+                if self.coordinator is not None and pos.entry_price is not None:
+                    rec = self.coordinator.finalize_exit(
+                        rollout_id=pos.rollout_id,
+                        exit_price=exec_px,
+                        exit_ts_utc=now,
+                        exit_reason="KILL_SWITCH",
+                        fee_usdt=fee_usdt,
+                        metadata={"emergency_reason": reason},
+                    )
+                    realized_pnl = float(rec.net_pnl_usdt)
+                else:
+                    if pos.entry_price is not None and pos.qty is not None:
+                        if pos.side.upper() == "BUY":
+                            gross = (exec_px - pos.entry_price) * pos.qty
+                        else:
+                            gross = (pos.entry_price - exec_px) * pos.qty
+                        realized_pnl = round(gross - fee_usdt, 6)
                     if pos.state == PositionState.IN_POSITION:
                         self.fsm_store.transition(pos.rollout_id, PositionState.CLOSING, now)
                     self.fsm_store.transition(pos.rollout_id, PositionState.CLOSED, now)
+                    if self.correlation_guard is not None:
+                        self.correlation_guard.record_realized_pnl(
+                            realized_pnl,
+                            now,
+                            source="emergency_flatten",
+                            reference_id=pos.rollout_id,
+                        )
+                self.last_flatten_records.append((pos.rollout_id, realized_pnl))
+                self.last_flatten_pnl_usdt = round(self.last_flatten_pnl_usdt + realized_pnl, 6)
                 flattened.append(pos.symbol)
         return flattened
 
@@ -322,11 +389,31 @@ class EmergencyExecutor:
             errors.append(f"cancel_all_orders_error: {type(exc).__name__}: {exc}")
 
         # Step 3: Flatten all open positions (always attempt even if cancel failed)
+        realized_pnl_booked = 0.0
         try:
             f_res = self.broker.flatten_all_positions(reason)
             if asyncio.iscoroutine(f_res):
                 f_res = await f_res
             flattened = list(f_res or [])
+            flatten_records = getattr(self.broker, "last_flatten_records", None)
+            if isinstance(flatten_records, list) and flatten_records:
+                for rid, pnl in flatten_records:
+                    self.correlation_guard.record_realized_pnl(
+                        float(pnl),
+                        now,
+                        source="emergency_flatten",
+                        reference_id=str(rid),
+                    )
+                    realized_pnl_booked = round(realized_pnl_booked + float(pnl), 6)
+            else:
+                broker_pnl = getattr(self.broker, "last_flatten_pnl_usdt", None)
+                if isinstance(broker_pnl, (int, float)) and abs(float(broker_pnl)) > 1e-12:
+                    self.correlation_guard.record_realized_pnl(
+                        float(broker_pnl),
+                        now,
+                        source="emergency_flatten",
+                    )
+                    realized_pnl_booked = round(float(broker_pnl), 6)
         except Exception as exc:
             errors.append(f"flatten_all_positions_error: {type(exc).__name__}: {exc}")
 
@@ -368,6 +455,7 @@ class EmergencyExecutor:
                 message=f"緊急處置失敗（{alert_note}）：{detail}",
                 alert_sent=alert_ok,
                 alert_error=alert_err,
+                realized_pnl_booked_usdt=realized_pnl_booked,
             )
 
         if self._is_local_sqlite_broker():
@@ -389,6 +477,7 @@ class EmergencyExecutor:
             remaining_orders=0,
             remaining_positions=0,
             message=msg,
+            realized_pnl_booked_usdt=realized_pnl_booked,
         )
 
     async def execute_kill(self, reason: str = "discord_kill") -> EmergencyActionResult:

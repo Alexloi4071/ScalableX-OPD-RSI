@@ -50,7 +50,10 @@ class UniverseConfig:
 
     @classmethod
     def from_yaml(cls, path: Path | str) -> "UniverseConfig":
+        from trading.harness.kelly_guard import validate_finite_yaml_tree
+
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        validate_finite_yaml_tree(raw, source=str(path))
         u = raw["universe"]
         return cls(
             quote_asset=str(u["quote_asset"]),

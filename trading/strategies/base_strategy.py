@@ -566,12 +566,46 @@ class StrategyExecutionCoordinator:
         self.rollout_logger = rollout_logger
         self.strategy_version = strategy_version
         self.memory_hash = memory_hash
+        self._reservation_tokens: dict[str, str] = {}
         if risk_limits_hash is not None and str(risk_limits_hash).strip():
             self.risk_limits_hash = str(risk_limits_hash).strip()
         else:
             from rsi_core.chain import compute_risk_limits_hash
 
             self.risk_limits_hash = compute_risk_limits_hash("config/risk_limits.yaml")
+
+    def on_order_fill(self, rollout_id: str, filled_notional_usdt: float, now_utc: datetime) -> float:
+        """Reduce resting exposure reservation by incremental fill notional while retaining resting remainder."""
+        token = self._reservation_tokens.get(rollout_id)
+        if token is None:
+            return 0.0
+        rem = self.order_guard.record_partial_fill(token, filled_notional_usdt, now_utc)
+        if rem <= 1e-9:
+            self._reservation_tokens.pop(rollout_id, None)
+        return rem
+
+    def on_order_terminal(self, rollout_id: str, reason: str, now_utc: datetime | None = None) -> None:
+        """Release any remaining resting exposure reservation when an order reaches a terminal state."""
+        token = self._reservation_tokens.pop(rollout_id, None)
+        if token is not None:
+            self.order_guard.release_reservation(token, reason=reason, now_utc=now_utc)
+
+    def _split_exposure_without_double_counting(self) -> tuple[dict[str, float], dict[str, float]]:
+        """
+        Split open FSM exposure into filled positions vs unreserved resting orders so orders
+        already tracked in CorrelationGuard's exposure_reservations table are never double-counted,
+        while recovered orders without a reservation token remain fully counted.
+        """
+        filled_active: dict[str, float] = {}
+        unreserved_resting: dict[str, float] = {}
+        for pos in self.fsm_store.open_positions():
+            if not pos.notional_usdt or pos.notional_usdt <= 0.0:
+                continue
+            if pos.state in (PositionState.IN_POSITION, PositionState.CLOSING):
+                filled_active[pos.symbol] = filled_active.get(pos.symbol, 0.0) + float(pos.notional_usdt)
+            elif pos.rollout_id not in self._reservation_tokens:
+                unreserved_resting[pos.symbol] = unreserved_resting.get(pos.symbol, 0.0) + float(pos.notional_usdt)
+        return filled_active, unreserved_resting
 
     def request_entry(
         self,
@@ -583,10 +617,11 @@ class StrategyExecutionCoordinator:
         exchange_leverage: int | None = None,
         exchange_margin_type: str | None = None,
     ) -> tuple[OrderApproval, ManagedPosition | None]:
-        active = self.fsm_store.active_positions_notional()
+        active, unreserved_resting = self._split_exposure_without_double_counting()
         approval = self.order_guard.validate_entry(
             intent=intent,
             active_positions_notional=active,
+            resting_orders_notional=unreserved_resting,
             equity_usdt=equity_usdt,
             now_utc=now_utc,
         )
@@ -606,23 +641,32 @@ class StrategyExecutionCoordinator:
             exchange_margin_type=exchange_margin_type,
         )
         if not consumed:
-            self.order_guard.release_reservation(approval.approval_token)
+            self.order_guard.release_reservation(
+                approval.approval_token, reason=f"consume_failed:{consume_reason}", now_utc=now_utc
+            )
             return OrderApproval(approved=False, reason=consume_reason), None
 
-        pos = self.fsm_store.create_placing(
-            rollout_id=rollout_id,
-            symbol=intent.symbol,
-            side=intent.side,
-            limit_price=intent.limit_price,
-            qty=intent.qty,
-            tp_price=intent.take_profit_price,
-            sl_price=approval.hard_stop_price,
-            ttl_deadline_utc=approval.ttl_deadline_utc,
-            strategy_version=self.strategy_version,
-            harness_hash=self.order_guard.harness_hash,
-            memory_hash=self.memory_hash,
-            now_utc=now_utc,
-        )
+        try:
+            pos = self.fsm_store.create_placing(
+                rollout_id=rollout_id,
+                symbol=intent.symbol,
+                side=intent.side,
+                limit_price=intent.limit_price,
+                qty=intent.qty,
+                tp_price=intent.take_profit_price,
+                sl_price=approval.hard_stop_price,
+                ttl_deadline_utc=approval.ttl_deadline_utc,
+                strategy_version=self.strategy_version,
+                harness_hash=self.order_guard.harness_hash,
+                memory_hash=self.memory_hash,
+                now_utc=now_utc,
+            )
+        except Exception:
+            self.order_guard.release_reservation(
+                approval.approval_token, reason="fsm_create_placing_failed", now_utc=now_utc
+            )
+            raise
+        self._reservation_tokens[rollout_id] = approval.approval_token
         return approval, pos
 
     def finalize_exit(
@@ -637,12 +681,13 @@ class StrategyExecutionCoordinator:
         metadata: dict[str, Any] | None = None,
     ) -> RolloutRecord:
         """
-        Atomic exit settlement (R4 P0 #17):
+        Atomic exit settlement (R4 P0 #17 + S5-1/S5-3):
           1. Only IN_POSITION or CLOSING may finalize exit (rejects ERROR_RETRY fake settlement).
           2. Transition IN_POSITION -> CLOSING first (persisted to WAL).
           3. Write RolloutRecord via RolloutLogger BEFORE transitioning to CLOSED.
              If log_rollout fails, position stays in CLOSING so it can be retried cleanly.
-          4. Only after log_rollout succeeds, transition CLOSING -> CLOSED.
+          4. Persist realized PnL idempotently to CorrelationGuard's daily PnL ledger (synchronous=FULL),
+             release any lingering entry reservation, and transition CLOSING -> CLOSED.
         """
         if exit_reason not in VALID_EXIT_REASONS:
             raise ValueError(f"Invalid exit_reason={exit_reason!r}")
@@ -676,6 +721,13 @@ class StrategyExecutionCoordinator:
             risk_limits_hash=self.risk_limits_hash,
             fallback_funding_rate=fallback_funding_rate,
             metadata=metadata,
+        )
+        self.on_order_terminal(rollout_id, reason=f"exit_{exit_reason.lower()}", now_utc=exit_ts_utc)
+        self.order_guard.correlation_guard.record_realized_pnl(
+            rec.net_pnl_usdt,
+            exit_ts_utc,
+            source=f"exit_{exit_reason.lower()}",
+            reference_id=rollout_id,
         )
         self.fsm_store.transition(rollout_id, PositionState.CLOSED, exit_ts_utc)
         return rec

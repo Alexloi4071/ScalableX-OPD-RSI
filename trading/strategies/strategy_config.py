@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+import math
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class DeepBidStrategyParams(BaseModel):
@@ -31,6 +33,13 @@ class DeepBidStrategyParams(BaseModel):
     # 止損懲罰滑點 (做法 A 模擬用)
     stop_loss_penalty_slippage: float = Field(default=0.0007, ge=0.0, le=0.05)
 
+    @field_validator("*", mode="after")
+    @classmethod
+    def _reject_non_finite_floats(cls, v: object) -> object:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"Strategy parameter must be finite, got {v!r}")
+        return v
+
 
 class BaseStrategyRuntimeConfig(BaseModel):
     """通用策略執行與對帳參數（回測與影子實盤 100% 共用）。"""
@@ -39,3 +48,10 @@ class BaseStrategyRuntimeConfig(BaseModel):
     memory_hash: str = Field(default="genesis", min_length=1)
     reconcile_interval_sec: float = Field(default=10.0, gt=0.0)
     recovery_timeout_sec: float = Field(default=3.0, gt=0.0)
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _reject_non_finite_floats(cls, v: object) -> object:
+        if isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"Runtime config parameter must be finite, got {v!r}")
+        return v

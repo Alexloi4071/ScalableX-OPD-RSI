@@ -31,7 +31,13 @@ from typing import Any, Callable, Mapping, Protocol
 import yaml
 
 from trading.harness.correlation_guard import CorrelationGuard, CorrelationLimits
-from trading.harness.kelly_guard import KellyGuard, KellyLimits
+from trading.harness.kelly_guard import (
+    KellyGuard,
+    KellyLimits,
+    require_finite_float,
+    require_int_in_range,
+    validate_finite_yaml_tree,
+)
 
 
 HARDCODED_REQUIRED_LEVERAGE = 1
@@ -187,14 +193,18 @@ class OrderGuardLimits:
                 f"Immutable harness violation: live_capital_unlocked must be strictly bool "
                 f"(got {type(self.live_capital_unlocked).__name__})"
             )
+        require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_int_in_range("max_ttl_minutes", self.max_ttl_minutes, min_value=1)
+        require_finite_float("approval_ttl_sec", self.approval_ttl_sec, min_value=0.0, strict_min=True)
 
     @classmethod
     def from_yaml(cls, path: Path | str = "config/risk_limits.yaml") -> "OrderGuardLimits":
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        validate_finite_yaml_tree(raw, source=str(path))
         acct = raw["account"]
         rlb = raw["rollout_and_loss_budget"]
 
-        lev = int(acct["leverage"])
+        lev = require_int_in_range("account.leverage", acct["leverage"], min_value=1)
         margin = str(acct["margin_type"]).upper().strip()
         if lev != HARDCODED_REQUIRED_LEVERAGE:
             raise ValueError(f"risk_limits.yaml leverage must be strictly 1 (got {lev})")
@@ -224,7 +234,13 @@ class OrderGuardLimits:
         return cls(
             required_leverage=lev,
             required_margin_type=margin,
-            default_hard_stop_pct=float(rlb["default_hard_stop_pct"]),
+            default_hard_stop_pct=require_finite_float(
+                "rollout_and_loss_budget.default_hard_stop_pct",
+                rlb["default_hard_stop_pct"],
+                min_value=0.0,
+                max_value=1.0,
+                strict_min=True,
+            ),
             product_type=product_type,
             live_capital_unlocked=live_unlocked,
         )
@@ -358,15 +374,14 @@ class OrderGuard:
         db_path: Path | str | None = None,
         *,
         require_fresh_btc_feed: bool = True,
-        allow_ephemeral_memory: bool = False,
         execution_mode: ExecutionMode = ExecutionMode.SANDBOX,
         exchange_verifier: ExchangeModeVerifier | None = None,
         registry_path: Path | str | None = None,
     ) -> "OrderGuard":
-        if db_path is None and not allow_ephemeral_memory:
+        if db_path is None:
             raise ValueError(
                 "OrderGuard.from_config requires a persistent db_path (SQLite WAL); "
-                "pass allow_ephemeral_memory=True only for isolated tests."
+                "ephemeral in-memory mode is forbidden."
             )
         k_limits = KellyLimits.from_yaml(risk_limits_path)
         c_limits = CorrelationLimits.from_yaml(risk_limits_path)
@@ -377,7 +392,6 @@ class OrderGuard:
                 c_limits,
                 db_path=db_path,
                 require_fresh_btc_feed=require_fresh_btc_feed,
-                allow_ephemeral_memory=allow_ephemeral_memory,
             ),
             limits=o_limits,
             harness_hash=compute_harness_hash(risk_limits_path=risk_limits_path),
@@ -404,12 +418,38 @@ class OrderGuard:
                 )
         return True, "ok"
 
-    def release_reservation(self, approval_token: str) -> None:
-        """Release an unused approval reservation (e.g., if order submission was cancelled)."""
+    def record_partial_fill(
+        self,
+        approval_token: str,
+        filled_notional_usdt: float,
+        now_utc: datetime,
+    ) -> float:
+        """
+        Reduce resting exposure reservation by filled_notional_usdt after a partial/full fill.
+        Resting remainder stays reserved until order reaches terminal state (fully filled or canceled).
+        """
+        return self.correlation_guard.record_partial_fill(
+            reservation_id=approval_token,
+            filled_notional_usdt=filled_notional_usdt,
+            now_utc=now_utc,
+        )
+
+    def release_reservation(
+        self,
+        approval_token: str,
+        *,
+        reason: str = "order_canceled",
+        now_utc: datetime | None = None,
+    ) -> None:
+        """Release an unused or canceled approval reservation and persist audit record."""
         rec = self._pending_approvals.get(approval_token)
         if rec is not None:
             rec.consumed = True
-        self.correlation_guard.release_reservation(approval_token)
+        self.correlation_guard.release_reservation(
+            approval_token,
+            reason=reason,
+            now_utc=now_utc,
+        )
 
     def validate_entry(
         self,
@@ -467,35 +507,13 @@ class OrderGuard:
                 reason=f"invalid_ttl_minutes ({intent.ttl_minutes}, allowed 1..{self.limits.max_ttl_minutes})",
             )
 
-        # 4. Compute & validate hard_stop_pct BEFORE reserving exposure
+        # 4. Compute & validate hard_stop_pct & hard_stop_price BEFORE reserving exposure
         stop_pct = intent.hard_stop_pct if intent.hard_stop_pct is not None else self.limits.default_hard_stop_pct
         if not math.isfinite(stop_pct) or stop_pct <= 0.0 or stop_pct > self.limits.default_hard_stop_pct:
             return OrderApproval(
                 approved=False,
                 reason=f"invalid_or_non_finite_hard_stop_pct ({stop_pct}, max={self.limits.default_hard_stop_pct:.4f})",
             )
-
-        # 5. Enforce single-order notional cap via KellyGuard (and Stage 2 LIVE_CANARY hard cap $20)
-        k_ok, k_reason = self.kelly_guard.check_order_notional(intent.notional_usdt)
-        if not k_ok:
-            return OrderApproval(approved=False, reason=k_reason)
-        if self.execution_mode == ExecutionMode.LIVE_CANARY and intent.notional_usdt > self.kelly_guard.limits.canary_order_usdt + 1e-9:
-            return OrderApproval(
-                approved=False,
-                reason=f"live_canary_order_exceeds_stage2_cap ({intent.notional_usdt:.2f} > {self.kelly_guard.limits.canary_order_usdt:.2f})",
-            )
-
-        # 6. Enforce concurrency, total exposure (+ resting + reservations), BTC freshness/cooldown, pause & kill switch
-        c_res = self.correlation_guard.check_new_entry(
-            symbol=intent.symbol,
-            new_notional_usdt=intent.notional_usdt,
-            active_positions_notional=active_positions_notional,
-            resting_orders_notional=resting_orders_notional,
-            equity_usdt=equity_usdt,
-            now_utc=now_utc,
-        )
-        if not c_res.allowed:
-            return OrderApproval(approved=False, reason=c_res.reason)
 
         raw_stop = intent.limit_price * (1.0 - stop_pct)
         if intent.price_tick_size is not None:
@@ -511,12 +529,36 @@ class OrderGuard:
         if not math.isfinite(hard_stop_price) or hard_stop_price <= 0.0:
             return OrderApproval(approved=False, reason="non_positive_or_non_finite_hard_stop_price")
 
+        # 5. Enforce single-order notional cap via KellyGuard (and Stage 2 LIVE_CANARY hard cap $20)
+        k_ok, k_reason = self.kelly_guard.check_order_notional(intent.notional_usdt)
+        if not k_ok:
+            return OrderApproval(approved=False, reason=k_reason)
+        if self.execution_mode == ExecutionMode.LIVE_CANARY and intent.notional_usdt > self.kelly_guard.limits.canary_order_usdt + 1e-9:
+            return OrderApproval(
+                approved=False,
+                reason=f"live_canary_order_exceeds_stage2_cap ({intent.notional_usdt:.2f} > {self.kelly_guard.limits.canary_order_usdt:.2f})",
+            )
+
         ttl_deadline = now_utc + timedelta(minutes=intent.ttl_minutes)
         intent_hash = compute_intent_hash(intent)
         token = secrets.token_urlsafe(16)
         expires_at = now_utc + timedelta(seconds=self.limits.approval_ttl_sec)
 
-        # Atomically bind token + reserve exposure so concurrent stale snapshots cannot over-allocate
+        # 6. S5-1: Atomically check concurrency + total exposure (+ resting + DB reservations)
+        #    AND reserve exposure under cross-process OS lock + SQLite BEGIN IMMEDIATE.
+        c_res = self.correlation_guard.check_and_reserve_entry(
+            reservation_id=token,
+            symbol=intent.symbol,
+            new_notional_usdt=intent.notional_usdt,
+            active_positions_notional=active_positions_notional,
+            resting_orders_notional=resting_orders_notional,
+            equity_usdt=equity_usdt,
+            now_utc=now_utc,
+            ttl_sec=self.limits.approval_ttl_sec,
+        )
+        if not c_res.allowed:
+            return OrderApproval(approved=False, reason=c_res.reason)
+
         self._pending_approvals[token] = _PendingApproval(
             token=token,
             intent_hash=intent_hash,
@@ -525,13 +567,6 @@ class OrderGuard:
             expires_at_utc=expires_at,
             execution_mode=self.execution_mode,
             consumed=False,
-        )
-        self.correlation_guard.reserve_exposure(
-            reservation_id=token,
-            symbol=intent.symbol,
-            notional_usdt=intent.notional_usdt,
-            now_utc=now_utc,
-            ttl_sec=self.limits.approval_ttl_sec,
         )
 
         return OrderApproval(
@@ -559,6 +594,8 @@ class OrderGuard:
           - token exists, unconsumed, unexpired, and matches exact SHA-256 intent_hash
           - authoritative ExchangeModeVerifier confirms live exchange leverage == 1 and marginType == ISOLATED
             (fail-closed on timeout, exception, missing fields, or mismatch)
+        S5-1: On success, transitions exposure reservation to CONSUMED_RESTING (does NOT release it)
+        so resting/partial-fill remainder stays counted until order reaches terminal state.
         """
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
@@ -568,7 +605,7 @@ class OrderGuard:
             isinstance(intent.execution_mode, ExecutionMode) and intent.execution_mode.is_live
         ):
             if self.limits.live_capital_unlocked is not True:
-                self.release_reservation(approval_token)
+                self.release_reservation(approval_token, reason="live_capital_locked", now_utc=now_utc)
                 return (
                     False,
                     "live_capital_locked: product_authorization.live_capital_unlocked is not strictly True",
@@ -581,10 +618,13 @@ class OrderGuard:
             return False, "approval_token_already_consumed"
         if now_utc > rec.expires_at_utc:
             rec.consumed = True
-            self.correlation_guard.release_reservation(approval_token)
+            self.correlation_guard.expire_stale_reservations(now_utc)
+            self.correlation_guard.release_reservation(
+                approval_token, reason="approval_token_expired", now_utc=now_utc
+            )
             return False, "approval_token_expired"
         if rec.execution_mode != self.execution_mode:
-            self.release_reservation(approval_token)
+            self.release_reservation(approval_token, reason="execution_mode_changed", now_utc=now_utc)
             return False, "execution_mode_changed_after_approval"
 
         try:
@@ -596,16 +636,16 @@ class OrderGuard:
 
         # S1-3: Mandatory authoritative exchange leverage / margin_type verification (fail-closed)
         if self.execution_mode.is_live and isinstance(self.exchange_verifier, SandboxModeVerifier):
-            self.release_reservation(approval_token)
+            self.release_reservation(approval_token, reason="sandbox_verifier_forbidden", now_utc=now_utc)
             return False, "exchange_mode_verification_failed: SandboxModeVerifier forbidden in live mode"
         try:
             verified = self.exchange_verifier.verify_symbol_mode(intent.symbol)
         except Exception as exc:
-            self.release_reservation(approval_token)
+            self.release_reservation(approval_token, reason="exchange_verifier_error", now_utc=now_utc)
             return False, f"exchange_mode_verification_failed: {type(exc).__name__}: {exc}"
 
         if int(verified.leverage) != self.limits.required_leverage or int(verified.leverage) != int(intent.leverage):
-            self.release_reservation(approval_token)
+            self.release_reservation(approval_token, reason="exchange_leverage_mismatch", now_utc=now_utc)
             return (
                 False,
                 f"exchange_leverage_mismatch (verified={verified.leverage}x, required={self.limits.required_leverage}x)",
@@ -614,7 +654,7 @@ class OrderGuard:
             str(verified.margin_type).upper().strip() != self.limits.required_margin_type
             or str(verified.margin_type).upper().strip() != intent.margin_type.upper().strip()
         ):
-            self.release_reservation(approval_token)
+            self.release_reservation(approval_token, reason="exchange_margin_type_mismatch", now_utc=now_utc)
             return (
                 False,
                 f"exchange_margin_type_mismatch (verified={verified.margin_type}, required={self.limits.required_margin_type})",
@@ -627,7 +667,12 @@ class OrderGuard:
             return False, f"exchange_margin_type_mismatch (got {exchange_margin_type}, required {self.limits.required_margin_type})"
 
         rec.consumed = True
-        self.correlation_guard.release_reservation(approval_token)
+        order_exp = now_utc + timedelta(minutes=int(intent.ttl_minutes))
+        self.correlation_guard.mark_reservation_consumed(
+            approval_token,
+            now_utc=now_utc,
+            order_expires_at_utc=order_exp,
+        )
         return True, "ok"
 
     @staticmethod
