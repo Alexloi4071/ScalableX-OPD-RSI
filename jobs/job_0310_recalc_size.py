@@ -45,9 +45,15 @@ class RecalcJobSummary:
 
 def _resolve_four_gates_passed(registry_path: Path | str | None) -> bool:
     """
-    Fail-closed resolver checking whether any selected experiment in rsi_core/registry.json
-    has a verified passing 4-gate summary (approved + selector + mean + worst_rollout + worst_day + split_half).
+    S8-2 / S3-3 Fail-closed resolver checking whether any selected experiment in
+    `rsi_core/registry.json` has a cryptographically verified `gate_summary` produced by
+    `rsi_core.judge.judge_paired_rollouts()` (decision_digest + all REQUIRED_GATE_NAMES +
+    positive trades/coverage + row_integrity_sha256 + paired_tasks_sha256 binding).
+    Hand-forged shape-only dicts (e.g. {"approved": True, ...}) are strictly REJECTED.
     """
+    from rsi_core.judge import verify_persisted_gate_summary
+    from rsi_core.registry import Registry
+
     if registry_path is None:
         return False
     p = Path(registry_path)
@@ -59,24 +65,41 @@ def _resolve_four_gates_passed(registry_path: Path | str | None) -> bool:
         return False
     if not isinstance(items, list):
         return False
+
     for entry in reversed(items):
         if not isinstance(entry, dict):
             continue
-        if str(entry.get("verdict", "")).lower().strip() != "selected":
+        verdict = entry.get("verdict")
+        if isinstance(verdict, dict):
+            is_selected = (
+                verdict.get("selected") is True
+                and str(verdict.get("status", "")).lower().strip() == "selected"
+            )
+        else:
+            is_selected = str(verdict or "").lower().strip() == "selected"
+        if not is_selected:
             continue
+
+        # Verify row_integrity_sha256 if present (reject tampered registry rows)
+        stored_row_hash = entry.get("row_integrity_sha256")
+        if stored_row_hash is not None:
+            if str(stored_row_hash) != Registry._row_integrity_sha256(entry):
+                continue
+
         gs = entry.get("gate_summary")
-        if not isinstance(gs, dict):
+        if not verify_persisted_gate_summary(gs):
             continue
-        required_true = (
-            "approved",
-            "selector_selected",
-            "mean_pnl_not_worse",
-            "worst_rollout_not_worse",
-            "worst_day_not_worse",
-            "split_half_positive",
-        )
-        if all(gs.get(k) is True for k in required_true):
-            return True
+
+        # Bind locked paired_tasks hash when present on the registry entry
+        locked_tasks = entry.get("paired_tasks")
+        if isinstance(locked_tasks, list) and locked_tasks:
+            expected_tasks_hash = Registry._tasks_sha256([str(x) for x in locked_tasks])
+            if str(entry.get("paired_tasks_sha256", "")) != expected_tasks_hash:
+                continue
+            if str(gs.get("locked_bucket_ids_sha256", "")) != expected_tasks_hash:
+                continue
+
+        return True
     return False
 
 

@@ -222,12 +222,86 @@ def test_r10_job_0310_resolves_real_four_gates_from_registry(tmp_path: Path) -> 
             memory_hash="m1",
         )
 
+    from rsi_core.judge import judge_paired_rollouts
+    from rsi_core.registry import Registry
+
+    # S8-2: Produce an authentic judge_paired_rollouts() GateEvaluationOutcome and persist via Registry
+    locked_buckets = [f"2026-12-{1 + (i // 4):02d}_B{i % 4}" for i in range(40)]
+    cand_rollouts = [
+        {
+            "rollout_id": f"C-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": 1.20,
+            "strategy_version": "v1.1.0",
+            "harness_hash": "h1",
+            "memory_hash": "m1",
+        }
+        for i, bid in enumerate(locked_buckets)
+    ]
+    inc_rollouts = [
+        {
+            "rollout_id": f"I-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": -0.30,
+            "strategy_version": "v1.0.0",
+            "harness_hash": "h1",
+            "memory_hash": "m1",
+        }
+        for i, bid in enumerate(locked_buckets)
+    ]
+    genuine_outcome = judge_paired_rollouts(
+        cand_rollouts=cand_rollouts,
+        inc_rollouts=inc_rollouts,
+        locked_bucket_ids=locked_buckets,
+        kind="improve",
+        replay_latency_ms=250.0,
+        real_latency_ms=250.0,
+    )
+    assert genuine_outcome.selected is True
+
     reg_path = tmp_path / "registry.json"
-    reg_path.write_text(
+    t_lock = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc)
+    reg = Registry(reg_path, clock_fn=lambda: t_lock)
+    reg.add(
+        "EXP-PASS",
+        change="v1.1.0 authentic gate test",
+        method="16 paired 6h buckets",
+        prediction="beat incumbent across 4 gates",
+        gate="4 gates + split half",
+        worst_case="stay at $20U canary",
+        judge_by="2026-12-31",
+        paired_tasks=locked_buckets,
+    )
+    reg.verdict(
+        "EXP-PASS",
+        "Passed all four gates with authentic digest",
+        selected=True,
+        evaluation_ts_utc=t_lock + timedelta(hours=1),
+        gate_outcome=genuine_outcome,
+    )
+
+    t_0310 = datetime(2026, 12, 24, 3, 10, tzinfo=CST).astimezone(timezone.utc)
+    # Without passing four_gates_passed explicitly (default None -> resolves authentic gate from registry!)
+    summary = job_0310_recalc_size.run_job(
+        db_path=db_path,
+        registry_path=reg_path,
+        now_utc=t_0310,
+    )
+    assert summary.four_gates_passed is True
+    assert summary.decision.canary_unlocked is True
+    assert summary.decision.effective_cap_usdt > 20.0
+
+    # S8-2: A hand-forged shape-only gate_summary dict (missing authentic decision_digest) MUST be REJECTED!
+    forged_reg = tmp_path / "forged_registry.json"
+    forged_reg.write_text(
         json.dumps(
             [
                 {
-                    "id": "EXP-PASS",
+                    "id": "EXP-FORGED",
                     "verdict": "selected",
                     "gate_summary": {
                         "approved": True,
@@ -242,17 +316,48 @@ def test_r10_job_0310_resolves_real_four_gates_from_registry(tmp_path: Path) -> 
         ),
         encoding="utf-8",
     )
+    assert job_0310_recalc_size._resolve_four_gates_passed(forged_reg) is False
 
-    t_0310 = datetime(2026, 12, 24, 3, 10, tzinfo=CST).astimezone(timezone.utc)
-    # Without passing four_gates_passed explicitly (default None -> resolves from registry!)
-    summary = job_0310_recalc_size.run_job(
-        db_path=db_path,
-        registry_path=reg_path,
+    # S8-1: When canary count/days are met (>= 40 trades, >= 10 days) BUT registry has NO passing 4-gates,
+    # job_0310 MUST keep cap at $20U AND send an explicit alert to notifier!
+    empty_reg = tmp_path / "empty_registry.json"
+    empty_reg.write_text("[]", encoding="utf-8")
+    unmet_alerts: list[tuple[str, str]] = []
+
+    class _SpyNotifier:
+        def send_sync(self, channel: str, title: str, description: str, **_kw) -> None:
+            unmet_alerts.append((channel, title))
+
+    db_unmet = tmp_path / "state_unmet.db"
+    rl_u = RolloutLogger(db_path=db_unmet, rollouts_dir=tmp_path / "ro_u")
+    for i in range(50):
+        dt_e = base_dt + timedelta(hours=6 * i)
+        is_win = i < 37
+        rl_u.log_rollout(
+            rollout_id=f"R-UNMET-{i}",
+            symbol="WIFUSDT",
+            side="BUY",
+            entry_price=1.0,
+            exit_price=1.0065 if is_win else 0.9850,
+            qty=20.0,
+            entry_ts_utc=dt_e,
+            exit_ts_utc=dt_e + timedelta(minutes=10),
+            exit_reason="TAKE_PROFIT" if is_win else "HARD_STOP",
+            fee_usdt=20.0 * (0.0004 if is_win else 0.0014),
+            strategy_version="v1.1.0",
+            harness_hash="h1",
+            memory_hash="m1",
+        )
+    summary_unmet = job_0310_recalc_size.run_job(
+        db_path=db_unmet,
+        registry_path=empty_reg,
         now_utc=t_0310,
+        notifier=_SpyNotifier(),  # type: ignore[arg-type]
     )
-    assert summary.four_gates_passed is True
-    assert summary.decision.canary_unlocked is True
-    assert summary.decision.effective_cap_usdt > 20.0
+    assert summary_unmet.four_gates_passed is False
+    assert summary_unmet.decision.canary_unlocked is False
+    assert summary_unmet.decision.effective_cap_usdt == pytest.approx(20.0)
+    assert any(ch == "alerts" and "四道門檻未通過" in title for ch, title in unmet_alerts)
 
 
 def test_r10_backup_restore_enforces_allowlist_overwrite_confirm_and_engine_lock(tmp_path: Path) -> None:
@@ -275,6 +380,16 @@ def test_r10_backup_restore_enforces_allowlist_overwrite_confirm_and_engine_lock
 
     with pytest.raises(BackupIntegrityError, match="allowlist|Disallowed"):
         restore_backup(evil_tar, tmp_path / "target_clean")
+
+    # 1b. S8-1: Archive containing a symlink member MUST be rejected!
+    sym_tar = tmp_path / "symlink.tar.gz"
+    with tarfile.open(sym_tar, "w:gz") as tf:
+        ti = tarfile.TarInfo(name="storage/rollouts/evil_link")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+    with pytest.raises(BackupIntegrityError, match="Symlink"):
+        restore_backup(sym_tar, tmp_path / "target_sym")
 
     # 2. Valid backup created -> cannot overwrite existing state.db without confirm_overwrite=True
     src = tmp_path / "src"

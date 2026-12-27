@@ -202,25 +202,65 @@ def test_s1_2_canary_staged_unlock_and_restart_revokes_tampered_db_flag(tmp_path
     assert stages["stage_2_live_canary"]["max_order_usdt"] == 20.0
     assert stages["stage_3_live_kelly"]["max_order_usdt"] == 80.0
 
+    from rsi_core.judge import judge_paired_rollouts
+    from rsi_core.registry import Registry
+
+    locked_buckets = [f"2026-12-{1 + (i // 4):02d}_B{i % 4}" for i in range(40)]
+    cand_r = [
+        {
+            "rollout_id": f"S1-C-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": 1.20,
+            "strategy_version": "v1.1.0",
+            "harness_hash": "h1",
+            "memory_hash": "m1",
+        }
+        for i, bid in enumerate(locked_buckets)
+    ]
+    inc_r = [
+        {
+            "rollout_id": f"S1-I-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": -0.30,
+            "strategy_version": "v1.0.0",
+            "harness_hash": "h1",
+            "memory_hash": "m1",
+        }
+        for i, bid in enumerate(locked_buckets)
+    ]
+    genuine_gate = judge_paired_rollouts(
+        cand_rollouts=cand_r,
+        inc_rollouts=inc_r,
+        locked_bucket_ids=locked_buckets,
+        kind="improve",
+        replay_latency_ms=250.0,
+        real_latency_ms=250.0,
+    )
+    assert genuine_gate.selected is True
+
     reg_pass = tmp_path / "reg_pass.json"
-    reg_pass.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "EXP-02",
-                    "verdict": "selected",
-                    "gate_summary": {
-                        "approved": True,
-                        "selector_selected": True,
-                        "mean_pnl_not_worse": True,
-                        "worst_rollout_not_worse": True,
-                        "worst_day_not_worse": True,
-                        "split_half_positive": True,
-                    },
-                }
-            ]
-        ),
-        encoding="utf-8",
+    t_lock = datetime(2026, 12, 25, 0, 0, tzinfo=timezone.utc)
+    reg_obj = Registry(reg_pass, clock_fn=lambda: t_lock)
+    reg_obj.add(
+        "EXP-02",
+        change="v1.1.0 staged canary test",
+        method="16 paired 6h buckets",
+        prediction="pass 4 gates",
+        gate="4 gates + split half",
+        worst_case="stay at $20U canary",
+        judge_by="2026-12-31",
+        paired_tasks=locked_buckets,
+    )
+    reg_obj.verdict(
+        "EXP-02",
+        "Authentic passing gate summary",
+        selected=True,
+        evaluation_ts_utc=t_lock + timedelta(hours=1),
+        gate_outcome=genuine_gate,
     )
     reg_fail = tmp_path / "reg_fail.json"
     reg_fail.write_text(json.dumps([{"id": "EXP-01", "verdict": "rejected"}]), encoding="utf-8")

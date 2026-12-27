@@ -180,9 +180,14 @@ def test_r4_backtest_tail_open_positions_marked_to_market_not_dropped(tmp_path: 
 
 def test_r4_backtest_and_sandbox_shared_simulator_zero_drift_c2_and_real_reconcile(tmp_path: Path) -> None:
     """
-    Acceptance C2: identical L2+trade event stream fed into offline replay AND the live sandbox
-    execution simulator produces bit-exact identical RolloutRecords; reconciliation compares FSM
-    against independent exchange ledger (detecting real drift, never self-reconciling).
+    S8-2 Honest Scope Disclosure — Offline Shared-Simulator Determinism ONLY (NOT Live C2 Sign-off):
+      - Verifies that feeding an identical offline event stream into `replay_strategy_events()`
+        (routed through Nautilus BacktestEngine + ModeAExecutionSimulator) and directly into
+        `ModeAExecutionSimulator` yields bit-exact identical RolloutRecords.
+      - Because both paths share `ModeAExecutionSimulator`, this is a regression guard against
+        offline wiring drift and does NOT verify live 24h mainnet WS recording vs offline replay
+        C2 parity (which remains UNVERIFIED pending A2/C2 live deployment).
+      - Also verifies independent exchange-ledger reconciliation detects phantom remote positions.
     """
     from trading.execution.mode_a_simulator import ModeAExecutionSimulator
 

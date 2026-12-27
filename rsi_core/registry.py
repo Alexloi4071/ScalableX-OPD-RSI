@@ -285,6 +285,7 @@ class Registry:
         at: str | None = None,
         evaluation_ts_utc: dt.datetime | None = None,
         status: str | None = None,
+        gate_outcome: Any | None = None,
     ) -> dict[str, Any]:
         """
         Record final write-once immutable verdict (S3-4):
@@ -294,6 +295,8 @@ class Registry:
           - `evaluation_ts_utc` is MANDATORY (fail-closed if omitted).
           - Verifies `paired_tasks_locked_at <= evaluation_ts_utc` when `paired_tasks` are locked
             (prevents post-hoc task locking).
+          - S8-2: When `gate_outcome` is supplied, validates its runtime judge seal and persists
+            canonical `gate_summary` bound to the row's locked `paired_tasks_sha256`.
         """
         row = self.get(rid)
         if row is None:
@@ -339,6 +342,22 @@ class Registry:
                     f"is earlier than paired_tasks_locked_at ({locked_dt.isoformat()})"
                 )
 
+        persisted_gate_summary: dict[str, Any] | None = None
+        if gate_outcome is not None:
+            from rsi_core.judge import serialize_gate_summary
+
+            persisted_gate_summary = serialize_gate_summary(gate_outcome)
+            if selected and persisted_gate_summary.get("selected") is not True:
+                raise ValueError(
+                    f"Cannot record selected=True verdict for {rid!r}: gate_outcome.selected is False"
+                )
+            if locked_tasks:
+                expected_lock_hash = self._tasks_sha256(locked_tasks)
+                if persisted_gate_summary.get("locked_bucket_ids_sha256") != expected_lock_hash:
+                    raise ValueError(
+                        f"Gate outcome locked_bucket_ids_sha256 mismatch for {rid!r}"
+                    )
+
         resolved_status = (status or ("selected" if selected else "rejected")).strip()
         entry = {
             "at": _today_cst(at),
@@ -349,6 +368,8 @@ class Registry:
             "recorded_at_utc": self._now_utc().isoformat(),
         }
         row["verdict"] = entry
+        if persisted_gate_summary is not None:
+            row["gate_summary"] = persisted_gate_summary
         self.legacy_unverified_ids.discard(rid)
         self.save()
         return entry

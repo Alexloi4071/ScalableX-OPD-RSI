@@ -177,26 +177,74 @@ async def test_dual_connection_seamless_handoff_deduplicates_and_closes_old() ->
         ws_reconnect_hours=0.00005,  # ~0.18s for fast test
         handoff_confirm_timeout_sec=2.0,
     )
+
+    def _on_event(ev: ParsedStreamEvent) -> None:
+        received.append(ev)
+        if ev.record.get("agg_trade_id") == 3:
+            ep.stop()
+
     ep = DualConnectionEndpoint(
         name="market",
         url="wss://fstream.binance.com/market/stream",
         streams=["btcusdt@aggTrade"],
-        on_event=received.append,
+        on_event=_on_event,
         config=cfg,
         connect_fn=fake_connect,
     )
 
-    await asyncio.wait_for(ep.run(max_handoffs=1), timeout=3.0)
+    await asyncio.wait_for(ep.run(max_handoffs=None), timeout=3.0)
 
     assert ep.handoff_count == 1
     assert ws_old.closed is True
     assert ws_new.closed is True  # closed on graceful exit
     assert ws_old.sent[0]["method"] == "SUBSCRIBE"
     assert ws_new.sent[0]["method"] == "SUBSCRIBE"
-    # Overlap frame_2 must not be duplicated
+    # S8-2: Strict zero-loss & zero-duplicate verification (never tolerate dropping frame_3!)
     agg_ids = [ev.record["agg_trade_id"] for ev in received]
-    assert agg_ids == [1, 2] or agg_ids == [1, 2, 3]
+    assert agg_ids == [1, 2, 3]
     assert len(agg_ids) == len(set(agg_ids))
+    assert ep.duplicates_dropped == 1
+    assert ep.gap_events == []
+
+    # S8-2: When an error interrupts old_ws drain during handoff, a gap MUST be recorded (never silent!)
+    import time as _time
+
+    class _BrokenDrainWS(_FakeWS):
+        def __init__(self, frames: list[str]) -> None:
+            super().__init__(frames)
+            self._opened_mono = _time.monotonic()
+
+        async def recv(self) -> str:
+            if self._frames:
+                return self._frames.pop(0)
+            if _time.monotonic() - self._opened_mono < 0.19:
+                await asyncio.sleep(0.05)
+                raise asyncio.TimeoutError
+            raise ConnectionError("injected drain socket reset")
+
+    ws_broken_old = _BrokenDrainWS([ack, frame_1])
+    ws_clean_new = _FakeWS([ack, frame_2, frame_3])
+    pool2 = [ws_broken_old, ws_clean_new]
+    received2: list[ParsedStreamEvent] = []
+
+    def _on_event2(ev: ParsedStreamEvent) -> None:
+        received2.append(ev)
+        if ev.record.get("agg_trade_id") == 3:
+            ep2.stop()
+
+    async def fake_connect2(_url: str) -> _FakeWS:
+        return pool2.pop(0)
+
+    ep2 = DualConnectionEndpoint(
+        name="market_gap",
+        url="wss://fstream.binance.com/market/stream",
+        streams=["btcusdt@aggTrade"],
+        on_event=_on_event2,
+        config=cfg,
+        connect_fn=fake_connect2,
+    )
+    await asyncio.wait_for(ep2.run(max_handoffs=None), timeout=3.0)
+    assert any("handoff_drain_error" in g["reason"] for g in ep2.gap_events)
 
 
 def test_parquet_buffer_writer_zstd_duckdb_and_45d_cleanup(tmp_path: Path) -> None:

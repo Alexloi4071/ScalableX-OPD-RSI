@@ -183,4 +183,16 @@ def test_budget_hard_breaker_persists_across_restarts_for_tokens_and_calls(tmp_p
     ledger_c2 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: "2026-12-25")
     with pytest.raises(BudgetExceededError, match="daily_call_cap_reached"):
         ledger_c2.assert_within_budget()
-    assert ledger_c2.load().total_usd == "unrecorded"
+    snap = ledger_c2.load()
+    # S8-2: Relay API has no fixed USD pricing table, so total_usd is explicitly "unrecorded"
+    # (NOT silently converted to 0.0 USD and NOT deducted from trading PnL/reward); spend is
+    # strictly bounded by persisted hard token/call caps across restarts.
+    assert snap.total_usd == "unrecorded"
+    assert not isinstance(snap.total_usd, (int, float))
+    assert ledger_c2.max_daily_tokens == 300_000
+    assert ledger_c2.max_daily_calls == 10
+    assert snap.total_calls == 10
+    assert snap.total_tokens == 10_000
+    # Pre-call reservation MUST also reject any additional call once hard cap is reached
+    with pytest.raises(BudgetExceededError, match="daily_call_cap_reached"):
+        ledger_c2.reserve_call(prompt_text="diagnose rollout", max_output_tokens=100)

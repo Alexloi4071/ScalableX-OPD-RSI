@@ -144,5 +144,10 @@ async def test_discord_controller_enforces_admin_id_and_handles_commands(tmp_pat
     assert rg.ok is True and "EXP-20261224-01" in rg.message
 
     ticket = ctrl.issue_approval_ticket("fix/harness-01")
+    # S8-3: Protected branch 'main' MUST be rejected at Discord layer
+    bad_main = await ctrl.handle_approve_branch("999999", "main", nonce=ticket.nonce)
+    assert bad_main.ok is False
+    assert "approve:main" not in events
+
     ap = await ctrl.handle_approve_branch("999999", "fix/harness-01", nonce=ticket.nonce)
     assert ap.ok is True and "approve:fix/harness-01" in events

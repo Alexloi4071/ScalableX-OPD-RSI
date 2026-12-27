@@ -148,3 +148,10 @@ def test_order_guard_enforces_1x_isolated_post_only_and_harness_hash(tmp_path: P
     assert ok.ttl_deadline_utc == now + timedelta(minutes=30)
     assert len(og.harness_hash) == 16
     assert og.harness_hash == compute_harness_hash()
+    # S8-3: Verify hash is genuinely sensitive to risk_limits.yaml edits (not a constant/self-proof)
+    tampered_risk = tmp_path / "tampered_risk_limits.yaml"
+    tampered_risk.write_text(
+        Path("config/risk_limits.yaml").read_text(encoding="utf-8") + "\n# tamper-check\n",
+        encoding="utf-8",
+    )
+    assert compute_harness_hash("trading/harness", tampered_risk) != og.harness_hash

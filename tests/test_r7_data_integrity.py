@@ -245,8 +245,23 @@ def test_r7_live_recorder_missing_fields_not_zero_flush_preserves_buffer_and_gap
     asyncio.run(_run_gap_test())
     assert len(gaps) >= 1, "Disconnect did not record any gap marker!"
 
+    # 5. S8-1: Binance SUBSCRIBE error frame ({"code": -2, ...} or non-null result) MUST raise & record error gap!
+    ep_err = DualConnectionEndpoint(
+        name="market",
+        url="wss://fstream.binance.com/market/stream",
+        streams=["btcusdt@aggTrade"],
+        on_event=lambda _: None,
+        config=RecorderConfig(),
+    )
+    with pytest.raises(RuntimeError, match="SUBSCRIBE/control error"):
+        ep_err._inspect_control_frame(json.dumps({"code": -2, "msg": "Invalid params", "id": 1}))
+    with pytest.raises(RuntimeError, match="non-null error result"):
+        ep_err._inspect_control_frame(json.dumps({"id": 1, "result": "error_detail"}))
+
 
 def test_r7_universe_selector_rejects_missing_precision_and_missing_klines(tmp_path: Path) -> None:
+    from trading.data.universe_selector import save_universe_snapshot
+
     cfg = UniverseConfig(
         min_24h_quote_volume_usdt=20_000_000,
         max_24h_quote_volume_usdt=300_000_000,
@@ -281,6 +296,14 @@ def test_r7_universe_selector_rejects_missing_precision_and_missing_klines(tmp_p
     assert "NOKLINEUSDT" not in res.selected_symbols
     assert res.stats["filtered_out_by_precision"] == 1
     assert res.stats["filtered_out_by_missing_klines"] == 1
+
+    # S8-1: Atomic snapshot write leaves valid JSON and ZERO leftover .tmp files
+    snap_path = tmp_path / "universe.json"
+    saved = save_universe_snapshot(res, snap_path)
+    assert saved == snap_path and snap_path.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    loaded = json.loads(snap_path.read_text(encoding="utf-8"))
+    assert loaded["selected_symbols"] == ["GOODUSDT"]
 
 
 def test_r7_testnet_strict_url_parse_blocks_bypass_and_step1_failure_aborts() -> None:

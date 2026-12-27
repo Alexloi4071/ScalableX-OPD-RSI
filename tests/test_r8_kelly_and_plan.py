@@ -237,12 +237,35 @@ def test_r8_path_aware_blind_evaluator_sl_first_tiebreak_fill_prob_and_wilson_ci
 
 
 def test_r8_plan_md_contains_honest_blind_report_win_rate_ci_and_bias_disclosure() -> None:
+    from rsi_core.plan_verifier import verify_blind_evidence_bundle
+
+    # S8-2: Recompute every blind-set metric directly from the offline SHA-256 verified bundle
+    # (NOT string-only checks — tampering either the bundle or PLAN.md numbers will fail!)
+    verified = verify_blind_evidence_bundle("rsi_core/evidence/exp_20261224_01_manifest.json")
+    assert verified["verified"] is True
+    agg = verified["aggregate"]
+    assert isinstance(agg, dict)
+
+    filled_trades = int(agg["filled_trades"])
+    signals_placed = int(agg["signals_placed"])
+    win_rate_pct = f"{float(agg['win_rate']) * 100.0:.1f}%"
+    wr_lo_pct = f"{float(agg['win_rate_ci95'][0]) * 100.0:.1f}%"
+    wr_hi_pct = f"{float(agg['win_rate_ci95'][1]) * 100.0:.1f}%"
+    mean_ret_pct = f"{float(agg['mean_net_return_pct']) * 100.0:.3f}%"
+    binary_be_pct = f"{float(agg['tp_vs_sl_binary_break_even_win_rate']) * 100.0:.2f}%"
+    emp_be_pct = f"{float(agg['empirical_ttl_mixed_break_even_win_rate']) * 100.0:.1f}%"
+
     text = Path("rsi_core/PLAN.md").read_text(encoding="utf-8")
     # Must explicitly disclose old conditional-wick selection bias
     assert "選擇偏差" in text
-    # Must state exact fee+slippage break-even win rate (~72.89%)
-    assert "72.89%" in text
-    # Must contain actual blind-set report with win rate and 95% confidence interval
+    # Must match exact recomputed fee+slippage break-even win rates (72.89% & 53.6%)
+    assert binary_be_pct in text
+    assert emp_be_pct in text
+    # Must match exact recomputed blind-set sample size, win rate, 95% CI, and avg net return
+    assert str(signals_placed) in text and str(filled_trades) in text
+    assert win_rate_pct in text
+    assert wr_lo_pct in text and wr_hi_pct in text
+    assert mean_ret_pct in text
     assert "2026-11-28" in text and "2026-12-01" in text
     assert "95% CI" in text or "95% 置信區間" in text
     assert "成交率" in text or "fill rate" in text.lower()

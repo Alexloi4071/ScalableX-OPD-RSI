@@ -260,6 +260,33 @@ def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or
     assert st.total_calls == 8
     assert st.total_tokens == 800
 
+    # 5. Oversized single call (estimated prompt + output reserve > max_daily_tokens) MUST fail BEFORE calling model!
+    tiny_ledger = BudgetLedger(
+        path=tmp_path / "oversized_budget.json",
+        max_daily_tokens=500,
+        max_daily_calls=10,
+        max_output_tokens_per_call=200,
+        clock_fn=lambda: "2026-12-25",
+    )
+    invoked = {"n": 0}
+
+    def _never_called(prompt: str, schema_text: str) -> ModelReply:
+        invoked["n"] += 1
+        return ModelReply(text="{}", input_tokens=10, output_tokens=10)
+
+    with pytest.raises(BudgetExceededError, match="daily_token_cap_reached|exceed"):
+        run_structured_diagnosis(
+            episode_id="R-OVERSIZED",
+            prompt_instruction="Diagnose rollout.",
+            episode_payload={"blob": "X" * 4000},  # ~1000+ input tokens > 500 daily cap
+            invoker=_never_called,
+            budget=tiny_ledger,
+            max_schema_retries=0,
+        )
+    assert invoked["n"] == 0, "Oversized single call invoked model instead of blocking pre-call!"
+    assert tiny_ledger.load().total_calls == 0
+    assert tiny_ledger.load().reserved_calls == 0
+
 
 def test_r5_diagnosis_contract_uncertain_no_memory_rule_low_confidence_and_split_ingest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

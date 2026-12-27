@@ -29,13 +29,13 @@
 | 層級 | 選定技術與版本 | 關鍵細節與跨平台要求 |
 | :--- | :--- | :--- |
 | **Python 環境** | `Python 3.13`（`uv` 建立 `.venv`，鎖定 `>=3.13,<3.14`） | `pyproject.toml` 專案名維持 `nautilus-binance-rsi`，設 `[tool.uv] package = false` |
-| **交易與回放引擎** | **`nautilus_trader == 1.231.0`**（精確鎖定 `==1.231.0`） | 鎖定 1.x 最終穩定版，不追 2.0.0rc。實機內省已確認：(1) `SimulatedExchange`/`OrderMatchingEngine` 位於 `nautilus_trader.backtest.engine`；(2) 無原生 funding 結算（`native_funding_settlement_supported=false`），由 `rollout_logger.py` 補扣；(3) 原生 `SandboxExecutionClient` 硬寫死 `FillModel()`（`prob_fill_on_limit=1.0`）/`LatencyModel(0)`/`queue_position=False`/`use_message_queue=False`，Phase 2 必須繼承覆寫 `StrictSandboxExecutionClient` 並補實時非同步 250ms 延遲層以嚴格落地做法 A；(4) 無原生 Liquidation 符號。Windows 64-bit 精度最多 9 位小數（選幣器鎖死 `<= 8` 位） |
+| **交易與回放引擎** | **`nautilus_trader == 1.231.0`**（精確鎖定 `==1.231.0`） | 鎖定 1.x 最終穩定版，不追 2.0.0rc。實機內省已確認：(1) `SimulatedExchange`/`OrderMatchingEngine` 位於 `nautilus_trader.backtest.engine`；(2) 無原生 funding 結算（`native_funding_settlement_supported=false`），由 `rollout_logger.py` 補扣；(3) 原生 `SandboxExecutionClient` 硬寫死 `FillModel()`（`prob_fill_on_limit=1.0`）/`LatencyModel(0)`/`queue_position=False`/`use_message_queue=False`，已透過 S6-5 選項 (ii) 落地：`run_backtest.py` 經真實 Nautilus `BacktestEngine`＋`NautilusReplayBridgeStrategy` 驅動共享 `ModeAExecutionSimulator`，`run_sandbox.py` 經 `SandboxNautilusRuntime`＋`StrictSandboxExecutionClient` 綁定做法 A 嚴格排隊／全鏈路 250ms 延遲（含決策延遲揭露）；(4) 無原生 Liquidation 符號。Windows 64-bit 精度最多 9 位小數（選幣器鎖死 `<= 8` 位） |
 | **數據湖與分析** | `duckdb>=1.1.0`、`polars>=1.9.0`、`pyarrow>=17.0.0`、`numpy>=2.1.0` | Parquet（Zstd 壓縮）存於 `storage/catalog/`，每 5 分鐘落盤，自動保留 45 日 |
 | **歷史冷啟動與 L2 錄製** | `Tardis.dev`（每月 1 號免費全量樣本）＋ `data.binance.vision` ＋ 自錄主網 WS | 不買付費 Tardis：開發期用 Tardis 免費 `book_snapshot_25` / `liquidations` 校準做法 A；`data.binance.vision` 的 `aggTrades` / `klines` 僅用於宏觀波動與插針分佈統計（**絕不把百分比彙總的 `bookDepth` 當成逐檔 L2**）。部署至非受限環境後第 0 天起自錄 7–14 天連續主網 L2 |
 | **網路與非同步** | 標準 `asyncio`、`aiohttp>=3.10.0`、`websockets>=13.0`、`httpx>=0.27.0` | Windows 不支援 `uvloop`，全專案統一使用標準 `asyncio` 與 `pathlib.Path` |
 | **控制與運維** | `discord.py>=2.4.0`、`pyyaml>=6.0.2`、`pydantic>=2.9.0`、`python-dotenv>=1.0.1`、`psutil>=6.0.0` | `pyproject.toml` 同步納入 `psutil`；內置跨平台純 Python 排程守護（`ops/scheduler.py`），不依賴 Windows 工作排程器或 Linux Cron |
 | **OPD × RSI 大腦** | 純 Python 標準庫（`math`、`statistics`、`random`、`json`、`hashlib`、`itertools`） | 移植 `agent-rsi`＋`llm-honing` 數學核心，零 GPU / PyTorch / SciPy 依賴 |
-| **AI 復盤與日報** | `codex-cli 0.178.0`（參考 `llm-honing/integrations/_shared/exp0/diagnose.py`） | 無頭呼叫採 `codex exec --json --output-schema ...`（只讀診斷/日報用 `--sandbox read-only`，寫補丁分支才用 `--sandbox workspace-write`）；**嚴禁無條件硬寫 `--ignore-user-config` / `--ignore-rules`**（以免抹除本地 `~/.codex/config.toml` 中轉設定），停用 MCP 與 config 隔離策略（如專案專屬純淨 `CODEX_HOME` 或顯式清空 MCP 覆寫）於 `config/settings.yaml` 可配置，待拉回本地 Windows 實測 `codex exec --help` 後鎖定確切參數 |
+| **AI 復盤與日報** | `codex-cli 0.178.0`（參考 `llm-honing/integrations/_shared/exp0/diagnose.py`） | 無頭呼叫採 `codex exec --json --output-schema ...`（只讀診斷/日報用 `--sandbox read-only`，寫分支補丁才用 `--sandbox workspace-write`）；**嚴禁無條件硬寫 `--ignore-user-config` / `--ignore-rules`**（以免抹除本地 `~/.codex/config.toml` 中轉設定），停用 MCP 與 config 隔離策略（如專案專屬純淨 `CODEX_HOME` 或顯式清空 MCP 覆寫）於 `config/settings.yaml` 可配置，待拉回本地 Windows 實測 `codex exec --help` 後鎖定確切參數 |
 | **測試框架** | `pytest>=8.3.0`、`pytest-asyncio>=0.24.0`（`asyncio_mode = "auto"`） | 批准任何 PR 或重啟前必須 100% 通過 |
 
 ---
@@ -43,7 +43,7 @@
 ## 3. 完整資料夾結構與路徑硬切分規範
 
 > **路徑統一鐵律（Git 版控 vs `.gitignore` 硬切分）**：
-> * **`rsi_core/`（進 Git 版控）**：所有輕量文本治理檔案（`registry.json`、`PLAN.md`、`memory/`、`memos/`、`postmortems/`、`commits.jsonl`、`infra_snap/`、`templates/`）。
+> * **`rsi_core/`（進 Git 版控）**：所有輕量文本治理檔案（`registry.json`、`PLAN.md`、`evidence/`、`memory/`、`memos/`、`postmortems/`、`commits.jsonl`、`infra_snap/`、`templates/`）。
 > * **`storage/`（進 `.gitignore`）**：所有重型與本機運行數據（`catalog/` Parquet、`rollouts/` 原始 JSON、`state.db`、`logs/`、`phase1_probe_report.json`、`budget_summary.json`、`distill.jsonl`）。
 > * **程式碼直接位於 `Alexloi4071/ScalableX-OPD-RSI` 根目錄**，不另套一層子目錄。
 
@@ -51,42 +51,45 @@
 ScalableX-OPD-RSI/                   # 倉庫根目錄（pyproject.toml name = "nautilus-binance-rsi"）
 ├── GEMINI.md                        # 本系統與開發規範（最高工程憲法）
 ├── PROGRESS.md                      # 專案進度、演算法細節、模組清冊與驗收標準
-├── AGENTS.md                        # [待建] Codex CLI 最高憲法（三問復盤、禁止偷改門檻、唯讀 harness）
-├── README.md                        # [待建] Remote Devbox、Windows 與 GCP Ubuntu 啟動/維運/遷移指南
-├── pyproject.toml                   # [Phase 1] uv + Python 3.13 + nautilus_trader==1.231.0 (package = false)
-├── init_project.ps1                 # [Phase 1] Windows PowerShell（UTF-8 BOM, CRLF）一鍵初始化與探測
-├── init_project.sh                  # [Phase 1] Linux / Remote Devbox / GCP 跨平台一鍵初始化與探測
-├── .env.example                     # [Phase 1] 15 個標準環境變數範本（嚴禁提交真實 .env）
-├── .gitignore                       # [Phase 1] 屏蔽 .env、storage/、.venv/、__pycache__/、*.db、*.parquet
+├── AGENTS.md                        # Codex CLI 最高憲法（三問復盤、禁止偷改門檻、唯讀 harness）
+├── README.md                        # Remote Devbox、Windows 與 GCP Ubuntu 啟動/維運/遷移指南
+├── pyproject.toml                   # uv + Python 3.13 + nautilus_trader==1.231.0 (package = false)
+├── init_project.ps1                 # Windows PowerShell（UTF-8 BOM, CRLF）一鍵初始化與探測
+├── init_project.sh                  # Linux / Remote Devbox / GCP 跨平台一鍵初始化與探測
+├── .env.example                     # 15 個標準環境變數範本（嚴禁提交真實 .env）
+├── .gitignore                       # 屏蔽 .env、storage/、.venv/、__pycache__/、*.db、*.parquet
 │
 ├── config/
-│   ├── settings.yaml                # [Phase 1] 運行模式、做法 A 撮合、23h 重連、排程與 Codex 預算鎖
-│   ├── risk_limits.yaml             # [Phase 1] 不可繞過硬風控參數（對 Codex CLI 唯讀）
-│   └── universe.yaml                # [Phase 1] 動態選幣規則（成交額、波動率、精度 <= 8 位、15 隻目標）
+│   ├── settings.yaml                # 運行模式、做法 A 撮合、23h 重連、排程與 Codex 預算鎖
+│   ├── risk_limits.yaml             # 不可繞過硬風控參數（對 Codex CLI 唯讀；live_capital_unlocked: false）
+│   └── universe.yaml                # 動態選幣規則（成交額、波動率、精度 <= 8 位、15 隻目標）
 │
 ├── scripts/
-│   ├── probe_env.py                 # [Phase 1] 五合一實機環境與 Nautilus 1.231 API 內省探測腳本
-│   └── backup_state.py              # [Phase 5] SQLite + Parquet + Git 一鍵備份（90 天遷移退路）
+│   ├── probe_env.py                 # 五合一實機環境與 Nautilus 1.231 API 內省探測腳本
+│   ├── verify_plan_blind.py         # 離線零連網重算 EXP-20261224-01 盲測證據包 SHA-256 與指標
+│   └── backup_state.py              # SQLite + Parquet + Git 一鍵備份與安全還原（HMAC/SHA-256/白名單/鎖檢核）
 │
 ├── rsi_core/                        # 【OPD × RSI 大腦與輕量文本治理區 — 進 Git 版控】
 │   ├── __init__.py
-│   ├── registry.py                  # 管理 rsi_core/registry.json（10 欄位契約、鎖定配對任務清單）
+│   ├── registry.py                  # 管理 rsi_core/registry.json（10 欄位契約、鎖定配對任務＋SHA-256 行校驗）
 │   ├── statistics.py                # 1:1 移植 llm-honing：Waudby-Smith & Ramdas 投注信賴序列 + rounds_needed
 │   ├── selectors.py                 # 1:1 移植 llm-honing：WinLoss / NoRegression(0.01) / PairedInterval
-│   ├── judge.py                     # 統一配對判定閘門（補齊原版漏洞：四道加量門檻 + 前後兩半各自為正）
-│   ├── chain.py                     # 借 llm-honing 概念改寫：commits.jsonl(fsync WAL) + 自寫恢復與原子回滾
-│   ├── rules.py                     # 借 llm-honing 概念改寫：batch_from_one_release（綁策略/風控/記憶快照）
+│   ├── judge.py                     # 統一配對判定閘門（四道加量門檻＋50% 桶覆蓋＋HMAC/digest 封簽）
+│   ├── chain.py                     # commits.jsonl(fsync WAL) + 磁碟重算 hash + 兩階段原子回滾與反向分叉恢復
+│   ├── rules.py                     # batch_from_one_release（綁策略/風控/risk_limits_hash/記憶快照與有限延遲）
+│   ├── plan_verifier.py             # 零未來函數、SL-first 路徑敏感 1m K 線盲測核驗器
 │   ├── whip.py                      # 07:40 純腳本鞭策（5 項硬檢查：逾期/3日無進展/未復盤/反算/零差異）
 │   ├── postmortem.py                # 錯單三層歸因復盤（輸出至 rsi_core/postmortems/YYYY-MM-DD_{task}.md）
 │   ├── memory.py                    # 檔案型記憶（rsi_core/memory/{name}.md + frontmatter + INDEX.md）
-│   ├── distill.py                   # 導出 OpenAI chat 格式訓練樣本（輸出至 storage/distill.jsonl）
-│   ├── diagnosis.py                 # 借 llm-honing 概念：嚴格 JSON Schema(含 uncertain) + 跨重啟預算熔斷
-│   ├── agent_bridge.py              # 參考 exp0/diagnose.py：codex exec --json --output-schema 呼叫與記帳
-│   ├── infra_watch.py               # 每日抓取並 diff Binance USDS-M Changelog（存 rsi_core/infra_snap/）
-│   ├── reef_client.py               # 原版 23 行可選 Reef 客戶端（無 REEF_URL 時空轉 no-op）
+│   ├── distill.py                   # 導出 OpenAI chat 格式訓練樣本（密鑰脫敏，輸出至 storage/distill.jsonl）
+│   ├── diagnosis.py                 # 嚴格 JSON Schema(含 uncertain) + 跨進程鎖與原子預算預留熔斷
+│   ├── agent_bridge.py              # codex exec --json --output-schema（env 白名單＋真分支沙盒＋輸出上限）
+│   ├── infra_watch.py               # 每日抓取並 diff Binance USDS-M Changelog（保留舊快照防覆寫吃差異）
+│   ├── reef_client.py               # 23 行可選 Reef 客戶端（無 REEF_URL 時空轉 no-op，含 URL 校驗）
 │   ├── registry.json                # [Git 版控] 實驗登記表（永久保留失敗實驗）
-│   ├── PLAN.md                      # [Git 版控] 當前實驗事前計劃書（執行前鎖死過線線與 70/30 切分）
+│   ├── PLAN.md                      # [Git 版控] EXP-20261224-01 盲測誠實核驗與後續迭代契約
 │   ├── commits.jsonl                # [Git 版控] 不可變發布/回滾 WAL（flush + os.fsync）
+│   ├── evidence/                    # [Git 版控] EXP-20261224-01 離線可重算盲測證據包（.csv.gz + manifest.json）
 │   ├── memory/                      # [Git 版控] {name}.md + INDEX.md
 │   ├── memos/                       # [Git 版控] YYYY-MM-DD.md（whip 輸出＋本地逐行溯源審計日報）
 │   ├── postmortems/                 # [Git 版控] YYYY-MM-DD_{task}.md
@@ -98,67 +101,67 @@ ScalableX-OPD-RSI/                   # 倉庫根目錄（pyproject.toml name = "
 │   ├── __init__.py
 │   ├── data/
 │   │   ├── __init__.py
-│   │   ├── universe_selector.py     # 每日 UTC 00:05 動態選幣（15 隻目標山寨幣）
+│   │   ├── universe_selector.py     # 每日 UTC 00:05 動態選幣（15 隻目標山寨幣；快取過期 fail-closed）
 │   │   ├── funding_tracker.py       # /fapi/v1/fundingInfo（僅覆蓋異動幣，其餘預設 8h）+ @markPrice 追蹤
-│   │   ├── live_recorder.py         # 主網 WS 24/7 錄製（@depth20@100ms、@aggTrade、!forceOrder@arr）
-│   │   └── hist_downloader.py       # Tardis 每月 1 號免費 L2 + data.binance.vision 宏觀統計下載
+│   │   ├── live_recorder.py         # 主網 WS 24/7 錄製（/public/stream + /market/stream、23h 雙連線排空交接）
+│   │   └── hist_downloader.py       # Tardis 每月 1 號免費 L2 + data.binance.vision 宏觀統計（含 checksum 記錄）
+│   ├── execution/
+│   │   ├── __init__.py
+│   │   └── mode_a_simulator.py      # 做法 A 共享撮合模擬器（L2 排隊/部分成交/全鏈路 250ms/單筆不重用/尾段 MTM）
 │   ├── strategies/
 │   │   ├── __init__.py
-│   │   ├── base_strategy.py         # 統一策略基類（回測與影子實盤 100% 共用，強制過 Harness 與 FSM）
+│   │   ├── base_strategy.py         # 統一策略基類（回測與影子實盤共用，強制過 Harness、FSM 與單調序號）
 │   │   ├── deep_bid_strategy.py     # V1 策略：強平脈衝＋aggTrade/深度補強＋動態 ATR 深掛＋三重屏障
 │   │   └── strategy_config.py       # 策略可調參數（pydantic，與硬風控物理隔離）
 │   ├── harness/                     # 【Codex CLI 唯讀硬風控層 — Immutable Harness】
 │   │   ├── __init__.py
-│   │   ├── kelly_guard.py           # 1/4 凱利（封頂 $80U / 金絲雀 $20U）+ 03:10 單向升倉棘輪
-│   │   ├── correlation_guard.py     # 最多 3 隻幣、總曝險 <= $250U、BTC 5m/15m 急跌撤單冷卻 30m
-│   │   ├── order_guard.py           # 強制 1x 逐倉、Post-Only 檢核、單筆封頂、不可取消 TTL 計時器
-│   │   └── rollout_logger.py        # 雙寫 SQLite + Rollout JSON、動態 Funding 補扣、1.0R 分桶與時間桶標記
+│   │   ├── kelly_guard.py           # 無量綱 1/4 凱利（封頂 $80U / 金絲雀 $20U）+ 03:10 單向升倉棘輪
+│   │   ├── correlation_guard.py     # 最多 3 隻幣、總曝險 <= $250U（持久預留）、BTC 急跌冷卻 30m、日虧 -$30U 熔斷
+│   │   ├── order_guard.py           # 強制 1x 逐倉、ExecutionMode 真錢硬鎖、實時交易所模式驗證與一次性意圖 token
+│   │   └── rollout_logger.py        # Append-Only SQLite + Rollout JSON、動態 Funding 補扣、1.0R 分桶與 exit_ts_utc 歸桶
 │   └── nodes/
 │       ├── __init__.py
-│       ├── run_sandbox.py           # 主網真實 L2 + Sandbox $1,000U 影子模擬主入口（做法 A）
-│       ├── run_backtest.py          # 調用同一份 Strategy 執行 BacktestNode 離線精準回放
-│       └── run_testnet_check.py     # 臨轉真錢前 1 日驗收：Testnet 1x 逐倉/GTX 拒單/撤單//kill
+│       ├── run_sandbox.py           # 主網真實 L2 + SandboxNautilusRuntime / StrictSandboxExecutionClient（做法 A）
+│       ├── run_backtest.py          # 經真實 Nautilus BacktestEngine + NautilusReplayBridgeStrategy 執行做法 A 離線回放
+│       └── run_testnet_check.py     # 臨轉真錢前 1 日驗收：Testnet 1x 逐倉/GTX 拒單/撤單//kill（鎖定 testnet host）
 │
-├── ops/                             # 【運維、自動重啟管家與 Discord 控制面】
+├── ops/                             # 【運維、緊急撤單平倉、自動重啟管家與 Discord 控制面】
 │   ├── __init__.py
-│   ├── supervisor.py                # 跨平台進程管家（接收 Discord 批准訊號優雅停機並重啟引擎）
-│   ├── watchdog.py                  # 獨立心跳監控（30s 超時 / WS 斷線 / 日虧熔斷 → 撤單 + Webhook 警報）
-│   ├── notifier_discord.py          # Discord 4 頻道 Webhook 推送 + discord.py Bot（指令 + 審批按鈕）
-│   └── scheduler.py                 # 跨平台純 Python 排程守護（00:05 UTC / 03:10 / 07:40 / 07:53 / 08:05 CST）
+│   ├── emergency.py                 # 統一緊急控制（pause/kill/reconcile/REST 撤單平倉與失敗紅燈）
+│   ├── supervisor.py                # 跨平台進程管家（單一引擎鎖、commit-SHA 綁定、合併後 pytest 才提交重啟）
+│   ├── watchdog.py                  # 獨立心跳監控（30s 超時 / WS 斷線 / 日虧熔斷 → 撤單平倉 + Webhook 警報）
+│   ├── notifier_discord.py          # Discord 4 頻道 Webhook 推送 + discord.py Bot（指令 + 一次性 nonce 審批按鈕）
+│   ├── scheduler.py                 # 跨平台純 Python 排程守護（例外隔離、持久去重、補跑與並發鎖）
+│   └── systemd/                     # 5 份加固 systemd 服務檔 + polkit 最小權限規則範本（GCP 實機待測）
 │
 ├── jobs/                            # 【每日定時任務】
 │   ├── __init__.py
-│   ├── job_0310_recalc_size.py      # 03:10 結算昨日權益並更新當日 1/4 凱利上限
+│   ├── job_0310_recalc_size.py      # 03:10 結算昨日權益、核驗真實四道門檻並更新當日 1/4 凱利上限
 │   ├── job_0740_nudge.py            # 07:40 執行 whip.py 產出 rsi_core/memos/YYYY-MM-DD.md 並發異常警報
 │   ├── job_0753_daily_report.py     # 07:53 喚醒 Codex CLI 產出雙版日報（Discord 一頁版 + 本地溯源版）
-│   ├── job_bad_rollout_review.py    # 每 5 分鐘掃 Bad 桶（虧超 -$0.50U）自動觸發結構化三層歸因復盤
+│   ├── job_bad_rollout_review.py    # 每 5 分鐘掃 Bad 桶（虧超 -$0.50U）自動觸發結構化三層歸因復盤（含 invalid 隔離）
 │   └── job_infra_watch.py           # 08:05 執行 Binance Changelog 監控並推送差異
 │
-├── tests/                           # 【防回歸單元測試】
-│   ├── test_kelly_ratchet.py
-│   ├── test_correlation_guard.py
-│   ├── test_paired_gate.py
-│   ├── test_chain_recovery.py
-│   ├── test_diagnosis_budget.py
-│   ├── test_agent_bridge_mock.py
-│   ├── test_rollout_bucketing.py
-│   └── test_funding_settlement.py
+├── tests/                           # 【防回歸與對抗單元測試】
+│   ├── test_kelly_ratchet.py        # 基礎單元測試（kelly/correlation/paired_gate/chain/budget/bridge/rollout/funding/live_recorder/ops/whip）
+│   ├── test_r1_*.py .. test_r10_*.py # R1–R10 審計修復對抗測試
+│   └── test_s1_*.py .. test_s8_*.py  # S1–S8 二次修復規格對抗與錨點測試
 │
 └── storage/                         # 【重型與本機運行數據區 — 進 .gitignore；Windows 須加防毒排除】
     ├── catalog/                     # Nautilus Trader ParquetDataCatalog（Zstd，保留 45 日）
     ├── rollouts/                    # YYYY-MM-DD/{rollout_id}.json
-    ├── logs/                        # 運行日誌
+    ├── logs/                        # 運行日誌、心跳檔、引擎 PID 鎖、scheduler 狀態
     ├── phase1_probe_report.json     # scripts/probe_env.py 輸出
     ├── budget_summary.json          # Codex 跨重啟 Token/呼叫次數硬熔斷帳本
     ├── distill.jsonl                # distill.py 導出的 OpenAI chat 訓練樣本
-    └── state.db                     # SQLite 主帳本（WAL 模式）
+    └── state.db                     # SQLite 主帳本（WAL + synchronous=FULL 模式）
 ```
 
 ---
 
 ## 4. 已鎖定的核心配置參數（`config/*.yaml` 與 `.env.example`）
 
-> 註：下述金絲雀門檻（40 筆 / 10 天）、UTC+8 排程（03:10 / 07:40 / 07:53）、1/4 凱利、單筆/總曝險與 `1R = $0.50U` 等數值皆為**前期設計鎖定之正式規格（Locked Spec）**，非 `[暫定]`。僅 **V1 策略進出場具體閾值（掛單深度 $k \times \text{ATR}$、三重屏障止盈/止損/TTL 確切值）** 維持 `[暫定]`，待實測數據統計後定案寫入 `rsi_core/PLAN.md`。
+> 註：下述金絲雀門檻（40 筆 / 10 天）、UTC+8 排程（03:10 / 07:40 / 07:53）、1/4 凱利、單筆/總曝險與 `1R = $0.50U` 等數值皆為**前期設計鎖定之正式規格（Locked Spec）**，非 `[暫定]`。至於 **策略進出場具體閾值（掛單深度 $k \times \text{ATR}$、三重屏障止盈/止損/TTL 確切值）**：首版基準 `EXP-20261224-01` 已於離線 1m K 線盲測誠實判定為 **`rejected_on_kline_blind_screen`**（詳見 `rsi_core/PLAN.md` 與 `rsi_core/registry.json`），因此**實盤候選策略閾值（`EXP-02`+）仍維持 `[暫定]`**，須待 14 日自錄主網真實 L2 錄製完成、事前登記盲測並通過四道門檻後方可鎖定。
 
 ### 4.1 撮合、排程與預算配置（`config/settings.yaml`）
 
@@ -217,7 +220,7 @@ ScalableX-OPD-RSI/                   # 倉庫根目錄（pyproject.toml name = "
 
 ## 6. 資料庫與持久化檔案契約
 
-### 6.1 SQLite 主帳本（`storage/state.db`，必須啟用 `PRAGMA journal_mode=WAL;`）
+### 6.1 SQLite 主帳本（`storage/state.db`，必須啟用 `PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;`）
 
 ```sql
 CREATE TABLE IF NOT EXISTS account_state (
@@ -227,7 +230,9 @@ CREATE TABLE IF NOT EXISTS account_state (
     allowed_order_cap_usdt REAL NOT NULL,
     daily_realized_pnl REAL NOT NULL DEFAULT 0.0,
     daily_kill_switch_locked INTEGER NOT NULL DEFAULT 0,
-    lock_until_cst TEXT
+    lock_until_cst TEXT,
+    canary_unlocked INTEGER NOT NULL DEFAULT 0,
+    capital_stage TEXT NOT NULL DEFAULT 'SHADOW_PAPER'
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -253,21 +258,32 @@ CREATE TABLE IF NOT EXISTS rollouts (
     trade_date_cst TEXT NOT NULL,
     trade_date_utc TEXT NOT NULL,
     bucket_window_id TEXT NOT NULL,    -- 6h/8h 不重疊全組合時間桶 ID（主配對單位）
+    bucket_attribution_rule TEXT NOT NULL DEFAULT 'exit_ts_utc',
     symbol TEXT NOT NULL,
+    side TEXT NOT NULL DEFAULT 'BUY',
+    entry_price REAL,
+    exit_price REAL,
+    qty REAL,
     entry_ts_utc TEXT NOT NULL,
     exit_ts_utc TEXT NOT NULL,
     exit_reason TEXT NOT NULL,         -- TAKE_PROFIT / HARD_STOP / TTL_FLATTEN / KILL_SWITCH
+    notional_usdt REAL,
     gross_pnl_usdt REAL NOT NULL,
     fee_usdt REAL NOT NULL,
     funding_usdt REAL NOT NULL,
     funding_interval_hours INTEGER NOT NULL DEFAULT 8,
+    funding_source TEXT NOT NULL DEFAULT '',
     net_pnl_usdt REAL NOT NULL,
+    return_pct REAL,
     r_multiple REAL NOT NULL,          -- net_pnl_usdt / 0.50
     bucket TEXT NOT NULL,              -- good | bad (net_pnl_usdt < -0.50)
     reviewed INTEGER NOT NULL DEFAULT 0,
+    review_attempts INTEGER NOT NULL DEFAULT 0,
+    last_review_attempt_utc TEXT,
     strategy_version TEXT NOT NULL,
     harness_hash TEXT NOT NULL,
-    memory_hash TEXT NOT NULL
+    memory_hash TEXT NOT NULL,
+    risk_limits_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS funding_intervals (
@@ -275,6 +291,9 @@ CREATE TABLE IF NOT EXISTS funding_intervals (
     funding_interval_hours INTEGER NOT NULL DEFAULT 8, -- 1, 2, 4, 8（未出現在 /fundingInfo 者預設 8h）
     last_funding_rate REAL,
     next_funding_time_ms INTEGER,
+    rate_event_ts_ms INTEGER,
+    is_override INTEGER NOT NULL DEFAULT 0,
+    interval_source TEXT NOT NULL DEFAULT 'default_8h',
     updated_ts_utc TEXT NOT NULL
 );
 
@@ -283,6 +302,53 @@ CREATE TABLE IF NOT EXISTS reconcile_logs (
     ts_utc TEXT NOT NULL,
     drift_detected INTEGER NOT NULL,
     detail_json TEXT
+);
+
+-- 輔助風控、並發預留、單調序號與日損益帳本表（R3/S5/S6 補齊）：
+CREATE TABLE IF NOT EXISTS rollout_id_seq (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_seq INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS control_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    paused INTEGER NOT NULL DEFAULT 0,
+    btc_cooldown_until_utc TEXT,
+    updated_ts_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS exposure_reservations (
+    reservation_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    reserved_notional_usdt REAL NOT NULL,
+    initial_notional_usdt REAL NOT NULL,
+    filled_notional_usdt REAL NOT NULL DEFAULT 0.0,
+    state TEXT NOT NULL DEFAULT 'PENDING',
+    created_ts_utc TEXT NOT NULL,
+    expires_at_utc TEXT NOT NULL,
+    updated_ts_utc TEXT NOT NULL,
+    release_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS exposure_reservation_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reservation_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    delta_notional_usdt REAL NOT NULL,
+    remaining_notional_usdt REAL NOT NULL,
+    reason TEXT NOT NULL,
+    ts_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS daily_realized_pnl_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_date_cst TEXT NOT NULL,
+    ts_utc TEXT NOT NULL,
+    pnl_usdt REAL NOT NULL,
+    source TEXT NOT NULL,
+    reference_id TEXT,
+    cumulative_daily_pnl_usdt REAL NOT NULL
 );
 ```
 

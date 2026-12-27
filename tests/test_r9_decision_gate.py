@@ -18,7 +18,11 @@ import yaml
 from trading.harness.order_guard import OrderGuard, OrderGuardLimits
 
 
-def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital() -> None:
+def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from trading.harness.order_guard import EntryOrderIntent, ExecutionMode
+
     raw = yaml.safe_load(Path("config/risk_limits.yaml").read_text(encoding="utf-8"))
     auth = raw.get("product_authorization")
     assert isinstance(auth, dict), "Missing product_authorization section in config/risk_limits.yaml"
@@ -41,6 +45,63 @@ def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital() -> N
     assert limits.required_margin_type == "ISOLATED"
     assert limits.product_type == "BINANCE_USDS_M_PERPETUAL"
     assert limits.live_capital_unlocked is False
+
+    from trading.harness.order_guard import EntryOrderIntent, ExchangeAccountMode, ExecutionMode
+
+    # S8-2: Behavioral verification (NOT YAML snapshot-only!) —
+    # (1) Live OrderGuard without ExchangeModeVerifier fails closed;
+    # (2) Even WITH a verified 1x ISOLATED exchange verifier, OrderGuard MUST actively
+    #     reject LIVE_CANARY and LIVE_PRODUCTION entry orders while live_capital_unlocked=False,
+    #     and allow SANDBOX shadow entries under the same limits.
+    class _StubExchangeVerifier:
+        def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
+            return ExchangeAccountMode(symbol=symbol, leverage=1, margin_type="ISOLATED")
+
+    with pytest.raises(ValueError, match="ExchangeModeVerifier"):
+        OrderGuard.from_config(
+            "config/risk_limits.yaml",
+            db_path=tmp_path / "no_verifier.db",
+            execution_mode=ExecutionMode.LIVE_CANARY,
+        )
+
+    now = datetime(2026, 12, 26, 4, 0, tzinfo=timezone.utc)
+    intent = EntryOrderIntent(
+        symbol="WIFUSDT",
+        side="BUY",
+        limit_price=0.20,
+        qty=100.0,  # $20U
+        post_only=True,
+        leverage=1,
+        margin_type="ISOLATED",
+    )
+    og_canary = OrderGuard.from_config(
+        "config/risk_limits.yaml",
+        db_path=tmp_path / "canary.db",
+        execution_mode=ExecutionMode.LIVE_CANARY,
+        exchange_verifier=_StubExchangeVerifier(),
+    )
+    dec_canary = og_canary.validate_entry(intent, {}, 1000.0, now)
+    assert dec_canary.approved is False
+    assert "live_capital_locked" in dec_canary.reason
+
+    og_prod = OrderGuard.from_config(
+        "config/risk_limits.yaml",
+        db_path=tmp_path / "prod.db",
+        execution_mode=ExecutionMode.LIVE_PRODUCTION,
+        exchange_verifier=_StubExchangeVerifier(),
+    )
+    dec_prod = og_prod.validate_entry(intent, {}, 1000.0, now)
+    assert dec_prod.approved is False
+    assert "live_capital_locked" in dec_prod.reason
+
+    og_sandbox = OrderGuard.from_config(
+        "config/risk_limits.yaml",
+        db_path=tmp_path / "sandbox.db",
+        execution_mode=ExecutionMode.SANDBOX,
+    )
+    og_sandbox.correlation_guard.record_btc_price(95_000.0, now)
+    dec_sandbox = og_sandbox.validate_entry(intent, {}, 1000.0, now)
+    assert dec_sandbox.approved is True
 
 
 def test_r9_order_guard_fails_closed_on_unapproved_product_or_yaml_leverage_weakening(tmp_path: Path) -> None:

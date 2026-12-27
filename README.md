@@ -94,6 +94,7 @@ uv run pytest -v
    sudo systemctl status nautilus-rsi-recorder nautilus-rsi-engine nautilus-rsi-scheduler nautilus-rsi-watchdog nautilus-rsi-discord
    ```
    * `nautilus-rsi-discord.service` 維持 `ProtectSystem=strict` 且 `ReadWritePaths=/home/ubuntu/ScalableX-OPD-RSI`，讓 `[批准合併並重啟]` 可在工作樹內執行 `git merge --no-commit`、`pytest`、`git commit` 與 `git merge --abort`，同時鎖定其餘系統路徑唯讀。若改用 `sudoers` 方案，則必須移除 `NoNewPrivileges=true` 並於 `/etc/sudoers.d/nautilus-rsi-discord` 僅開放 `ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart nautilus-rsi-engine.service`（較不建議）。
+   * **最小密鑰權限重要須知（誠實揭露 `EnvironmentFile=` 行為）**：5 份 `ops/systemd/*.service` 中，**僅 `nautilus-rsi-recorder.service` 完全不載入任何 `EnvironmentFile=`（真正零密鑰）**；其餘 4 份（`engine`/`discord`/`watchdog`/`scheduler`）均包含專屬 `EnvironmentFile=-/.../.env.<service>` 以及回退 `EnvironmentFile=-/.../.env`。若直接在 GCP 機房留存單一總 `.env`，該 4 個服務都會同時載入全部密鑰。**生產部署必須手動將密鑰拆分至 `.env.engine` / `.env.discord` / `.env.watchdog` / `.env.scheduler`（皆 `chmod 600`）並刪除總 `.env`**，方能達成各服務獨立的最小密鑰權限。
    * 確認連續 7 日零人工介入正常產出（尚未於實機完成 F2 驗證）：
      * `00:05 UTC` 動態選幣
      * `03:10 CST` 凱利重算（唯一升倉窗口）
@@ -120,14 +121,17 @@ uv run python -m trading.nodes.run_testnet_check --symbol BTCUSDT --qty 0.002
 
 ## 4. GCP 90 天試用到期退路：10 分鐘一鍵備份與 VPS 遷移
 
-自第 1 天起可隨時執行線上熱備份（不需停機，使用 SQLite 官方線上 WAL Backup API ＋ 全檔 SHA-256 校驗清單）：
+自第 1 天起可隨時執行線上熱備份（不需停機，使用 SQLite 官方線上 WAL Backup API ＋ 全檔 SHA-256 校驗清單；可透過 `--hmac-env BACKUP_HMAC_KEY` 產出帶 HMAC 簽名清單）：
 
 ```bash
-# 1. 在原主機打包 SQLite WAL + Parquet + Rollouts + rsi_core 治理狀態
-uv run python scripts/backup_state.py backup --root . --out-dir storage/backups
+# 1. 在原主機打包 SQLite WAL + Parquet + Rollouts + rsi_core 治理狀態（建議加 HMAC 簽名）
+export BACKUP_HMAC_KEY="你的高熵備份金鑰"
+uv run python scripts/backup_state.py backup --root . --out-dir storage/backups --hmac-env BACKUP_HMAC_KEY
 
-# 2. 將壓縮檔 scp 至新 VPS 並推送最新 Git 分支後，在新主機還原（自動驗證每檔 SHA-256）
-uv run python scripts/backup_state.py restore /path/to/nautilus_rsi_backup_YYYYMMDD_HHMMSS.tar.gz --target .
+# 2. 停機後將壓縮檔 scp 至新 VPS，驗證清單與簽名並明確確認覆寫（若還原含 config/risk_limits.yaml 必須提供 --hmac-env 或 --expected-manifest-sha256）
+uv run python scripts/backup_state.py restore /path/to/nautilus_rsi_backup_YYYYMMDD_HHMMSS.tar.gz \
+  --target . --confirm-restore --hmac-env BACKUP_HMAC_KEY
+# 若確認舊引擎已停止但殘留過期 PID 鎖，須由運維人員明確附加 --clear-stale-lock（絕不自動亂清）
 uv run pytest -v
 ```
 
@@ -138,6 +142,7 @@ uv run pytest -v
 | 任務 | 指令 |
 | :--- | :--- |
 | 全套防回歸單元測試 | `uv run pytest -v` |
+| 離線零連網重算 `PLAN.md` 盲測證據 | `uv run python scripts/verify_plan_blind.py` |
 | 五合一環境與 Nautilus API 內省 | `uv run python scripts/probe_env.py` |
 | 手動執行 03:10 凱利重算 | `uv run python -m jobs.job_0310_recalc_size` |
 | 手動執行 07:40 Whip 自查 | `uv run python -m jobs.job_0740_nudge` |

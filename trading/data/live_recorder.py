@@ -819,9 +819,12 @@ class DualConnectionEndpoint:
                                 # S7-2: Drain old_ws BEFORE switching & closing so in-flight messages aren't dropped!
                                 old_ws = active_ws
                                 await self._drain_old_connection(old_ws)
-                                if first_ev is not None and self.dedup.mark_if_new(first_ev.dedup_key):
-                                    self.messages_received += 1
-                                    self.on_event(first_ev)
+                                if first_ev is not None:
+                                    if self.dedup.mark_if_new(first_ev.dedup_key):
+                                        self.messages_received += 1
+                                        self.on_event(first_ev)
+                                    else:
+                                        self.duplicates_dropped += 1
                                 active_ws = standby_ws
                                 connected_at = time.monotonic()
                                 pending_ack_ids = set(standby_pending)

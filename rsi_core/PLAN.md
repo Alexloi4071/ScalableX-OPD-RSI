@@ -85,7 +85,7 @@
   4. 最差單筆 Rollout 不更差；
   5. 最差單日 PnL 不更差；
   6. 前後兩半各自為正（Split-half positive）、非零差異異常，且單幣利潤集中度 `<= 60%`。
-- **金絲雀加倉解鎖（Locked Spec）**：先確認 R9 選項 A（`1x` 逐倉永續合約已核准，但 `live_capital_unlocked` 維持 `false`），待新實驗通過 14 日主網 L2 盲測與四道門檻後，方進入 `$20U` 微額金絲雀（跑滿 40 筆真實成交且橫跨 `>= 10` 個不同交易日）。
+- **R9 產品授權與分階段解鎖（Locked Spec — 2026-12-25 拍板選項 A）**：使用者已正式核准 `OPTION_A_USDS_M_PERPETUAL_1X_ISOLATED`（`approved_by_user: true`，明確認知永續合約不等於現貨），同時 **`live_capital_unlocked` 維持 `false`**。資金採三階段單向推進（避免循環死鎖）：`Stage 1 SHADOW_PAPER`（14 日主網 L2＋新實驗通過盲測與真實封簽四道門檻）→ `Stage 2 LIVE_CANARY`（單筆上限 `$20U`，須經人工解鎖並跑滿 40 筆真實成交且橫跨 `>= 10` 個不同交易日）→ `Stage 3 LIVE_KELLY`（最高 `$80U`）。
 
 ---
 
@@ -94,8 +94,8 @@
 - [x] `plan_verifier.py` 僅用歷史已收盤 K 線計算因果 ATR／均量；同棒衝突採 SL-first 保守結算；離線證據包 SHA-256 可由 `scripts/verify_plan_blind.py` 重算核驗。
 - [x] 30% 盲測集（`2026-11-28 ~ 2026-12-01`）僅作一次性驗證，未回頭調參。
 - [x] `kelly_guard.py` 已修正為無量綱報酬率／R 倍數凱利（$f_{\text{notional}}^* = (p - q/b)/L = p/L - q/W$），徹底消除 USDT 倉位循環，負期望值輸出 `$0.00`。
-- [x] 做法 A 嚴格撮合（`prob_fill_on_limit = 0.0`、排隊深度＋部分成交、入場／撤單／出場全鏈路 `250 ms` 延遲、尾段 MTM 結算）已落地於 `trading/execution/mode_a_simulator.py`。
-- [ ] **尚未完成（阻斷真錢）**：14 日自錄主網真實 L2＋強平流之 56 桶 Mode A 離線配對回放與新實驗盲測驗證（R9 已核准選項 A，`live_capital_unlocked` 仍鎖定 `false`）。
+- [x] 做法 A 嚴格撮合（`prob_fill_on_limit = 0.0`、排隊深度＋部分成交、單筆 aggTrade qty 不重用、入場／撤單／出場全鏈路 `250 ms` 延遲下限與尾段 MTM 結算）已落地於 `trading/execution/mode_a_simulator.py` 並透過 S6-5 選項 (ii) 接入 Nautilus `BacktestEngine` 與 `StrictSandboxExecutionClient`。
+- [ ] **尚未完成（阻斷真錢）**：14 日自錄主網真實 L2＋強平流之 56 桶 Mode A 離線配對回放與新實驗盲測驗證（R9 選項 A 已核准但 `live_capital_unlocked` 仍硬鎖 `false`）。
 
 ---
 

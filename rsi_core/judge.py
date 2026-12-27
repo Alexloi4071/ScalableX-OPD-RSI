@@ -199,6 +199,94 @@ def verify_gate_outcome_seal(outcome: GateEvaluationOutcome) -> bool:
     return hmac.compare_digest(outcome._judge_seal, expected_seal)
 
 
+def serialize_gate_summary(outcome: GateEvaluationOutcome) -> dict[str, Any]:
+    """
+    S8-2 / S3-3: Serialize a verified runtime-sealed `GateEvaluationOutcome` into a canonical
+    JSON-safe `gate_summary` dict with recomputable `decision_digest` (refuses forged outcomes).
+    """
+    if not verify_gate_outcome_seal(outcome):
+        raise ValueError("Cannot serialize forged or unsealed GateEvaluationOutcome")
+    return {
+        "selected": bool(outcome.selected),
+        "kind": str(outcome.kind),
+        "scale_usdt": round(float(outcome.scale_usdt), 8),
+        "candidate_id": str(outcome.candidate_id),
+        "candidate_strategy_version": str(outcome.candidate_strategy_version),
+        "candidate_harness_hash": str(outcome.candidate_harness_hash),
+        "candidate_memory_hash": str(outcome.candidate_memory_hash),
+        "candidate_risk_limits_hash": str(outcome.candidate_risk_limits_hash),
+        "locked_bucket_ids_sha256": str(outcome.locked_bucket_ids_sha256),
+        "bucket_count": int(outcome.bucket_count),
+        "candidate_trade_count": int(outcome.candidate_trade_count),
+        "candidate_covered_buckets": int(outcome.candidate_covered_buckets),
+        "min_candidate_bucket_coverage": round(float(outcome.min_candidate_bucket_coverage), 8),
+        "gates": {str(k): bool(v) for k, v in sorted(outcome.gates.items())},
+        "selector_details": {
+            str(k): {"select": bool(v.get("select", False))}
+            for k, v in sorted(outcome.selector_details.items())
+            if isinstance(v, Mapping)
+        },
+        "decision_digest": str(outcome.decision_digest),
+    }
+
+
+def verify_persisted_gate_summary(summary: Any) -> bool:
+    """
+    S8-2 / S3-3: Fail-closed verification of a persisted `gate_summary` dict loaded from
+    `rsi_core/registry.json` or WAL records. Rejects hand-forged dicts missing valid
+    `decision_digest`, missing any REQUIRED_GATE_NAMES, or having zero trades/coverage.
+    """
+    if not isinstance(summary, Mapping):
+        return False
+    if summary.get("selected") is not True:
+        return False
+    gates = summary.get("gates")
+    if not isinstance(gates, Mapping):
+        return False
+    if any(gates.get(g) is not True for g in REQUIRED_GATE_NAMES):
+        return False
+    if any(v is not True for v in gates.values()):
+        return False
+
+    try:
+        trade_count = int(summary["candidate_trade_count"])
+        covered_buckets = int(summary["candidate_covered_buckets"])
+        bucket_count = int(summary["bucket_count"])
+        scale_usdt = float(summary["scale_usdt"])
+        min_cov = float(summary["min_candidate_bucket_coverage"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if trade_count <= 0 or covered_buckets <= 0 or bucket_count <= 0:
+        return False
+
+    digest = str(summary.get("decision_digest", "")).strip()
+    if len(digest) != 64:
+        return False
+    selector_details = summary.get("selector_details")
+    if not isinstance(selector_details, Mapping) or not selector_details:
+        return False
+
+    expected = compute_gate_decision_digest(
+        selected=True,
+        kind=str(summary.get("kind", "")),
+        scale_usdt=scale_usdt,
+        candidate_id=str(summary.get("candidate_id", "")),
+        candidate_strategy_version=str(summary.get("candidate_strategy_version", "")),
+        candidate_harness_hash=str(summary.get("candidate_harness_hash", "")),
+        candidate_memory_hash=str(summary.get("candidate_memory_hash", "")),
+        candidate_risk_limits_hash=str(summary.get("candidate_risk_limits_hash", "")),
+        locked_bucket_ids_sha256=str(summary.get("locked_bucket_ids_sha256", "")),
+        bucket_count=bucket_count,
+        candidate_trade_count=trade_count,
+        candidate_covered_buckets=covered_buckets,
+        min_candidate_bucket_coverage=min_cov,
+        gates={str(k): bool(v) for k, v in gates.items()},
+        selector_details=selector_details,
+    )
+    return hmac.compare_digest(digest, expected)
+
+
+
 def _filter_locked_rollouts(
     rollouts: Sequence[Mapping[str, Any]],
     locked_set: frozenset[str],

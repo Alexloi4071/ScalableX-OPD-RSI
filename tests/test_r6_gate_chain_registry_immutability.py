@@ -248,6 +248,46 @@ def test_r6_chain_atomic_rollback_and_strict_wal_recovery(tmp_path: Path) -> Non
             memory_dir=mem_dir,
         )
 
+    # 4. S8-1: Tampered WAL with duplicate release_id MUST raise ReleaseChainError!
+    dup_wal = tmp_path / "dup_release_id.jsonl"
+    dup_wal.write_text(
+        json.dumps({
+            "action": "publish",
+            "release_id": "rel-0000",
+            "parent_id": None,
+            "strategy_version": "v1.0",
+            "harness_hash": real_hh,
+            "risk_limits_hash": real_rlh,
+            "memory_hash": real_mh,
+        }) + "\n"
+        + json.dumps({
+            "action": "publish",
+            "release_id": "rel-0001",
+            "parent_id": "rel-0000",
+            "strategy_version": "v1.1",
+            "harness_hash": real_hh,
+            "risk_limits_hash": real_rlh,
+            "memory_hash": real_mh,
+        }) + "\n"
+        + json.dumps({
+            "action": "publish",
+            "release_id": "rel-0001",  # duplicate release_id!
+            "parent_id": "rel-0001",
+            "strategy_version": "v1.2",
+            "harness_hash": real_hh,
+            "risk_limits_hash": real_rlh,
+            "memory_hash": real_mh,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ReleaseChainError, match="(?i)duplicate"):
+        ReleaseChain(
+            dup_wal,
+            harness_dir="trading/harness",
+            risk_limits_path="config/risk_limits.yaml",
+            memory_dir=mem_dir,
+        )
+
 
 def test_r6_registry_verdict_immutable_and_pre_lock_timestamp_proof(tmp_path: Path) -> None:
     t_lock = datetime(2026, 12, 25, 10, 0, tzinfo=timezone.utc)
@@ -342,7 +382,7 @@ def test_r6_judge_filters_unlocked_rollouts_and_breaks_each_of_four_gates_indivi
     assert res_mean.gates["split_half_positive"] is True
     assert res_mean.gates["selector_passed"] is True
 
-    # 4. Isolated Gate Break B: worst_day_not_worse ONLY
+    # 4. Isolated Gate Break B (S8-3 full isolation): worst_day_not_worse ONLY (all other 4 gates MUST PASS!)
     inc_d = list(inc)
     inc_d[0] = _make_rollout("I-0", buckets[0], "2026-12-01", "WIFUSDT", -0.30, sv="v1.0.0", rlh="r1")
     cand_d = list(cand)
@@ -354,7 +394,14 @@ def test_r6_judge_filters_unlocked_rollouts_and_breaks_each_of_four_gates_indivi
     res_day = judge_paired_rollouts(cand_rollouts=cand_d, inc_rollouts=inc_d, locked_bucket_ids=buckets)
     assert res_day.selected is False
     assert res_day.gates["worst_day_not_worse"] is False
+    assert res_day.gates["selector_passed"] is True
+    assert res_day.gates["no_crossed_ends"] is True
+    assert res_day.gates["mean_pnl_not_worse"] is True
     assert res_day.gates["worst_rollout_not_worse"] is True
+    assert res_day.gates["split_half_positive"] is True
+    assert res_day.gates["non_zero_diff"] is True
+    assert res_day.gates["candidate_non_empty"] is True
+    assert res_day.gates["candidate_bucket_coverage"] is True
 
 
 def test_r6_rules_checks_risk_limits_hash_and_rejects_nan_negative_latency() -> None:
