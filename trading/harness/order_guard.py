@@ -180,7 +180,8 @@ class BinanceFuturesModeVerifier:
         api_secret = os.environ.get("BINANCE_API_SECRET", "").strip()
         if not api_key or not api_secret:
             raise ValueError(
-                "BinanceFuturesModeVerifier.from_env requires BINANCE_API_KEY and BINANCE_API_SECRET"
+                "Live ExchangeModeVerifier unavailable: BinanceFuturesModeVerifier.from_env requires "
+                "BINANCE_API_KEY and BINANCE_API_SECRET"
             )
         return cls(api_key=api_key, api_secret=api_secret, base_url=base_url, timeout_sec=timeout_sec)
 
@@ -409,6 +410,9 @@ class OrderGuard:
         k_limits = KellyLimits.from_yaml(risk_limits_path)
         c_limits = CorrelationLimits.from_yaml(risk_limits_path)
         o_limits = OrderGuardLimits.from_yaml(risk_limits_path)
+        eff_verifier = exchange_verifier
+        if execution_mode.is_live and eff_verifier is None:
+            eff_verifier = BinanceFuturesModeVerifier.from_env()
         return cls(
             kelly_guard=KellyGuard(
                 k_limits,
@@ -424,7 +428,7 @@ class OrderGuard:
             limits=o_limits,
             harness_hash=compute_harness_hash(risk_limits_path=risk_limits_path),
             execution_mode=execution_mode,
-            exchange_verifier=exchange_verifier,
+            exchange_verifier=eff_verifier,
         )
 
     def _check_live_capital_gate(self, intent: EntryOrderIntent) -> tuple[bool, str]:

@@ -850,6 +850,7 @@ class StrategyExecutionCoordinator:
                 harness_hash=pos.harness_hash,
                 memory_hash=pos.memory_hash,
                 risk_limits_hash=self.risk_limits_hash,
+                execution_mode=self.order_guard.execution_mode.value,
                 fallback_funding_rate=fallback_funding_rate,
                 fallback_funding_source=fallback_funding_source,
                 metadata=metadata,

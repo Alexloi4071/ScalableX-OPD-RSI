@@ -69,7 +69,7 @@ ScalableX-OPD-RSI/                   # 倉庫根目錄（pyproject.toml name = "
 │   ├── verify_plan_blind.py         # 離線零連網重算 EXP-20261224-01 盲測證據包 SHA-256 與指標
 │   └── backup_state.py              # SQLite + Parquet + Git 一鍵備份與安全還原（HMAC/SHA-256/白名單/鎖檢核）
 │
-├── rsi_core/                        # 【OPD × RSI 大腦與輕量文本治理區 — 進 Git 版控】
+├── rsi_core/                        # 【證據門＋記憶演化大腦與輕量文本治理區 — 進 Git 版控】
 │   ├── __init__.py
 │   ├── registry.py                  # 管理 rsi_core/registry.json（10 欄位契約、鎖定配對任務＋SHA-256 行校驗）
 │   ├── statistics.py                # 1:1 移植 llm-honing：Waudby-Smith & Ramdas 投注信賴序列 + rounds_needed

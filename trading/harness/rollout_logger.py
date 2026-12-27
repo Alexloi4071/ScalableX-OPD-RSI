@@ -206,6 +206,23 @@ class RolloutRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+HARD_MAX_LOSS_UNIT_R_USDT: float = 0.50
+ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset({"sandbox", "testnet", "live_canary", "live_production"})
+
+
+def normalize_execution_mode(mode: Any) -> str:
+    """Validate execution_mode against allowed ExecutionMode values (fail-closed on arbitrary strings)."""
+    if hasattr(mode, "value") and isinstance(getattr(mode, "value"), str):
+        raw = str(getattr(mode, "value")).strip().lower()
+    elif isinstance(mode, str):
+        raw = mode.strip().lower()
+    else:
+        raise ValueError(f"Invalid execution_mode type {type(mode).__name__!r}; allowed={sorted(ALLOWED_EXECUTION_MODES)}")
+    if raw not in ALLOWED_EXECUTION_MODES:
+        raise ValueError(f"Invalid execution_mode {mode!r}; allowed={sorted(ALLOWED_EXECUTION_MODES)}")
+    return raw
+
+
 class RolloutLogger:
     """Dual-writes completed rollouts to SQLite WAL and JSON with dynamic funding deduction & 1.0R bucketing."""
 
@@ -219,11 +236,24 @@ class RolloutLogger:
         bucket_hours: int = 6,
         max_maker_rebate_rate: float = MAX_MAKER_REBATE_RATE_PER_SIDE,
     ) -> None:
+        import math
+
+        if isinstance(loss_unit_r_usdt, bool) or not math.isfinite(float(loss_unit_r_usdt)):
+            raise ValueError(f"loss_unit_r_usdt must be finite, got {loss_unit_r_usdt!r}")
+        loss_r = float(loss_unit_r_usdt)
+        if loss_r <= 0.0 or loss_r > HARD_MAX_LOSS_UNIT_R_USDT:
+            raise ValueError(
+                f"loss_unit_r_usdt ({loss_r}) must be in (0, {HARD_MAX_LOSS_UNIT_R_USDT}] (hardcoded 1R ceiling)"
+            )
+        if isinstance(bad_rollout_threshold_r, bool) or not math.isfinite(float(bad_rollout_threshold_r)) or float(bad_rollout_threshold_r) <= 0.0 or float(bad_rollout_threshold_r) > 1.0:
+            raise ValueError(
+                f"bad_rollout_threshold_r ({bad_rollout_threshold_r}) must be in (0, 1.0]"
+            )
         self.db_path = init_state_db(db_path)
         self.rollouts_dir = Path(rollouts_dir)
         self.rollouts_dir.mkdir(parents=True, exist_ok=True)
         self.funding_tracker = funding_tracker or FundingTracker(self.db_path)
-        self.loss_unit_r_usdt = float(loss_unit_r_usdt)
+        self.loss_unit_r_usdt = loss_r
         self.bad_rollout_threshold_r = float(bad_rollout_threshold_r)
         self.bucket_hours = int(bucket_hours)
         self.max_maker_rebate_rate = float(max_maker_rebate_rate)
@@ -251,7 +281,7 @@ class RolloutLogger:
         harness_hash: str,
         memory_hash: str,
         risk_limits_hash: str | None = None,
-        execution_mode: str = "sandbox",
+        execution_mode: Any = "sandbox",
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
@@ -394,7 +424,7 @@ class RolloutLogger:
             side=side_norm,
             funding_source=funding_source,
             bucket_attribution_rule=BUCKET_ATTRIBUTION_RULE,
-            execution_mode=str(execution_mode or "sandbox").strip().lower(),
+            execution_mode=normalize_execution_mode(execution_mode),
             funding_events=funding_events,
             metadata=meta_out,
         )
@@ -492,6 +522,8 @@ class RolloutLogger:
         entry_px = float(row["entry_price"] if row["entry_price"] is not None else (sidecar.get("entry_price") or 0.0))
         exit_px = float(row["exit_price"] if row["exit_price"] is not None else (sidecar.get("exit_price") or 0.0))
         qty = float(row["qty"] if row["qty"] is not None else (sidecar.get("qty") or 0.0))
+        row_keys = row.keys()
+        exec_mode = str(row["execution_mode"] or "sandbox") if "execution_mode" in row_keys else "sandbox"
         return RolloutRecord(
             rollout_id=str(row["rollout_id"]),
             trade_date_cst=str(row["trade_date_cst"]),
@@ -520,6 +552,7 @@ class RolloutLogger:
             side=str(row["side"] or "BUY"),
             funding_source=str(row["funding_source"] or ""),
             bucket_attribution_rule=str(row["bucket_attribution_rule"] or BUCKET_ATTRIBUTION_RULE),
+            execution_mode=exec_mode,
             funding_events=list(sidecar.get("funding_events") or []),
             metadata=dict(sidecar.get("metadata") or {}),
         )
@@ -563,6 +596,7 @@ class RolloutLogger:
         harness_hash: str,
         memory_hash: str,
         risk_limits_hash: str | None = None,
+        execution_mode: Any = "sandbox",
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
@@ -580,6 +614,7 @@ class RolloutLogger:
             on disk without modifying DB, and returns (canonical_record, True).
         """
         rollout_id = validate_rollout_id(rollout_id)
+        norm_mode = normalize_execution_mode(execution_mode)
         existing = self.get_rollout(rollout_id)
         if existing is not None:
             # Fill in price/qty for sidecar reconstruction if JSON was lost before os.replace
@@ -609,6 +644,7 @@ class RolloutLogger:
                 harness_hash=harness_hash,
                 memory_hash=memory_hash,
                 risk_limits_hash=risk_limits_hash,
+                execution_mode=norm_mode,
                 funding_rates_by_ts_ms=funding_rates_by_ts_ms,
                 mark_prices_by_ts_ms=mark_prices_by_ts_ms,
                 fallback_funding_rate=fallback_funding_rate,

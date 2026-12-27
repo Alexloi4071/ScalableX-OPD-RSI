@@ -98,7 +98,13 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 HARD_MAX_CONCURRENT_POSITIONS: int = 3
 HARD_MAX_TOTAL_EXPOSURE_USDT: float = 250.0
+HARD_MAX_TOTAL_EXPOSURE_PCT: float = 0.25
 HARD_MAX_DAILY_LOSS_USDT: float = 30.0
+HARD_MAX_DAILY_LOSS_PCT: float = 0.03
+HARD_MAX_BTC_CRASH_5M_DROP_PCT: float = 0.02
+HARD_MAX_BTC_CRASH_15M_DROP_PCT: float = 0.035
+HARD_MIN_BTC_CRASH_COOLDOWN_MINUTES: int = 30
+HARD_MAX_BTC_FEED_AGE_SEC: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -121,7 +127,13 @@ class CorrelationLimits:
             min_value=1,
             max_value=HARD_MAX_CONCURRENT_POSITIONS,
         )
-        require_finite_float("max_total_exposure_pct", self.max_total_exposure_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float(
+            "max_total_exposure_pct",
+            self.max_total_exposure_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_TOTAL_EXPOSURE_PCT,
+            strict_min=True,
+        )
         require_finite_float(
             "max_total_exposure_usdt",
             self.max_total_exposure_usdt,
@@ -129,10 +141,32 @@ class CorrelationLimits:
             max_value=HARD_MAX_TOTAL_EXPOSURE_USDT,
             strict_min=True,
         )
-        require_finite_float("btc_crash_5m_drop_pct", self.btc_crash_5m_drop_pct, min_value=0.0, max_value=1.0, strict_min=True)
-        require_finite_float("btc_crash_15m_drop_pct", self.btc_crash_15m_drop_pct, min_value=0.0, max_value=1.0, strict_min=True)
-        require_int_in_range("btc_crash_cooldown_minutes", self.btc_crash_cooldown_minutes, min_value=1)
-        require_finite_float("btc_feed_max_age_sec", self.btc_feed_max_age_sec, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "btc_crash_5m_drop_pct",
+            self.btc_crash_5m_drop_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_BTC_CRASH_5M_DROP_PCT,
+            strict_min=True,
+        )
+        require_finite_float(
+            "btc_crash_15m_drop_pct",
+            self.btc_crash_15m_drop_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_BTC_CRASH_15M_DROP_PCT,
+            strict_min=True,
+        )
+        require_int_in_range(
+            "btc_crash_cooldown_minutes",
+            self.btc_crash_cooldown_minutes,
+            min_value=HARD_MIN_BTC_CRASH_COOLDOWN_MINUTES,
+        )
+        require_finite_float(
+            "btc_feed_max_age_sec",
+            self.btc_feed_max_age_sec,
+            min_value=0.0,
+            max_value=HARD_MAX_BTC_FEED_AGE_SEC,
+            strict_min=True,
+        )
         require_finite_float(
             "daily_loss_limit_usdt",
             self.daily_loss_limit_usdt,
@@ -140,7 +174,13 @@ class CorrelationLimits:
             max_value=HARD_MAX_DAILY_LOSS_USDT,
             strict_min=True,
         )
-        require_finite_float("daily_loss_limit_pct", self.daily_loss_limit_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float(
+            "daily_loss_limit_pct",
+            self.daily_loss_limit_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_DAILY_LOSS_PCT,
+            strict_min=True,
+        )
         require_int_in_range("lock_until_hour_cst", self.lock_until_hour_cst, min_value=0, max_value=23)
 
     @classmethod

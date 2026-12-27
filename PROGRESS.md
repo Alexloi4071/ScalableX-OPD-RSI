@@ -61,7 +61,7 @@
   * `kind="improve"` 需 `WinLossSelector` 或 `PairedIntervalSelector` 選中；`kind="cut_risk"` 需 `NoRegressionSelector(0.01)` 選中；
   * **強制內建四道加量門檻**：(1) 每筆均利不降、(2) 最差單筆不更差、(3) 最差單日不更差、(4) **前後兩半各自為正（Split-half positive）**，外加回放延遲 ≥ 真實延遲檢核。
 
-### 2.3 OPD × RSI 雙迴圈、每日排程與雙版日報（UTC+8，Locked Spec）
+### 2.3 證據門＋記憶演化迴路、每日排程與雙版日報（UTC+8，Locked Spec）
 
 * **快圈復盤（`loss_unit = 1.0R = -$0.50U`）**：單筆淨虧超 `-$0.50U` 進 Bad 桶 → `diagnosis.py` 檢查 `storage/budget_summary.json`（`max_daily_tokens=300000` + `max_daily_calls=10`，美元記 `"unrecorded"`）→ `agent_bridge.py` 依 `config/settings.yaml` 可配置隔離策略呼叫 `codex exec --json --output-schema`（不無條件硬寫 `--ignore-user-config`/`--ignore-rules` 以免打斷本地 `~/.codex/config.toml` 中轉設定，且嚴禁掛載 MCP）→ 嚴格 JSON Schema 驗證（含 `uncertain` 棄權、`forbidden_terms` 掃描、SHA-256 留痕、失敗重試 1 次否則 `invalid`）→ 四類歸因分流：
   * `algorithm`：寫入 `rsi_core/registry.json` 走慢圈改進；
@@ -79,7 +79,7 @@
 
 ### 2.4 三階段測試與上線路線（避免誤用 Testnet）
 
-1. **Stage 1（頭 2–4 週，主網真實 L2 ＋ 刻薄版 Shadow Paper `$1,000U`）**：採做法 A 嚴格撮合，磨合整個 OPD × RSI 雙迴圈、23h 重連、動態 Funding 與 Discord 控制面。
+1. **Stage 1（頭 2–4 週，主網真實 L2 ＋ 刻薄版 Shadow Paper `$1,000U`）**：採做法 A 嚴格撮合，磨合整個證據門＋記憶演化迴路、23h 重連、動態 Funding 與 Discord 控制面。
 2. **Stage 2（臨轉真錢前 1 天，Binance Testnet 驗收）**：僅跑 `trading/nodes/run_testnet_check.py` 驗證 1x 逐倉、GTX 拒單重試、撤單與 `/kill` API 流程（絕不把 Testnet 數據用於策略研究）。
 3. **Stage 3（主網微額金絲雀實盤）**：投入 `$100–$200U`（單筆 `$10–$15U`）跑滿 40 筆，實測對比「實盤 vs 同時段 L2 離線重播」的滑點偏差後，再依四道門檻放量。
 
@@ -87,7 +87,7 @@
 
 ## 3. 每個 `.py` 檔案的完整職責清冊
 
-### 3.1 `rsi_core/`（OPD × RSI 大腦與統計判定層）
+### 3.1 `rsi_core/`（證據門＋記憶演化大腦與統計判定層）
 
 * `registry.py`：管理 `rsi_core/registry.json`（10 欄位契約、`paired_tasks` 事前鎖定、`add()`、`overdue()`、`stale(days=3)`、永久保留失敗實驗）。
 * `statistics.py`：1:1 移植 `llm-honing` 投注信賴序列、Illinois 割線法、`Crossed Ends` 與 `rounds_needed()`（`MAX_BET=0.75`, `BOUND_TOLERANCE=1e-6`, `OVERSHOOT=0.5826`）。
@@ -149,7 +149,8 @@
 | **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`ops/systemd/*.service`、`README.md` 基礎落地 | 2 天 | **程式碼交付完成** |
 | **審計修復 R0–R10（`138e9d1`）** | 針對第三方初審（`AUDIT_b571d3d_2026-12-25`）分階段修復，後經複審（`REPAIR_SPEC_138e9d1_2026-12-26`）發現 27 項 PARTIAL 與 10 項新增缺口，轉入 S1–S8 二次修復 | — | **初版已提交（`138e9d1`），缺口由 S1–S8 接續收斂** |
 | **二次修復 S1–S8（`REPAIR_SPEC_138e9d1`）** | S1 真錢硬鎖＋階段解鎖＋實盤模式驗證器；S2 Agent 沙盒/分支/env/並發預留原子鎖/診斷；S3 Judge 50% 桶覆蓋＋`PairedInterval` 必過＋HMAC/digest 封簽＋Chain 兩階段回滾＋Registry 防回溯＋離線盲測證據鏈；S4 緊急控制真平倉＋Supervisor 遠端/分岔保護＋Discord commit-SHA 綁定＋polkit 範例＋Scheduler 並發/補跑；S5 Harness 曝險預留事件帳本/日虧帳本/時鐘防偽/BTC 持續風控；S6 Mode A 延遲下限與單筆不重用＋FSM 冪等＋對帳異常真停機＋Nautilus `BacktestEngine`/`StrictSandboxExecutionClient` 選項 (ii) 實線接通；S7 Funding/Recorder 排空交接/Rollout 歸桶/Universe 快取過期拒用/未改檔組 P1/Restore 簽名與鎖；S8 測試與文件誠實化 | — | **已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`（`bdfcffd`）；本機 Windows 獨立 pytest 與實機項目待驗收** |
-| **Post-S8 殘餘加固＋永續尾險＋EXP-02 統計底座（2026-12-27）** | 依 Alex 五項決策（`1.A / 2.原值 / 3.同意 / 4.A / 5.1`）關閉全數已核實 S1/S2 殘餘漏洞（`kelly_guard` S3-3 驗簽與無條件重啟撤銷、實盤 `execution_mode` 過濾、Alex 原值硬編碼上限、`order_guard` symbol 一致性、`agent_bridge` `--no-renames`/`.git/hooks`/遞歸與專案 `.codex` MCP 掃描/reply 密鑰攔截、`diagnosis` 結算超額熔斷/損壞帳本 fail-closed/JWT+64-char Binance key 掃描）；補齊 Binance `!forceOrder@arr` UM `st==1` 過濾與 `/fapi/v1/symbolAdlRisk`＋Mark/Last 價差監控；新增純 stdlib `compute_deflated_sharpe_ratio` 與 append-only `trials_count`；同步更名與凍結非核心模組 | — | **Devbox 本地提交待 Alex 審閱與決定推送（絕不未授權推送）；本機 Windows 獨立驗證與實機項目維持待驗** |
+| **Post-S8 殘餘加固＋永續尾險＋EXP-02 統計底座（`a9ee3a9`）** | 依 Alex 五項決策（`1.A / 2.原值 / 3.同意 / 4.A / 5.1`）初步修補 S1/S2 殘餘、新增 UM `st==1`/ADL/DSR/trials 並同步更名與凍結清單；後經第三方 Delta 驗收（`VERIFICATION_a9ee3a9`）指出結算迴歸與 caller 斷線，轉入 Post-S8b 補齊 | — | **已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`（`a9ee3a9`）；缺口由 Post-S8b 接續收斂** |
+| **Post-S8b 驗收迴歸修復＋真實 Caller 接線（2026-12-27）** | 關閉 `VERIFICATION_a9ee3a9` 全數實證缺口：(1) `agent_bridge` 結算超額必先全量回滾、`touched` 檔案內容密鑰掃描、`.git/hooks`＋symlink 自動還原、MCP 同檔去重 `strict_mode` OR-merge；(2) `diagnosis` 負數帳本 fail-closed、鎖定磁碟真實 reservation 防偽造、`BINANCE_API_SECRET=`＋JSON 密鑰正則；(3) `execution_mode` 貫穿 `base_strategy` → `log_rollout_idempotent` → `get_rollout` 並嚴格驗證；(4) `KellyLimits`/`CorrelationLimits`/`RolloutLogger` 補齊全部防弱化上下限（含 `1R<=0.50`、`40筆/10日/pct/BTC crash/feed age`）、`initial_cap` 與解鎖後 cap 硬夾緊；(5) `assess_perpetual_tail_risk`（含 `require_adl_rating`＋強平距離）實線接入 `DeepBidStrategyLogic.evaluate_entry`、`compute_deflated_sharpe_ratio`（含 `1/sqrt(n-1)` 雜訊下界）實線接入 `judge_paired_rollouts`、`BinanceFuturesModeVerifier.from_env()` 實線接入 `OrderGuard.from_config`、`st=1.9` float 拒收、`gate_summary` 納入 `row_integrity_sha256` | — | **Devbox 本地提交待 Alex 審閱與決定推送（絕不未授權推送）；S3–S8 與本機 Windows `uv run pytest -v` 仍屬未獨立補驗債務** |
 
 ---
 
@@ -208,10 +209,10 @@
 
 ### 6.2 下一步操作（嚴格順序）
 
-S1–S8（`bdfcffd`）已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`；本次 Post-S8 殘餘安全加固、永續尾險（UM `st==1` + ADL/Mark-Last）與 EXP-02 統計底座（DSR + `trials_count`）修補已提交於 devbox 本地（尚未推送至遠端），R9 產品決策維持選項 A（`1x` 逐倉 USDS-M 永續）。**真錢仍維持硬鎖（`live_capital_unlocked: false`）**，後續順序嚴格為：
+S1–S8（`bdfcffd`）與 Post-S8（`a9ee3a9`）已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`；本次 **Post-S8b 驗收迴歸修復＋真實 Caller 接線** 修補提交於 devbox 本地（尚未推送至遠端），R9 產品決策維持選項 A（`1x` 逐倉 USDS-M 永續）。**真錢仍維持硬鎖（`live_capital_unlocked: false`）**，且 **S3–S8 獨立驗收債（`#34`）與全部實機項目（A2/C2/F1/F2）尚未於本機 Windows／GCP 補驗**；後續順序嚴格為：
 
-1. **Alex 審查本次 Post-S8 報告並決定是否推送**：本機 Post-S8 commit 停留於 devbox 本地，待 Alex 核准後才執行推送（絕不擅自 `git push`）。
-2. **Alex 於本地 Windows 10/11 獨立執行全套測試並啟動主網 L2 錄製（A2）**：執行 `uv sync` 後跑 `uv run pytest -v` 留存完整 log，確認 `config/risk_limits.yaml` 中 `live_capital_unlocked: false`；同時實測 `.\init_project.ps1`、`codex exec --help`、`probe_env.py --test-codex-exec` 並於非受限環境啟動 `live_recorder.py` 開始自錄 14 日主網真實 L2＋UM 強平流（`st==1`）。
+1. **Alex 審查本次 Post-S8b 報告並決定是否推送**：本機 Post-S8b commit 停留於 devbox 本地，待 Alex 核准後才執行推送（絕不擅自 `git push`）。
+2. **Alex 於本地 Windows 10/11 獨立執行全套測試（清償本機獨立 pytest 驗證債）並啟動主網 L2 錄製（A2）**：執行 `uv sync` 後跑 `uv run pytest -v` 留存完整 log，確認 `config/risk_limits.yaml` 中 `live_capital_unlocked: false`；同時實測 `.\init_project.ps1`、`codex exec --help`、`probe_env.py --test-codex-exec` 並於非受限環境啟動 `live_recorder.py` 開始自錄 14 日主網真實 L2＋UM 強平流（`st==1`）。
 3. **遷移至 GCP 東京（`asia-northeast1`）完成實機前置（A2 / C2 / F1 / F2）**：依服務拆分 `.env.engine`/`.env.discord`/`.env.watchdog`/`.env.scheduler`（移除總 `.env`），安裝 5 份 `ops/systemd/nautilus-rsi-*.service` 與 `50-nautilus-rsi-discord.rules.example` 並實測 Discord 非互動 `systemctl restart`、完成 A2 48h/14d 主網真實 L2 錄盤、C2 實盤 vs 離線回放對拍與 F2 連續 7 日全自動。
 4. **策略邊際驗證（`EXP-02`：先研究後實盤）**：
    * 基於自錄 14 日主網真實 L2，先進行 **BTC/ETH vs 山寨幣 Markout（微觀逆向選擇）分析**，再評估候選分支（如 2A ATR 自適應深度／2B Funding Carry 濾網）；

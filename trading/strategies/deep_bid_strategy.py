@@ -393,9 +393,15 @@ class DeepBidStrategyLogic:
         equity_usdt: float,
         order_notional_usdt: float,
         now_utc: datetime,
+        mark_price: float | None = None,
+        last_price: float | None = None,
+        adl_risk_rating: str | None = None,
+        liquidation_price: float | None = None,
+        require_adl_rating: bool = False,
     ) -> tuple[PulseSnapshot, OrderApproval | None, ManagedPosition | None]:
         import uuid
 
+        from trading.data.funding_tracker import assess_perpetual_tail_risk
         from trading.harness.order_guard import BENCHMARK_ONLY_SYMBOLS
 
         sym = symbol.upper().strip()
@@ -406,6 +412,34 @@ class DeepBidStrategyLogic:
         pulse = self._detector(sym).evaluate(now_utc)
         if not pulse.triggered:
             return pulse, None, None
+
+        # Perpetual tail-risk gate (Mark/Last divergence + Binance ADL risk + liquidation distance)
+        if (
+            mark_price is not None
+            or last_price is not None
+            or adl_risk_rating is not None
+            or liquidation_price is not None
+            or require_adl_rating
+        ):
+            eff_mark = best_bid if mark_price is None else mark_price
+            eff_last = best_bid if last_price is None else last_price
+            tail_report = assess_perpetual_tail_risk(
+                symbol=sym,
+                mark_price=eff_mark,
+                last_price=eff_last,
+                adl_risk_rating=adl_risk_rating,
+                require_adl_rating=require_adl_rating,
+                liquidation_price=liquidation_price,
+            )
+            if tail_report.block_new_entry:
+                return (
+                    pulse,
+                    OrderApproval(
+                        approved=False,
+                        reason=f"perpetual_tail_risk_blocked:{','.join(tail_report.alerts)}",
+                    ),
+                    None,
+                )
 
         atr_est = self._atr(sym)
         if not atr_est.ready or atr_est.value <= 0.0:

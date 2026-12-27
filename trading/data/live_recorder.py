@@ -65,13 +65,17 @@ def _parse_positive_float(val: Any) -> float | None:
 
 
 def _parse_positive_int(val: Any) -> int | None:
-    if val is None or val == "" or isinstance(val, bool):
+    if val is None or val == "" or isinstance(val, (bool, float)):
         return None
-    try:
-        num = int(val)
-    except (TypeError, ValueError):
-        return None
-    return num if num > 0 else None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s.isdigit():
+            return None
+        num = int(s)
+        return num if num > 0 else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -142,7 +146,11 @@ def build_subscribe_messages(
     return messages
 
 
-def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | None:
+def parse_ws_message(
+    raw: str | bytes | dict[str, Any],
+    *,
+    require_um_st_field: bool = False,
+) -> ParsedStreamEvent | None:
     """
     Parse either combined-stream envelope ({"stream": ..., "data": ...})
     or raw event JSON from Binance USDS-M WebSocket into a normalized ParsedStreamEvent.
@@ -311,9 +319,11 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
             st_code = _parse_positive_int(raw_st)
             if st_code != 1:
                 return None
+        elif require_um_st_field:
+            return None
         sym = str(order.get("s", "")).upper().strip()
-        if "_" in sym:
-            # Reject Coin-M contracts (e.g. BTCUSD_PERP, ETHUSD_250328) even if st is omitted
+        if "_" in sym or not (sym.endswith("USDT") or sym.endswith("USDC")):
+            # Reject Coin-M contracts (e.g. BTCUSD_PERP, ETHUSD_250328) and non-USDS-M pairs
             return None
         event_ts = _parse_positive_int(data.get("E"))
         side = str(order.get("S", "")).upper().strip()

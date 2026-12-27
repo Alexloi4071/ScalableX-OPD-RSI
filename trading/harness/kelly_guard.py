@@ -53,6 +53,9 @@ def _ensure_account_state_columns(conn: sqlite3.Connection) -> None:
 HARD_MAX_CANARY_ORDER_USDT: float = 20.0
 HARD_MAX_KELLY_ORDER_USDT: float = 80.0
 HARD_MAX_KELLY_FRACTION: float = 0.25
+HARD_MAX_KELLY_ORDER_PCT: float = 0.08
+HARD_MIN_CANARY_TRADES: int = 40
+HARD_MIN_CANARY_DAYS: int = 10
 LIVE_EXECUTION_MODES: tuple[str, ...] = ("live_canary", "live_production")
 
 
@@ -259,8 +262,8 @@ class KellyLimits:
             max_value=HARD_MAX_CANARY_ORDER_USDT,
             strict_min=True,
         )
-        require_int_in_range("canary_min_trades", self.canary_min_trades, min_value=1)
-        require_int_in_range("canary_min_days", self.canary_min_days, min_value=1)
+        require_int_in_range("canary_min_trades", self.canary_min_trades, min_value=HARD_MIN_CANARY_TRADES)
+        require_int_in_range("canary_min_days", self.canary_min_days, min_value=HARD_MIN_CANARY_DAYS)
         require_finite_float(
             "kelly_fraction",
             self.kelly_fraction,
@@ -268,7 +271,13 @@ class KellyLimits:
             max_value=HARD_MAX_KELLY_FRACTION,
             strict_min=True,
         )
-        require_finite_float("kelly_max_order_pct", self.kelly_max_order_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float(
+            "kelly_max_order_pct",
+            self.kelly_max_order_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_KELLY_ORDER_PCT,
+            strict_min=True,
+        )
         require_finite_float(
             "kelly_max_order_usdt",
             self.kelly_max_order_usdt,
@@ -478,7 +487,7 @@ def compute_quarter_kelly_cap_usdt(
 
     if avg_win_r is not None or avg_loss_r is not None:
         if avg_win_r is None or avg_loss_r is None:
-            return 0.0 if can.is_unlocked(lim) else round(min(lim.canary_order_usdt, max(0.0, equity_usdt)), 4)
+            return 0.0
         r_pct = lim.default_hard_stop_pct if risk_pct_per_r is None else risk_pct_per_r
         return compute_kelly_from_r_multiples(
             equity_usdt=equity_usdt,
@@ -491,7 +500,7 @@ def compute_quarter_kelly_cap_usdt(
         ).capped_notional_usdt
 
     if avg_win_return_pct is None or avg_loss_return_pct is None:
-        return 0.0 if can.is_unlocked(lim) else round(min(lim.canary_order_usdt, max(0.0, equity_usdt)), 4)
+        return 0.0
 
     return compute_kelly_from_returns(
         equity_usdt=equity_usdt,
@@ -530,9 +539,17 @@ class KellyGuard:
         self.db_path = Path(db_path) if db_path is not None else None
         self.registry_path = Path(registry_path) if registry_path is not None else None
         self.require_live_execution_mode = bool(require_live_execution_mode)
-        self.current_cap_usdt: float = (
-            float(initial_cap_usdt) if initial_cap_usdt is not None else limits.canary_order_usdt
-        )
+        if initial_cap_usdt is not None:
+            init_cap = require_finite_float(
+                "initial_cap_usdt",
+                initial_cap_usdt,
+                min_value=0.0,
+                max_value=limits.kelly_max_order_usdt,
+            )
+            # Before DB proof verification, cap cannot start above canary cap
+            self.current_cap_usdt: float = min(init_cap, limits.canary_order_usdt)
+        else:
+            self.current_cap_usdt = limits.canary_order_usdt
         self.current_equity_usdt: float = limits.initial_equity_usdt
         self.canary_unlocked: bool = False
         self.unlock_revoked_reason: str | None = None
@@ -591,6 +608,29 @@ class KellyGuard:
                         datetime.now(timezone.utc),
                         canary_unlocked=False,
                     )
+                else:
+                    # Even when proofs pass, NEVER trust an uncapped/tampered DB cap > Kelly hard ceiling!
+                    hard_ceiling = round(
+                        min(
+                            self.limits.kelly_max_order_usdt,
+                            max(0.0, self.current_equity_usdt) * self.limits.kelly_max_order_pct,
+                        ),
+                        4,
+                    )
+                    if not math.isfinite(self.current_cap_usdt) or self.current_cap_usdt < 0.0 or self.current_cap_usdt > hard_ceiling + 1e-9:
+                        clamped = max(
+                            0.0,
+                            min(self.current_cap_usdt if math.isfinite(self.current_cap_usdt) else 0.0, hard_ceiling),
+                        )
+                        self.current_cap_usdt = round(clamped, 4)
+                        self._persist_state(
+                            self.current_equity_usdt,
+                            self.current_cap_usdt,
+                            datetime.now(timezone.utc),
+                            canary_unlocked=True,
+                        )
+            elif not math.isfinite(self.current_cap_usdt) or self.current_cap_usdt < 0.0:
+                self.current_cap_usdt = 0.0
 
     def _persist_state(
         self,

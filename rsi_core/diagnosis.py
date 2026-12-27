@@ -335,13 +335,13 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential_assignment",
         re.compile(
-            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|bot[_-]?token|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{20,}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|bot[_-]?token|password|passwd)["']?\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{20,}["']?"""
         ),
     ),
     (
         "hex_secret_assignment",
         re.compile(
-            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|hmac[_-]?secret|signing[_-]?key)\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|hmac[_-]?secret|signing[_-]?key)["']?\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
         ),
     ),
 )
@@ -614,30 +614,50 @@ class BudgetLedger:
         data["days"] = days
         return data
 
+    @staticmethod
+    def _require_non_neg_int_field(field_name: str, val: Any) -> int:
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise BudgetExceededError(
+                f"Corrupt budget ledger counter {field_name!r}={val!r} (must be non-negative int; fail-closed)"
+            )
+        return val
+
     def _day_entry_unlocked(self, data: dict[str, Any], day: str) -> dict[str, Any]:
-        entry = data.get("days", {}).get(day)
-        if not isinstance(entry, dict):
+        days_map = data.get("days", {})
+        if not isinstance(days_map, dict):
+            raise BudgetExceededError("Corrupt budget ledger: 'days' must be a JSON object (fail-closed)")
+        entry = days_map.get(day)
+        if entry is None:
             return {
                 "total_calls": 0,
                 "total_tokens": 0,
                 "unrecorded_retries": 0,
                 "reservations": {},
             }
-        res_map = entry.get("reservations")
+        if not isinstance(entry, dict):
+            raise BudgetExceededError(f"Corrupt budget ledger day entry for {day!r} (fail-closed)")
+        res_map = entry.get("reservations", {})
         if not isinstance(res_map, dict):
-            res_map = {}
+            raise BudgetExceededError(f"Corrupt budget ledger reservations for {day!r} (fail-closed)")
+        for res_id, rec in res_map.items():
+            if not isinstance(rec, dict):
+                raise BudgetExceededError(f"Corrupt reservation {res_id!r} in budget ledger (fail-closed)")
+            self._require_non_neg_int_field(f"reservations[{res_id}].calls", rec.get("calls", 0))
+            self._require_non_neg_int_field(f"reservations[{res_id}].tokens", rec.get("tokens", 0))
         return {
-            "total_calls": int(entry.get("total_calls", 0)),
-            "total_tokens": int(entry.get("total_tokens", 0)),
-            "unrecorded_retries": int(entry.get("unrecorded_retries", 0)),
+            "total_calls": self._require_non_neg_int_field("total_calls", entry.get("total_calls", 0)),
+            "total_tokens": self._require_non_neg_int_field("total_tokens", entry.get("total_tokens", 0)),
+            "unrecorded_retries": self._require_non_neg_int_field(
+                "unrecorded_retries", entry.get("unrecorded_retries", 0)
+            ),
             "reservations": dict(res_map),
         }
 
     def _state_for_day(self, data: dict[str, Any], day: str) -> BudgetState:
         entry = self._day_entry_unlocked(data, day)
         res_map: dict[str, Any] = entry["reservations"]
-        res_calls = sum(max(0, int(v.get("calls", 0))) for v in res_map.values() if isinstance(v, dict))
-        res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in res_map.values() if isinstance(v, dict))
+        res_calls = sum(int(v.get("calls", 0)) for v in res_map.values() if isinstance(v, dict))
+        res_tokens = sum(int(v.get("tokens", 0)) for v in res_map.values() if isinstance(v, dict))
         return BudgetState(
             date_cst=day,
             total_calls=entry["total_calls"],
@@ -802,33 +822,48 @@ class BudgetLedger:
         is_retry: bool = False,
     ) -> BudgetState:
         """
-        Atomically settle an active reservation with actual token consumption and release
-        any unused reserved headroom. Raises RuntimeError if settled twice.
-        If `actual_tokens` grossly exceeds the reserved ceiling (`reserved_tokens * max_settlement_multiplier`),
-        the billed overage is STILL persisted to lock out further spend before raising `BudgetExceededError`.
+        Atomically settle an active reservation using the AUTHORITATIVE persisted reservation record
+        from disk (never trusting caller-supplied `reservation.reserved_tokens`/`reserved_calls`).
+        If `actual_tokens` exceeds the reserved ceiling, the billed overage is STILL persisted to
+        lock out further spend before raising `BudgetExceededError`.
         """
+        if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int) or actual_tokens < 0:
+            raise ValueError(f"actual_tokens must be a non-negative integer, got {actual_tokens!r}")
         day = reservation.date_cst
-        actual_int = max(0, int(actual_tokens))
-        settlement_ceiling = min(
-            max(
-                int(math.ceil(reservation.reserved_tokens * self.max_settlement_multiplier)),
-                self.failed_call_token_penalty,
-            ),
-            self.max_tokens_per_call * 2,
-        )
+        actual_int = int(actual_tokens)
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
             entry = self._day_entry_unlocked(data, day)
             reservations = dict(entry["reservations"])
             if reservation.reservation_id not in reservations:
                 raise RuntimeError(f"Budget reservation {reservation.reservation_id!r} already settled or unknown")
-            reservations.pop(reservation.reservation_id)
+            persisted = reservations.pop(reservation.reservation_id)
+            auth_calls = self._require_non_neg_int_field("reservation.calls", persisted.get("calls", 0))
+            auth_tokens = self._require_non_neg_int_field("reservation.tokens", persisted.get("tokens", 0))
+            if (
+                reservation.reserved_calls != auth_calls
+                or reservation.reserved_tokens != auth_tokens
+            ):
+                # Re-insert reservation untouched and fail closed on forged BudgetReservation fields
+                raise BudgetExceededError(
+                    f"Forged BudgetReservation mismatch for {reservation.reservation_id!r}: "
+                    f"caller=({reservation.reserved_calls},{reservation.reserved_tokens}) "
+                    f"!= persisted=({auth_calls},{auth_tokens})"
+                )
 
-            res_calls = sum(max(0, int(v.get("calls", 0))) for v in reservations.values() if isinstance(v, dict))
-            res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in reservations.values() if isinstance(v, dict))
+            settlement_ceiling = min(
+                max(
+                    int(math.ceil(auth_tokens * self.max_settlement_multiplier)),
+                    self.failed_call_token_penalty,
+                ),
+                self.max_tokens_per_call * 2,
+            )
+
+            res_calls = sum(int(v.get("calls", 0)) for v in reservations.values() if isinstance(v, dict))
+            res_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values() if isinstance(v, dict))
             updated = BudgetState(
                 date_cst=day,
-                total_calls=entry["total_calls"] + reservation.reserved_calls,
+                total_calls=entry["total_calls"] + auth_calls,
                 total_tokens=entry["total_tokens"] + actual_int,
                 total_usd="unrecorded",
                 unrecorded_retries=entry["unrecorded_retries"] + (1 if is_retry else 0),
@@ -839,7 +874,7 @@ class BudgetLedger:
             if actual_int > settlement_ceiling:
                 raise BudgetExceededError(
                     f"settlement_exceeded_reservation_ceiling: actual_tokens={actual_int} "
-                    f"> ceiling={settlement_ceiling} (reserved={reservation.reserved_tokens}; "
+                    f"> ceiling={settlement_ceiling} (reserved={auth_tokens}; "
                     f"overage persisted to lock out further spend)"
                 )
             return updated
@@ -860,8 +895,8 @@ class BudgetLedger:
             entry = self._day_entry_unlocked(data, day)
             reservations = dict(entry["reservations"])
             reservations.pop(reservation.reservation_id, None)
-            res_calls = sum(max(0, int(v.get("calls", 0))) for v in reservations.values() if isinstance(v, dict))
-            res_tokens = sum(max(0, int(v.get("tokens", 0))) for v in reservations.values() if isinstance(v, dict))
+            res_calls = sum(int(v.get("calls", 0)) for v in reservations.values() if isinstance(v, dict))
+            res_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values() if isinstance(v, dict))
             updated = BudgetState(
                 date_cst=day,
                 total_calls=entry["total_calls"],
@@ -882,14 +917,19 @@ class BudgetLedger:
         is_retry: bool = False,
         date_cst: str | None = None,
     ) -> BudgetState:
+        """Direct billing helper (used by legacy/admin callers; all model calls use reserve_call/settle_reservation)."""
+        if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
+            raise ValueError(f"tokens must be a non-negative integer, got {tokens!r}")
+        if isinstance(calls, bool) or not isinstance(calls, int) or calls < 0:
+            raise ValueError(f"calls must be a non-negative integer, got {calls!r}")
         today = self._today_cst(date_cst)
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
             state = self._state_for_day(data, today)
             updated = BudgetState(
                 date_cst=today,
-                total_calls=state.total_calls + max(0, int(calls)),
-                total_tokens=state.total_tokens + max(0, int(tokens)),
+                total_calls=state.total_calls + calls,
+                total_tokens=state.total_tokens + tokens,
                 total_usd="unrecorded",
                 unrecorded_retries=state.unrecorded_retries + (1 if is_retry else 0),
                 reserved_calls=state.reserved_calls,

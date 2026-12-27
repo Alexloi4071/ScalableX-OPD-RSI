@@ -356,14 +356,16 @@ def compute_deflated_sharpe_ratio(
     )
     require(not isinstance(sr_benchmark, bool) and math.isfinite(sr_benchmark), "sr_benchmark must be finite")
 
+    null_scale = 1.0 / math.sqrt(n_obs - 1)
     if trial_sr_std is not None:
         require(
             not isinstance(trial_sr_std, bool) and math.isfinite(trial_sr_std) and trial_sr_std > 0.0,
             f"trial_sr_std must be finite and > 0, got {trial_sr_std}",
         )
-        scale = float(trial_sr_std)
+        # Irreducible null sampling noise floor prevents adversarial trial_sr_std -> 0 bypass
+        scale = max(float(trial_sr_std), null_scale)
     else:
-        scale = 1.0 / math.sqrt(n_obs - 1)
+        scale = null_scale
 
     if n_trials == 1:
         expected_max_sr = float(sr_benchmark)

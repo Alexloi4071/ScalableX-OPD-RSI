@@ -97,11 +97,14 @@ class Registry:
             "paired_tasks_locked_at": row.get("paired_tasks_locked_at"),
             "paired_tasks_sha256": row.get("paired_tasks_sha256"),
         }
-        # Include append-only multiple-testing trial counter when present (preserving pre-existing row hashes)
+        # Include append-only multiple-testing trial counter and gate_summary when present
+        # (preserves existing historical row hashes such as EXP-20261224-01 that predate these fields)
         if "trials_count" in row:
             core["trials_count"] = int(row.get("trials_count") or 0)
         if "trials_log" in row:
             core["trials_log"] = row.get("trials_log", [])
+        if "gate_summary" in row:
+            core["gate_summary"] = row.get("gate_summary")
         return hashlib.sha256(_canonical_json(core).encode("utf-8")).hexdigest()
 
     def _verify_rows_on_load(self, rows: Sequence[dict[str, Any]]) -> None:
@@ -133,6 +136,12 @@ class Registry:
                         f"(stored={stored_row_hash!r}, recomputed={expected_row_hash!r})"
                     )
             else:
+                verdict = row.get("verdict")
+                if row.get("gate_summary") is not None or (isinstance(verdict, Mapping) and verdict.get("selected") is True):
+                    raise ValueError(
+                        f"Registry tamper detected for {rid!r}: missing row_integrity_sha256 on selected/gated row "
+                        "(legacy downgrade blocked)"
+                    )
                 self.legacy_unverified_ids.add(rid)
 
     def _now_utc(self) -> dt.datetime:

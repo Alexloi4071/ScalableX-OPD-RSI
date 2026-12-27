@@ -586,12 +586,17 @@ def assess_perpetual_tail_risk(
     adl_risk_rating: str | None = None,
     max_mark_last_divergence_pct: float = 0.01,
     block_on_medium_adl: bool = False,
+    require_adl_rating: bool = False,
+    liquidation_price: float | None = None,
+    min_liquidation_distance_pct: float = 0.25,
 ) -> PerpetualTailRiskReport:
     """
     Evaluate perpetual-specific tail risks absent in spot markets:
       1. Mark/Last price divergence exceeding `max_mark_last_divergence_pct` (default 1.0%) — guards against
          wick/depeg traps where Mark-based liquidation/funding diverges sharply from Last trade price.
-      2. Official Binance `GET /fapi/v1/symbolAdlRisk` rating (`high` unconditionally blocks new entries).
+      2. Official Binance `GET /fapi/v1/symbolAdlRisk` rating (`high` unconditionally blocks new entries;
+         when `require_adl_rating=True`, missing rating also fails closed).
+      3. Optional `1x` isolated liquidation distance check (`(mark_price - liquidation_price) / mark_price`).
     """
     sym = str(symbol).upper().strip()
     if not sym:
@@ -623,12 +628,28 @@ def assess_perpetual_tail_risk(
         )
         block = True
 
-    if norm_adl == "high":
+    if norm_adl is None and require_adl_rating:
+        alerts.append("adl_risk_missing_fail_closed")
+        block = True
+    elif norm_adl == "high":
         alerts.append("adl_risk_high")
         block = True
     elif norm_adl == "medium":
         alerts.append("adl_risk_medium")
         if block_on_medium_adl:
+            block = True
+
+    if liquidation_price is not None:
+        liq_px = float(liquidation_price)
+        if not math.isfinite(liq_px) or liq_px < 0.0:
+            raise ValueError(f"liquidation_price must be finite and >= 0, got {liquidation_price!r}")
+        if not math.isfinite(min_liquidation_distance_pct) or min_liquidation_distance_pct <= 0.0 or min_liquidation_distance_pct >= 1.0:
+            raise ValueError(f"min_liquidation_distance_pct must be in (0, 1), got {min_liquidation_distance_pct!r}")
+        liq_dist = (mp - liq_px) / mp
+        if liq_dist < min_liquidation_distance_pct:
+            alerts.append(
+                f"liquidation_distance_too_close:{liq_dist * 100.0:.2f}%<{min_liquidation_distance_pct * 100.0:.2f}%"
+            )
             block = True
 
     return PerpetualTailRiskReport(

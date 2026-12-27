@@ -395,6 +395,54 @@ def _extract_unique_field(rollouts: Sequence[Mapping[str, Any]], key: str) -> st
     return next(iter(vals)) if vals else ""
 
 
+def _compute_bucket_dsr_gate(
+    *,
+    cand_bucket_series: Sequence[float],
+    n_trials: int,
+    min_dsr: float,
+) -> tuple[bool, dict[str, Any]]:
+    """Compute Bailey & López de Prado (2014) DSR on candidate 6h bucket PnL series."""
+    from rsi_core.statistics import compute_deflated_sharpe_ratio
+
+    n_obs = len(cand_bucket_series)
+    if n_obs < 2:
+        return False, {"select": False, "n_obs": n_obs, "n_trials": n_trials, "reason": "insufficient_obs_for_dsr"}
+    mean_x = fmean(cand_bucket_series)
+    diffs = [x - mean_x for x in cand_bucket_series]
+    var = sum(d * d for d in diffs) / (n_obs - 1)
+    if var <= 0.0:
+        passed = mean_x > 0.0
+        return passed, {
+            "select": passed,
+            "n_obs": n_obs,
+            "n_trials": n_trials,
+            "observed_sr": math.inf if passed else 0.0,
+            "dsr": 1.0 if passed else 0.0,
+            "min_dsr": min_dsr,
+        }
+    std = math.sqrt(var)
+    obs_sr = mean_x / std
+    m3 = sum((d / std) ** 3 for d in diffs) / n_obs
+    m4 = max(1.0, sum((d / std) ** 4 for d in diffs) / n_obs)
+    res = compute_deflated_sharpe_ratio(
+        observed_sr=obs_sr,
+        n_obs=n_obs,
+        n_trials=n_trials,
+        skewness=m3,
+        kurtosis=m4,
+    )
+    passed = res.dsr >= min_dsr
+    return passed, {
+        "select": passed,
+        "n_obs": res.n_obs,
+        "n_trials": res.n_trials,
+        "observed_sr": round(res.observed_sr, 6),
+        "expected_max_sr": round(res.expected_max_sr, 6),
+        "dsr": round(res.dsr, 6),
+        "min_dsr": min_dsr,
+    }
+
+
 def judge_paired_rollouts(
     *,
     cand_rollouts: Sequence[Mapping[str, Any]],
@@ -410,6 +458,9 @@ def judge_paired_rollouts(
     min_candidate_bucket_coverage: float = DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE,
     candidate_meta: UpdateCandidate | None = None,
     tolerance_usdt: float = 1e-9,
+    n_trials: int | None = None,
+    min_dsr: float = 0.95,
+    registry_path: str | os.PathLike[str] | None = None,
 ) -> GateEvaluationOutcome:
     """
     Unified paired evaluation gate enforcing ALL locked criteria (S3-1, S3-2 Option i, S3-3):
@@ -587,7 +638,7 @@ def judge_paired_rollouts(
     )
     not_zero_diff = not zero_diff
 
-    gates = {
+    gates: dict[str, bool] = {
         "selector_passed": selector_ok,
         "no_crossed_ends": not crossed_ends,
         "mean_pnl_not_worse": mean_not_worse,
@@ -600,6 +651,23 @@ def judge_paired_rollouts(
     }
 
     reasons: list[str] = []
+    eff_trials = n_trials
+    if eff_trials is None and registry_path is not None:
+        from rsi_core.registry import Registry
+
+        eff_trials = max(1, Registry(registry_path).total_trials())
+    if eff_trials is not None:
+        dsr_ok, dsr_detail = _compute_bucket_dsr_gate(
+            cand_bucket_series=[cand_buckets[t] for t in task_ids],
+            n_trials=int(eff_trials),
+            min_dsr=float(min_dsr),
+        )
+        selector_details["deflated_sharpe"] = {"role": "mandatory_gate", **dsr_detail}
+        gates["deflated_sharpe_passed"] = dsr_ok
+        if not dsr_ok:
+            reasons.append(
+                f"deflated_sharpe_failed (dsr={dsr_detail.get('dsr')} < {min_dsr}, n_trials={eff_trials})"
+            )
     if not candidate_non_empty:
         reasons.append("candidate_rollouts_empty_zero_trades")
     if not candidate_coverage_ok:
