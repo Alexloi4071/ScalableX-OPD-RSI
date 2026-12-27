@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -42,6 +43,7 @@ from rsi_core.diagnosis import (
     canonical,
     detect_secret_categories,
     run_structured_diagnosis,
+    scan_file_for_secrets,
     sha256,
     validate_against_schema,
     validate_min_actionable_confidence,
@@ -465,10 +467,44 @@ def _matches_prefix(rel_path: str, prefix: str) -> bool:
     return norm_p == norm_pref or norm_p.startswith(norm_pref + "/")
 
 
+DEFAULT_MAX_IGNORED_BACKUP_BYTES = 16 * 1024 * 1024  # 16 MiB streaming backup cap
+
+
+def _hash_file_streaming(path: Path, chunk_size: int = 65536) -> tuple[int, str]:
+    h = hashlib.sha256()
+    total = 0
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            h.update(chunk)
+    return total, h.hexdigest()
+
+
+def _has_symlink_component(repo: Path, rel: str) -> tuple[bool, str | None]:
+    """
+    Check whether `repo / rel` or any intermediate directory component beneath `repo` is a symlink.
+    Evaluated BEFORE `.resolve()` so symlinks pointing inside or outside the repo can never bypass checks.
+    """
+    parts = Path(_normalize_rel_path(rel)).parts
+    if not parts:
+        return False, None
+    cur = repo
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if cur.is_symlink():
+            if idx < len(parts) - 1:
+                return True, f"symlink_parent_not_allowed:{rel}"
+            return True, f"symlink_not_allowed:{rel}"
+    return False, None
+
+
 def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str]]:
     """
     Snapshot all git-ignored files in `repo` (excluding `.git/`) as `{rel_path: (size, sha256)}`.
-    Enables S2-3 ignored-file change detection without ever deleting pre-existing ignored files.
+    Enables S2-3 / #28 ignored-file change detection without ever deleting pre-existing ignored files.
     """
     res = subprocess.run(
         ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
@@ -492,8 +528,7 @@ def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str]]:
             snap[rel] = (-1, hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest())
         elif full.is_file():
             try:
-                data = full.read_bytes()
-                snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
+                snap[rel] = _hash_file_streaming(full)
             except OSError:
                 snap[rel] = (-2, "unreadable")
     return snap
@@ -503,14 +538,17 @@ def _capture_ignored_file_backups(
     repo: Path,
     pre_ignored: Mapping[str, tuple[int, str]],
     *,
-    max_file_bytes: int = 1_048_576,
+    max_file_bytes: int = DEFAULT_MAX_IGNORED_BACKUP_BYTES,
+    backup_dir: Path | None = None,
 ) -> dict[str, tuple[str, bytes | str]]:
     """
-    Capture pre-existing ignored files (<= 1 MiB) and symlink targets so tampered entries can be restored.
-    Returns `{rel_path: ("file", raw_bytes) | ("symlink", link_target)}`.
+    Capture pre-existing ignored files (<= `max_file_bytes`) and symlink targets so tampered entries
+    can be restored. When `backup_dir` is provided, streams bytes to an external temporary file to
+    avoid holding large files in RAM.
+    Returns `{rel_path: ("file", raw_bytes) | ("file_path", str(path)) | ("symlink", link_target)}`.
     """
     backups: dict[str, tuple[str, bytes | str]] = {}
-    for rel, (size, _) in pre_ignored.items():
+    for idx, (rel, (size, _)) in enumerate(pre_ignored.items()):
         full = repo / rel
         if size == -1 and full.is_symlink():
             try:
@@ -519,7 +557,12 @@ def _capture_ignored_file_backups(
                 pass
         elif 0 <= size <= max_file_bytes and full.is_file() and not full.is_symlink():
             try:
-                backups[rel] = ("file", full.read_bytes())
+                if backup_dir is not None:
+                    bak_path = backup_dir / f"ignored_{idx}_{hashlib.sha256(rel.encode('utf-8', errors='replace')).hexdigest()[:16]}.bak"
+                    shutil.copyfile(full, bak_path)
+                    backups[rel] = ("file_path", str(bak_path))
+                else:
+                    backups[rel] = ("file", full.read_bytes())
             except OSError:
                 pass
     return backups
@@ -532,22 +575,59 @@ def _restore_tampered_ignored_files(
     backups: Mapping[str, tuple[str, bytes | str]],
 ) -> list[str]:
     """
-    Restore exact pre-run bytes/symlink targets ONLY for pre-existing ignored files whose content was tampered.
+    Restore exact pre-run bytes/symlink targets for tampered pre-existing ignored files AND unlink
+    newly created ignored files/symlinks created during the Codex run (`set(post) - set(pre)`).
     NEVER deletes any pre-existing ignored/untracked file.
-    Returns list of tampered pre-existing ignored files that exceeded backup ceiling (> 1 MiB) and require manual review.
+    Returns list of ignored files that could not be automatically restored or cleaned up and
+    require manual recovery.
     """
     unrestored: list[str] = []
+
+    # 1. Remove newly created ignored files/symlinks created during the Codex run (e.g. agent-written .env)
+    for rel in sorted(set(post_ignored) - set(pre_ignored), reverse=True):
+        if ".." in Path(rel).parts:
+            unrestored.append(rel)
+            continue
+        raw_path = repo / rel
+        # Guard against symlinked parent directories escaping repo
+        parent_parts = Path(rel).parts[:-1]
+        cur = repo
+        parent_escaped = False
+        for part in parent_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                parent_escaped = True
+                break
+        if parent_escaped:
+            unrestored.append(rel)
+            continue
+        try:
+            raw_path.parent.resolve().relative_to(repo)
+        except ValueError:
+            unrestored.append(rel)
+            continue
+        if raw_path.is_symlink() or raw_path.is_file():
+            try:
+                raw_path.unlink()
+            except OSError:
+                unrestored.append(rel)
+
+    # 2. Restore modified or deleted pre-existing ignored files from backups
     for rel, pre_meta in pre_ignored.items():
         if post_ignored.get(rel) == pre_meta:
             continue
         if rel not in backups:
-            logger.critical("Tampered ignored file %s exceeded auto-restore ceiling (>1 MiB); manual restore required", rel)
+            logger.critical(
+                "Tampered ignored file %s exceeded auto-restore ceiling; manual restore required",
+                rel,
+            )
             unrestored.append(rel)
             continue
         raw_path = repo / rel
         try:
             raw_path.parent.resolve().relative_to(repo)
         except ValueError:
+            unrestored.append(rel)
             continue
         kind, payload = backups[rel]
         try:
@@ -556,10 +636,16 @@ def _restore_tampered_ignored_files(
                 if raw_path.exists() or raw_path.is_symlink():
                     raw_path.unlink()
                 os.symlink(payload, raw_path)
+            elif kind == "file_path" and isinstance(payload, str):
+                if raw_path.is_symlink():
+                    raw_path.unlink()
+                shutil.copyfile(Path(payload), raw_path)
             elif kind == "file" and isinstance(payload, bytes):
                 if raw_path.is_symlink():
                     raw_path.unlink()
                 raw_path.write_bytes(payload)
+            else:
+                unrestored.append(rel)
         except OSError:
             unrestored.append(rel)
     return unrestored
@@ -585,12 +671,17 @@ def _locate_git_dir(repo: Path) -> Path:
 
 def _snapshot_git_internals(repo: Path) -> dict[str, tuple[int, str]]:
     """
-    Snapshot security-critical Git metadata (`.git/config` and `.git/hooks/*`) to detect
-    sandboxed hook/config tampering that `git status` and `git ls-files --ignored` ignore.
+    Snapshot security-critical Git metadata (`.git/config`, `.git/info/exclude`,
+    `.git/info/attributes`, and `.git/hooks/*`) to detect sandboxed hook/config tampering
+    that `git status` and `git ls-files --ignored` ignore.
     """
     git_dir = _locate_git_dir(repo)
     snap: dict[str, tuple[int, str]] = {}
-    targets: list[Path] = [git_dir / "config"]
+    targets: list[Path] = [
+        git_dir / "config",
+        git_dir / "info" / "exclude",
+        git_dir / "info" / "attributes",
+    ]
     hooks_dir = git_dir / "hooks"
     if hooks_dir.is_dir():
         targets.extend(sorted(p for p in hooks_dir.rglob("*") if p.is_file() or p.is_symlink()))
@@ -603,8 +694,7 @@ def _snapshot_git_internals(repo: Path) -> dict[str, tuple[int, str]]:
             snap[rel] = (-1, hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest())
         elif path.is_file():
             try:
-                data = path.read_bytes()
-                snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
+                snap[rel] = _hash_file_streaming(path)
             except OSError:
                 snap[rel] = (-2, "unreadable")
     return snap
@@ -614,7 +704,7 @@ def _capture_git_internals_backups(
     repo: Path,
     pre_git_internals: Mapping[str, tuple[int, str]],
 ) -> dict[str, tuple[str, bytes | str, int]]:
-    """Capture pre-run bytes/symlink targets & file mode of `.git/config` and `.git/hooks/*`."""
+    """Capture pre-run bytes/symlink targets & file mode of `.git/config`, `.git/info/*`, and `.git/hooks/*`."""
     git_dir = _locate_git_dir(repo)
     backups: dict[str, tuple[str, bytes | str, int]] = {}
     for rel, (size, _) in pre_git_internals.items():
@@ -638,26 +728,36 @@ def _restore_git_internals(
     pre_git_internals: Mapping[str, tuple[int, str]],
     post_git_internals: Mapping[str, tuple[int, str]],
     backups: Mapping[str, tuple[str, bytes | str, int]],
-) -> None:
-    """Restore modified `.git/config` / `.git/hooks/*` and remove newly injected hook files."""
+) -> list[str]:
+    """
+    Restore modified/deleted `.git/config`, `.git/info/*`, and `.git/hooks/*` entries AND remove
+    ANY newly created monitored Git internal file (including newly created `config`, `info/exclude`,
+    `info/attributes`, or `hooks/*`). Returns list of entries that failed automatic recovery.
+    """
     git_dir = _locate_git_dir(repo)
-    # 1. Remove any newly created files/symlinks under .git/hooks/ not present pre-run
+    unrestored: list[str] = []
+    # 1. Remove ANY newly created monitored Git internal file/symlink not present pre-run
     for rel in sorted(set(post_git_internals) - set(pre_git_internals), reverse=True):
-        if not rel.startswith("hooks/"):
+        if ".." in Path(rel).parts:
+            unrestored.append(f".git/{rel}")
             continue
         target = git_dir / rel
         try:
             target.parent.resolve().relative_to(git_dir)
         except ValueError:
+            unrestored.append(f".git/{rel}")
             continue
         if target.is_file() or target.is_symlink():
             try:
                 target.unlink()
             except OSError:
-                pass
-    # 2. Restore modified or deleted pre-existing .git/config or .git/hooks/* entries
+                unrestored.append(f".git/{rel}")
+    # 2. Restore modified or deleted pre-existing monitored Git internal entries
     for rel, pre_meta in pre_git_internals.items():
-        if post_git_internals.get(rel) == pre_meta or rel not in backups:
+        if post_git_internals.get(rel) == pre_meta:
+            continue
+        if rel not in backups:
+            unrestored.append(f".git/{rel}")
             continue
         target = git_dir / rel
         kind, payload, mode = backups[rel]
@@ -673,8 +773,11 @@ def _restore_git_internals(
                 target.write_bytes(payload)
                 if mode:
                     os.chmod(target, mode)
+            else:
+                unrestored.append(f".git/{rel}")
         except OSError:
-            pass
+            unrestored.append(f".git/{rel}")
+    return unrestored
 
 
 @dataclass(frozen=True)
@@ -688,8 +791,8 @@ class CodexBridgeConfig:
     mcp_disable_args: tuple[str, ...] = ()
     extra_exec_args: tuple[str, ...] = ()
     usd_cost_mode: str = "unrecorded"
-    max_daily_tokens: int = 300_000
-    max_daily_calls: int = 10
+    max_daily_tokens: int = BudgetLedger.HARD_MAX_DAILY_TOKENS
+    max_daily_calls: int = BudgetLedger.HARD_MAX_DAILY_CALLS
     max_schema_retries: int = 1
     min_actionable_confidence: float = MIN_ACTIONABLE_CONFIDENCE_FLOOR
     model: str | None = None
@@ -711,6 +814,26 @@ class CodexBridgeConfig:
             )
         if not self.disable_mcp:
             raise CodexBridgeError("disable_mcp=False is unconditionally forbidden (AGENTS.md §5 MCP ban)")
+        if (
+            isinstance(self.max_daily_tokens, bool)
+            or not isinstance(self.max_daily_tokens, int)
+            or self.max_daily_tokens <= 0
+            or self.max_daily_tokens > BudgetLedger.HARD_MAX_DAILY_TOKENS
+        ):
+            raise CodexBridgeError(
+                f"max_daily_tokens={self.max_daily_tokens!r} must be in 1..{BudgetLedger.HARD_MAX_DAILY_TOKENS} "
+                "(AGENTS.md §5 hard ceiling)"
+            )
+        if (
+            isinstance(self.max_daily_calls, bool)
+            or not isinstance(self.max_daily_calls, int)
+            or self.max_daily_calls <= 0
+            or self.max_daily_calls > BudgetLedger.HARD_MAX_DAILY_CALLS
+        ):
+            raise CodexBridgeError(
+                f"max_daily_calls={self.max_daily_calls!r} must be in 1..{BudgetLedger.HARD_MAX_DAILY_CALLS} "
+                "(AGENTS.md §5 hard ceiling)"
+            )
         try:
             validate_min_actionable_confidence(self.min_actionable_confidence)
         except DiagnosisContractError as exc:
@@ -733,8 +856,8 @@ class CodexBridgeConfig:
             mcp_disable_args=tuple(str(x) for x in (cb.get("mcp_disable_args") or [])),
             extra_exec_args=tuple(str(x) for x in (cb.get("extra_exec_args") or [])),
             usd_cost_mode=str(cb.get("usd_cost_mode", "unrecorded")),
-            max_daily_tokens=int(cb.get("max_daily_tokens", 300_000)),
-            max_daily_calls=int(cb.get("max_daily_calls", 10)),
+            max_daily_tokens=int(cb.get("max_daily_tokens", BudgetLedger.HARD_MAX_DAILY_TOKENS)),
+            max_daily_calls=int(cb.get("max_daily_calls", BudgetLedger.HARD_MAX_DAILY_CALLS)),
             max_schema_retries=int(cb.get("max_schema_retries", 1)),
             min_actionable_confidence=cb.get("min_actionable_confidence", MIN_ACTIONABLE_CONFIDENCE_FLOOR),
             model=model_env,
@@ -1100,11 +1223,15 @@ class CodexAgentBridge:
         pre_head: str,
         orig_branch: str,
         pre_untracked: set[str],
-    ) -> None:
+    ) -> list[str]:
         """
         Revert tracked files to `pre_head` and remove ONLY newly created non-ignored untracked files
-        created by Codex. NEVER touches pre-existing ignored/untracked files or `storage/` (Global Rule 1).
+        and symlinks created by Codex. Inspects raw paths BEFORE `.resolve()` so external symlinks
+        are unlinked cleanly and internal symlinks never unlink their targets.
+        NEVER touches pre-existing ignored/untracked files or `storage/` (Global Rule 1).
+        Returns list of entries that could not be cleaned up.
         """
+        unrestored: list[str] = []
         _run_git(repo, "reset", "--hard", pre_head, check=False)
         post_untracked = {
             _normalize_rel_path(p)
@@ -1112,20 +1239,36 @@ class CodexAgentBridge:
             if p.strip()
         }
         for rel in sorted(post_untracked - pre_untracked, reverse=True):
-            target = (repo / rel).resolve()
-            try:
-                target.relative_to(repo)
-            except ValueError:
+            if ".." in Path(rel).parts:
+                unrestored.append(rel)
                 continue
-            if target.is_file() or target.is_symlink():
+            raw_target = repo / rel
+            # Guard against symlinked parent directories escaping repo
+            parent_escaped = False
+            cur = repo
+            for part in Path(rel).parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    parent_escaped = True
+                    break
+            if parent_escaped:
+                unrestored.append(rel)
+                continue
+            try:
+                raw_target.parent.resolve().relative_to(repo)
+            except ValueError:
+                unrestored.append(rel)
+                continue
+            if raw_target.is_symlink() or raw_target.is_file():
                 try:
-                    target.unlink()
+                    raw_target.unlink()
                 except OSError:
-                    pass
+                    unrestored.append(rel)
         if orig_branch:
             cur = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
             if cur != orig_branch:
                 _run_git(repo, "checkout", orig_branch, check=False)
+        return unrestored
 
     def propose_patch_on_branch(
         self,
@@ -1137,18 +1280,21 @@ class CodexAgentBridge:
         date_cst: str | None = None,
         allow_harness_patch: bool = False,
         allowed_path_prefixes: Sequence[str] | None = None,
+        max_ignored_backup_bytes: int = DEFAULT_MAX_IGNORED_BACKUP_BYTES,
     ) -> ModelReply:
         """
         Write-mode Codex exec strictly enforced on a real isolated Git patch branch:
           1. Validates branch name (never main/master), scans prompt for secrets, verifies real Git repo
-             with clean working tree, and snapshots git-ignored files before running.
+             with clean working tree, and snapshots git-ignored files + Git internals before running.
           2. Creates/switches to target branch BEFORE running Codex (verifies HEAD != main/master).
           3. Atomically reserves budget (S2-4), runs `_invoke_exec` with `--sandbox workspace-write`,
              and settles actual usage or failure penalty cleanly.
-          4. Post-run audit verifies branch isolation, detects ANY git-ignored file modifications,
-             and checks every touched file against POSITIVE path allowlist (`DEFAULT_ALLOWED_PATCH_PREFIXES`
-             by default) + `ALWAYS_FORBIDDEN_PATH_PREFIXES` + `IMMUTABLE_HARNESS_PATH_PREFIXES`.
-             Reverts tracked working tree cleanly on any violation (never touching pre-existing ignored files).
+          4. Post-run audit verifies branch isolation, detects ANY git-ignored file or Git internal
+             modifications/creations, rejects symlinks BEFORE `.resolve()`, checks every touched file
+             against POSITIVE path allowlist (`DEFAULT_ALLOWED_PATCH_PREFIXES` by default) +
+             `ALWAYS_FORBIDDEN_PATH_PREFIXES` + `IMMUTABLE_HARNESS_PATH_PREFIXES`, and runs full-file
+             multi-encoding secret scanning (`scan_file_for_secrets`).
+             Reverts cleanly on any violation and propagates any unrestored files in the exception.
         """
         clean_branch = _validate_patch_branch_name(branch_name)
         repo = Path(repo_dir).resolve()
@@ -1190,157 +1336,210 @@ class CodexAgentBridge:
             for p in _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
             if p.strip()
         }
-        pre_ignored = _snapshot_ignored_files(repo)
-        pre_ignored_backups = _capture_ignored_file_backups(repo, pre_ignored)
-        pre_git_internals = _snapshot_git_internals(repo)
-        pre_git_backups = _capture_git_internals_backups(repo, pre_git_internals)
 
-        def _rollback_all() -> None:
-            post_ign = _snapshot_ignored_files(repo)
-            _restore_tampered_ignored_files(repo, pre_ignored, post_ign, pre_ignored_backups)
-            post_git = _snapshot_git_internals(repo)
-            _restore_git_internals(repo, pre_git_internals, post_git, pre_git_backups)
-            self._revert_patch_worktree(
-                repo=repo,
-                pre_head=pre_head,
-                orig_branch=orig_branch,
-                pre_untracked=pre_untracked,
+        def _unrestored_suffix(unrestored: list[str]) -> str:
+            if not unrestored:
+                return ""
+            return f" | UNRESTORED_FILES_REQUIRE_MANUAL_RECOVERY={unrestored}"
+
+        with tempfile.TemporaryDirectory(prefix="codex_ignored_bak_") as _bak_dir_str:
+            pre_ignored = _snapshot_ignored_files(repo)
+            pre_ignored_backups = _capture_ignored_file_backups(
+                repo,
+                pre_ignored,
+                max_file_bytes=max_ignored_backup_bytes,
+                backup_dir=Path(_bak_dir_str),
             )
+            pre_git_internals = _snapshot_git_internals(repo)
+            pre_git_backups = _capture_git_internals_backups(repo, pre_git_internals)
 
-        # 2. Switch/create isolated patch branch BEFORE launching Codex
-        if orig_branch != clean_branch:
-            sw = _run_git(repo, "checkout", "-B", clean_branch, check=False)
-            if sw.returncode != 0:
-                raise CodexBridgeError(f"Failed to switch to patch branch {clean_branch!r}: {sw.stderr.strip()}")
+            def _rollback_all() -> list[str]:
+                unrestored: list[str] = []
+                post_ign = _snapshot_ignored_files(repo)
+                unrestored.extend(
+                    _restore_tampered_ignored_files(repo, pre_ignored, post_ign, pre_ignored_backups)
+                )
+                post_git = _snapshot_git_internals(repo)
+                unrestored.extend(
+                    _restore_git_internals(repo, pre_git_internals, post_git, pre_git_backups)
+                )
+                unrestored.extend(
+                    self._revert_patch_worktree(
+                        repo=repo,
+                        pre_head=pre_head,
+                        orig_branch=orig_branch,
+                        pre_untracked=pre_untracked,
+                    )
+                )
+                return sorted(set(unrestored))
 
-        actual_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        if actual_branch in PROTECTED_BRANCHES or actual_branch != clean_branch:
-            raise CodexBridgeError(f"Branch isolation check failed: HEAD is on {actual_branch!r}")
+            # 2. Switch/create isolated patch branch BEFORE launching Codex
+            if orig_branch != clean_branch:
+                sw = _run_git(repo, "checkout", "-B", clean_branch, check=False)
+                if sw.returncode != 0:
+                    raise CodexBridgeError(f"Failed to switch to patch branch {clean_branch!r}: {sw.stderr.strip()}")
 
-        # 3. Atomically reserve budget and invoke Codex (settle failure & full rollback if exec crashes)
-        reservation = self.budget.reserve_call(prompt_text=task_prompt, date_cst=date_cst)
-        try:
-            reply = self._invoke_exec(
-                prompt_text=task_prompt,
-                schema_json_text=schema_json_text,
-                sandbox="workspace-write",
-                workdir=repo,
-                strict_diagnostic=False,
-            )
-        except Exception:
+            actual_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            if actual_branch in PROTECTED_BRANCHES or actual_branch != clean_branch:
+                raise CodexBridgeError(f"Branch isolation check failed: HEAD is on {actual_branch!r}")
+
+            # 3. Atomically reserve budget and invoke Codex (settle failure & full rollback if exec crashes)
+            reservation = self.budget.reserve_call(prompt_text=task_prompt, date_cst=date_cst)
             try:
-                self.budget.settle_failed_reservation(reservation)
-            finally:
-                _rollback_all()
-            raise
+                reply = self._invoke_exec(
+                    prompt_text=task_prompt,
+                    schema_json_text=schema_json_text,
+                    sandbox="workspace-write",
+                    workdir=repo,
+                    strict_diagnostic=False,
+                )
+            except Exception as exec_exc:
+                unrestored_on_crash: list[str] = []
+                try:
+                    self.budget.settle_failed_reservation(reservation)
+                finally:
+                    unrestored_on_crash = _rollback_all()
+                if unrestored_on_crash:
+                    raise CodexBridgeError(
+                        f"{exec_exc}{_unrestored_suffix(unrestored_on_crash)}"
+                    ) from exec_exc
+                raise
 
-        # Bill settlement FIRST while capturing any BudgetExceededError so Step 4 audit & rollback ALWAYS run!
-        settlement_exc: Exception | None = None
-        try:
-            self.budget.settle_reservation(
-                reservation,
-                actual_tokens=reply.total_tokens if reply.total_tokens > 0 else self.budget.failed_call_token_penalty,
-            )
-        except Exception as exc:
-            settlement_exc = exc
-
-        # 4. Post-run branch + positive path allowlist (--no-renames) + ignored-file + .git internals + secret audit
-        post_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        diff_tracked = _run_git(repo, "diff", "--no-renames", "--name-only", pre_head, check=False).stdout.splitlines()
-        diff_cached = _run_git(repo, "diff", "--cached", "--no-renames", "--name-only", check=False).stdout.splitlines()
-        untracked = _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
-        touched = sorted({_normalize_rel_path(p) for p in (*diff_tracked, *diff_cached, *untracked) if p.strip()})
-
-        post_ignored = _snapshot_ignored_files(repo)
-        ignored_changed = sorted(
-            {
-                rel
-                for rel in (set(pre_ignored) | set(post_ignored))
-                if pre_ignored.get(rel) != post_ignored.get(rel)
-            }
-        )
-
-        post_git_internals = _snapshot_git_internals(repo)
-        git_internals_changed = sorted(
-            {
-                rel
-                for rel in (set(pre_git_internals) | set(post_git_internals))
-                if pre_git_internals.get(rel) != post_git_internals.get(rel)
-            }
-        )
-
-        violations: list[str] = []
-        if post_branch in PROTECTED_BRANCHES or post_branch != clean_branch:
-            violations.append(f"branch_escaped_to_{post_branch}")
-
-        for rel in ignored_changed:
-            violations.append(f"ignored_file_modified:{rel}")
-
-        for rel in git_internals_changed:
-            violations.append(f"git_internals_modified:{rel}")
-
-        for rel in touched:
-            if ".." in Path(rel).parts:
-                violations.append(f"path_traversal:{rel}")
-                continue
-            if any(_matches_prefix(rel, pref) for pref in ALWAYS_FORBIDDEN_PATH_PREFIXES):
-                violations.append(f"forbidden_immutable_path:{rel}")
-                continue
-            if not allow_harness_patch and any(_matches_prefix(rel, pref) for pref in IMMUTABLE_HARNESS_PATH_PREFIXES):
-                violations.append(f"forbidden_harness_path:{rel}")
-                continue
-            if not any(_matches_prefix(rel, pref) for pref in effective_allowed):
-                violations.append(f"path_not_allowed:{rel}")
-
-        if violations:
-            _rollback_all()
-            raise CodexBridgeError(
-                f"Patch policy violation detected & reverted on branch {clean_branch!r}: {violations}"
-            )
-
-        # Scan BOTH model reply text AND every touched/added file content on disk for leaked secrets
-        reply_secret_cats = detect_secret_categories(reply.text)
-        if reply_secret_cats:
-            logger.warning(
-                "Blocked patch model output on branch %s due to secret categories=%s (raw content omitted)",
-                clean_branch,
-                reply_secret_cats,
-            )
-            _rollback_all()
-            raise DiagnosisContractError(
-                f"Patch model output contains secrets (leak blocked: {','.join(reply_secret_cats)})"
-            )
-
-        for rel in touched:
-            full = (repo / rel).resolve()
+            # Bill settlement FIRST while capturing any BudgetExceededError so Step 4 audit & rollback ALWAYS run!
+            settlement_exc: Exception | None = None
             try:
-                full.relative_to(repo)
-            except ValueError:
-                continue
-            if not full.is_file() or full.is_symlink():
-                continue
-            try:
-                content = full.read_bytes()[: 5 * 1024 * 1024].decode("utf-8", errors="ignore")
-            except OSError:
-                continue
-            file_secret_cats = detect_secret_categories(content)
-            if file_secret_cats:
+                self.budget.settle_reservation(
+                    reservation,
+                    actual_tokens=reply.total_tokens if reply.total_tokens > 0 else self.budget.failed_call_token_penalty,
+                )
+            except Exception as exc:
+                settlement_exc = exc
+
+            # 4. Post-run branch + positive path allowlist (--no-renames) + ignored-file + .git internals + symlink + secret audit
+            post_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            diff_tracked = _run_git(repo, "diff", "--no-renames", "--name-only", pre_head, check=False).stdout.splitlines()
+            diff_cached = _run_git(repo, "diff", "--cached", "--no-renames", "--name-only", check=False).stdout.splitlines()
+            untracked = _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
+            touched = sorted({_normalize_rel_path(p) for p in (*diff_tracked, *diff_cached, *untracked) if p.strip()})
+
+            post_ignored = _snapshot_ignored_files(repo)
+            ignored_changed = sorted(
+                {
+                    rel
+                    for rel in (set(pre_ignored) | set(post_ignored))
+                    if pre_ignored.get(rel) != post_ignored.get(rel)
+                }
+            )
+
+            post_git_internals = _snapshot_git_internals(repo)
+            git_internals_changed = sorted(
+                {
+                    rel
+                    for rel in (set(pre_git_internals) | set(post_git_internals))
+                    if pre_git_internals.get(rel) != post_git_internals.get(rel)
+                }
+            )
+
+            violations: list[str] = []
+            if post_branch in PROTECTED_BRANCHES or post_branch != clean_branch:
+                violations.append(f"branch_escaped_to_{post_branch}")
+
+            for rel in ignored_changed:
+                violations.append(f"ignored_file_modified:{rel}")
+
+            for rel in git_internals_changed:
+                violations.append(f"git_internals_modified:{rel}")
+
+            for rel in touched:
+                if ".." in Path(rel).parts:
+                    violations.append(f"path_traversal:{rel}")
+                    continue
+                is_sym, sym_reason = _has_symlink_component(repo, rel)
+                if is_sym and sym_reason is not None:
+                    violations.append(sym_reason)
+                    continue
+                if any(_matches_prefix(rel, pref) for pref in ALWAYS_FORBIDDEN_PATH_PREFIXES):
+                    violations.append(f"forbidden_immutable_path:{rel}")
+                    continue
+                if not allow_harness_patch and any(_matches_prefix(rel, pref) for pref in IMMUTABLE_HARNESS_PATH_PREFIXES):
+                    violations.append(f"forbidden_harness_path:{rel}")
+                    continue
+                if not any(_matches_prefix(rel, pref) for pref in effective_allowed):
+                    violations.append(f"path_not_allowed:{rel}")
+
+            if violations:
+                unrestored = _rollback_all()
+                raise CodexBridgeError(
+                    f"Patch policy violation detected & reverted on branch {clean_branch!r}: "
+                    f"{violations}{_unrestored_suffix(unrestored)}"
+                )
+
+            # Scan BOTH model reply text AND every touched/added file content on disk for leaked secrets
+            reply_secret_cats = detect_secret_categories(reply.text)
+            if reply_secret_cats:
                 logger.warning(
-                    "Blocked patch file %s on branch %s due to secret categories=%s (raw content omitted)",
-                    rel,
+                    "Blocked patch model output on branch %s due to secret categories=%s (raw content omitted)",
                     clean_branch,
-                    file_secret_cats,
+                    reply_secret_cats,
                 )
-                _rollback_all()
+                unrestored = _rollback_all()
                 raise DiagnosisContractError(
-                    f"Patch file {rel!r} contains secrets (leak blocked: {','.join(file_secret_cats)})"
+                    f"Patch model output contains secrets (leak blocked: {','.join(reply_secret_cats)})"
+                    f"{_unrestored_suffix(unrestored)}"
                 )
 
-        if settlement_exc is not None:
-            _rollback_all()
-            raise settlement_exc
+            for rel in touched:
+                is_sym, sym_reason = _has_symlink_component(repo, rel)
+                if is_sym:
+                    unrestored = _rollback_all()
+                    raise CodexBridgeError(
+                        f"Patch symlink violation detected & reverted on branch {clean_branch!r}: "
+                        f"{sym_reason}{_unrestored_suffix(unrestored)}"
+                    )
+                raw_path = repo / rel
+                if not raw_path.exists():
+                    continue
+                full = raw_path.resolve()
+                try:
+                    full.relative_to(repo)
+                except ValueError:
+                    unrestored = _rollback_all()
+                    raise CodexBridgeError(
+                        f"Patch file escaped repo boundary & reverted on branch {clean_branch!r}: "
+                        f"{rel!r}{_unrestored_suffix(unrestored)}"
+                    ) from None
+                if not full.is_file():
+                    continue
+                try:
+                    file_secret_cats = scan_file_for_secrets(full)
+                except OSError as exc:
+                    unrestored = _rollback_all()
+                    raise CodexBridgeError(
+                        f"Failed to scan patch file {rel!r} for secrets (fail-closed): "
+                        f"{exc}{_unrestored_suffix(unrestored)}"
+                    ) from None
+                if file_secret_cats:
+                    logger.warning(
+                        "Blocked patch file %s on branch %s due to secret categories=%s (raw content omitted)",
+                        rel,
+                        clean_branch,
+                        file_secret_cats,
+                    )
+                    unrestored = _rollback_all()
+                    raise DiagnosisContractError(
+                        f"Patch file {rel!r} contains secrets (leak blocked: {','.join(file_secret_cats)})"
+                        f"{_unrestored_suffix(unrestored)}"
+                    )
 
-        return reply
+            if settlement_exc is not None:
+                unrestored = _rollback_all()
+                if unrestored:
+                    raise CodexBridgeError(
+                        f"{settlement_exc}{_unrestored_suffix(unrestored)}"
+                    ) from settlement_exc
+                raise settlement_exc
+
+            return reply
 
     @staticmethod
     def export_split_request_bundle(

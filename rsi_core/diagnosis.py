@@ -335,20 +335,36 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|bot[_-]?token|password|passwd)["']?\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{20,}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?[A-Za-z0-9+/=_~.-]{16,}["']?"""
         ),
     ),
     (
         "hex_secret_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|hmac[_-]?secret|signing[_-]?key)["']?\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)["']?\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
         ),
     ),
 )
 
 _HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
 _BINANCE_API_CREDENTIAL_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{64}(?![A-Za-z0-9])")
+_BARE_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
+_SAFE_HASH_PREFIX_RE = re.compile(
+    r"""(?i)(?:sha[_-]?256|digest|hash|commit|checksum|seal|fingerprint|etag|git_sha|head_sha|parent_sha|bundle_sha|tree_sha|row_integrity|paired_tasks)["']?\s*[:=]?\s*["']?$"""
+)
 _PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+# Safe placeholder values that should not false-positive on generic `secret=`/`token=`
+_SAFE_ASSIGNMENT_PLACEHOLDERS = frozenset(
+    {
+        "unrecorded",
+        "redacted",
+        "placeholder",
+        "changeme",
+        "your_secret_here",
+        "your_token_here",
+        "example_token_placeholder",
+    }
+)
 
 
 def _shannon_entropy(token: str) -> float:
@@ -363,12 +379,18 @@ def _shannon_entropy(token: str) -> float:
 
 def scan_secret_patterns(text: str) -> list[str]:
     """
-    Scan text for common secret formats and high-entropy credential tokens.
+    Scan text for common secret formats, generic secret=/token= assignments, bare 64-hex secrets,
+    and high-entropy credential tokens.
     Returns ONLY pattern category names (NEVER returns the matched secret text).
     """
     categories: list[str] = []
     for name, pattern in _SECRET_PATTERNS:
-        if pattern.search(text):
+        m = pattern.search(text)
+        if m:
+            if name in ("credential_assignment", "hex_secret_assignment"):
+                matched_val = re.split(r"[:=]", m.group(0), maxsplit=1)[-1].strip().strip("\"'").lower()
+                if matched_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+                    continue
             categories.append(name)
 
     for match in _BINANCE_API_CREDENTIAL_RE.finditer(text):
@@ -382,10 +404,21 @@ def scan_secret_patterns(text: str) -> list[str]:
             categories.append("binance_api_credential")
             break
 
+    # #31: Catch bare 64-char hex secrets when NOT explicitly labeled as a SHA-256 / digest / commit / hash
+    for match in _BARE_HEX64_RE.finditer(text):
+        tok = match.group(0)
+        if _shannon_entropy(tok.lower()) < 3.2:
+            continue
+        prefix_start = max(0, match.start() - 64)
+        prefix = text[prefix_start : match.start()]
+        if _SAFE_HASH_PREFIX_RE.search(prefix):
+            continue
+        categories.append("bare_hex_secret")
+        break
+
     for match in _HIGH_ENTROPY_CANDIDATE_RE.finditer(text):
         tok = match.group(0)
         if _PURE_HEX_RE.match(tok):
-            # Ignore pure hex digests (e.g. SHA-256 hashes)
             continue
         has_upper = any(c.isupper() for c in tok)
         has_lower = any(c.islower() for c in tok)
@@ -423,15 +456,100 @@ def check_forbidden_terms(text: str, forbidden_terms: Sequence[str]) -> list[str
 def detect_secret_categories(text: str, extra_forbidden: Sequence[str] = ()) -> list[str]:
     """
     Unified default-on secret detector combining active env secrets, explicit forbidden terms,
-    and pattern-based secret scanning. Returns ONLY redacted category labels.
+    and pattern-based secret scanning (including NUL-interleaved / UTF-16 decoded text).
+    Returns ONLY redacted category labels.
     """
+    views = [text]
+    if "\x00" in text:
+        views.append(text.replace("\x00", ""))
     categories: list[str] = []
     env_terms = default_secret_forbidden_terms()
-    if env_terms and check_forbidden_terms(text, env_terms):
-        categories.append("env_secret")
-    if extra_forbidden and check_forbidden_terms(text, extra_forbidden):
-        categories.append("forbidden_term")
-    categories.extend(scan_secret_patterns(text))
+    for view in views:
+        if env_terms and check_forbidden_terms(view, env_terms):
+            categories.append("env_secret")
+        if extra_forbidden and check_forbidden_terms(view, extra_forbidden):
+            categories.append("forbidden_term")
+        categories.extend(scan_secret_patterns(view))
+    return list(dict.fromkeys(categories))
+
+
+def scan_secret_bytes(raw: bytes, extra_forbidden: Sequence[str] = ()) -> list[str]:
+    """
+    Scan raw file bytes across UTF-8, UTF-16LE, UTF-16BE, and NUL-stripped ASCII views (#31)
+    so UTF-16 (with or without BOM) can NEVER bypass secret detection.
+    """
+    if not raw:
+        return []
+    categories: list[str] = []
+    decoded_views: list[str] = [raw.decode("utf-8", errors="ignore")]
+    has_bom_le = raw.startswith(b"\xff\xfe")
+    has_bom_be = raw.startswith(b"\xfe\xff")
+    has_nul = b"\x00" in raw
+    if has_bom_le or has_nul:
+        body = raw[2:] if has_bom_le else raw
+        body_even = body[: len(body) - (len(body) % 2)]
+        if body_even:
+            decoded_views.append(body_even.decode("utf-16-le", errors="ignore"))
+    if has_bom_be or has_nul:
+        body = raw[2:] if has_bom_be else raw
+        body_even = body[: len(body) - (len(body) % 2)]
+        if body_even:
+            decoded_views.append(body_even.decode("utf-16-be", errors="ignore"))
+    if has_nul:
+        decoded_views.append(raw.replace(b"\x00", b"").decode("utf-8", errors="ignore"))
+
+    for view in decoded_views:
+        if view:
+            categories.extend(detect_secret_categories(view, extra_forbidden=extra_forbidden))
+    return list(dict.fromkeys(categories))
+
+
+def scan_file_for_secrets(
+    path: Path | str,
+    extra_forbidden: Sequence[str] = (),
+    *,
+    chunk_bytes: int = 1_048_576,
+    overlap_bytes: int = 4096,
+) -> list[str]:
+    """
+    Stream-scan an ENTIRE file for secrets in overlapping chunks (#31 — NO 5 MiB truncation!).
+    Handles UTF-8, UTF-16LE, and UTF-16BE across chunk boundaries by keeping even-aligned overlap.
+    Returns ONLY redacted category labels.
+    """
+    p = Path(path)
+    eff_chunk = max(8192, int(chunk_bytes))
+    eff_chunk -= eff_chunk % 2  # keep even alignment for UTF-16
+    eff_overlap = min(max(512, int(overlap_bytes)), eff_chunk // 2)
+    eff_overlap -= eff_overlap % 2
+
+    categories: list[str] = []
+    bom_prefix = b""
+    tail = b""
+    with open(p, "rb") as fh:
+        first = True
+        while True:
+            chunk = fh.read(eff_chunk)
+            if not chunk:
+                break
+            if first:
+                first = False
+                if chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
+                    bom_prefix = chunk[:2]
+                    chunk = chunk[2:]
+                window = bom_prefix + chunk
+            else:
+                window = bom_prefix + tail + chunk
+            hits = scan_secret_bytes(window, extra_forbidden=extra_forbidden)
+            if hits:
+                categories.extend(hits)
+            # Retain an even-aligned tail for boundary-straddling secrets
+            combined = tail + chunk
+            if len(combined) > eff_overlap:
+                tail = combined[-eff_overlap:]
+            else:
+                tail = combined
+            if len(tail) % 2 == 1:
+                tail = tail[1:]
     return list(dict.fromkeys(categories))
 
 
@@ -564,15 +682,28 @@ class BudgetLedger:
         self.max_settlement_multiplier = float(max_settlement_multiplier)
         self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
 
+    HARD_MAX_DAILY_TOKENS: int = 300_000
+    HARD_MAX_DAILY_CALLS: int = 10
+
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "BudgetLedger":
         raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
         paths = raw.get("paths", {})
         cb = raw.get("codex_bridge", {})
+        raw_tokens = cb.get("max_daily_tokens", cls.HARD_MAX_DAILY_TOKENS)
+        raw_calls = cb.get("max_daily_calls", cls.HARD_MAX_DAILY_CALLS)
+        if isinstance(raw_tokens, bool) or int(raw_tokens) > cls.HARD_MAX_DAILY_TOKENS:
+            raise ValueError(
+                f"codex_bridge.max_daily_tokens ({raw_tokens}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_TOKENS})"
+            )
+        if isinstance(raw_calls, bool) or int(raw_calls) > cls.HARD_MAX_DAILY_CALLS:
+            raise ValueError(
+                f"codex_bridge.max_daily_calls ({raw_calls}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_CALLS})"
+            )
         return cls(
             path=paths.get("budget_summary_file", "storage/budget_summary.json"),
-            max_daily_tokens=int(cb.get("max_daily_tokens", 300_000)),
-            max_daily_calls=int(cb.get("max_daily_calls", 10)),
+            max_daily_tokens=int(raw_tokens),
+            max_daily_calls=int(raw_calls),
             max_tokens_per_call=int(cb.get("max_tokens_per_call", 60_000)),
             max_output_tokens_per_call=int(cb.get("max_output_tokens_per_call", 8_000)),
             max_settlement_multiplier=float(cb.get("max_settlement_multiplier", 2.0)),
@@ -600,19 +731,60 @@ class BudgetLedger:
             raise BudgetExceededError(
                 f"Corrupt non-object budget ledger at {self.path} (got {type(data).__name__}; fail-closed)"
             )
-        days = data.get("days")
-        if not isinstance(days, dict):
-            days = {}
-            legacy_date = data.get("date_cst")
-            if isinstance(legacy_date, str) and legacy_date:
-                days[legacy_date] = {
-                    "total_calls": int(data.get("total_calls", 0)),
-                    "total_tokens": int(data.get("total_tokens", 0)),
-                    "unrecorded_retries": int(data.get("unrecorded_retries", 0)),
+        if "days" in data:
+            days = data["days"]
+            if not isinstance(days, dict):
+                raise BudgetExceededError(
+                    f"Corrupt budget ledger at {self.path}: 'days' must be a JSON object (fail-closed)"
+                )
+            top_date = data.get("date_cst")
+            if top_date is not None:
+                if not isinstance(top_date, str) or not top_date.strip():
+                    raise BudgetExceededError(
+                        f"Corrupt budget ledger at {self.path}: invalid top-level 'date_cst' (fail-closed)"
+                    )
+                top_key = top_date.strip()
+                if top_key not in days or not isinstance(days[top_key], dict):
+                    raise BudgetExceededError(
+                        f"Corrupt budget ledger at {self.path}: top-level date_cst={top_key!r} "
+                        "missing from 'days' map (tamper/reset blocked, fail-closed)"
+                    )
+                top_entry = days[top_key]
+                for counter_key in ("total_calls", "total_tokens", "unrecorded_retries"):
+                    if counter_key in data:
+                        top_val = self._require_non_neg_int_field(counter_key, data[counter_key])
+                        day_val = self._require_present_non_neg_int(top_entry, counter_key, f"days[{top_key}]")
+                        if top_val != day_val:
+                            raise BudgetExceededError(
+                                f"Corrupt budget ledger at {self.path}: top-level {counter_key}={top_val} "
+                                f"!= days[{top_key}].{counter_key}={day_val} (fail-closed)"
+                            )
+            return data
+
+        # Legacy single-day schema permitted ONLY when ALL mandatory fields are present and valid (never silent reset!)
+        legacy_date = data.get("date_cst")
+        if (
+            isinstance(legacy_date, str)
+            and legacy_date.strip()
+            and "total_calls" in data
+            and "total_tokens" in data
+        ):
+            t_calls = self._require_non_neg_int_field("total_calls", data["total_calls"])
+            t_tokens = self._require_non_neg_int_field("total_tokens", data["total_tokens"])
+            t_retries = self._require_non_neg_int_field("unrecorded_retries", data.get("unrecorded_retries", 0))
+            data["days"] = {
+                legacy_date.strip(): {
+                    "total_calls": t_calls,
+                    "total_tokens": t_tokens,
+                    "unrecorded_retries": t_retries,
                     "reservations": {},
                 }
-        data["days"] = days
-        return data
+            }
+            return data
+
+        raise BudgetExceededError(
+            f"Corrupt budget ledger at {self.path}: missing 'days' map and required legacy counters (fail-closed)"
+        )
 
     @staticmethod
     def _require_non_neg_int_field(field_name: str, val: Any) -> int:
@@ -622,42 +794,90 @@ class BudgetLedger:
             )
         return val
 
+    @classmethod
+    def _require_present_non_neg_int(cls, mapping: Mapping[str, Any], field_name: str, context: str) -> int:
+        if field_name not in mapping:
+            raise BudgetExceededError(
+                f"Corrupt budget ledger {context}: missing required field {field_name!r} (fail-closed)"
+            )
+        return cls._require_non_neg_int_field(f"{context}.{field_name}", mapping[field_name])
+
     def _day_entry_unlocked(self, data: dict[str, Any], day: str) -> dict[str, Any]:
-        days_map = data.get("days", {})
+        days_map = data.get("days")
         if not isinstance(days_map, dict):
             raise BudgetExceededError("Corrupt budget ledger: 'days' must be a JSON object (fail-closed)")
-        entry = days_map.get(day)
-        if entry is None:
+        if day not in days_map:
             return {
                 "total_calls": 0,
                 "total_tokens": 0,
                 "unrecorded_retries": 0,
                 "reservations": {},
             }
+        entry = days_map[day]
         if not isinstance(entry, dict):
             raise BudgetExceededError(f"Corrupt budget ledger day entry for {day!r} (fail-closed)")
-        res_map = entry.get("reservations", {})
-        if not isinstance(res_map, dict):
-            raise BudgetExceededError(f"Corrupt budget ledger reservations for {day!r} (fail-closed)")
+        if "reservations" not in entry or not isinstance(entry["reservations"], dict):
+            raise BudgetExceededError(
+                f"Corrupt budget ledger day {day!r}: missing or invalid 'reservations' map (fail-closed)"
+            )
+        res_map = entry["reservations"]
         for res_id, rec in res_map.items():
             if not isinstance(rec, dict):
                 raise BudgetExceededError(f"Corrupt reservation {res_id!r} in budget ledger (fail-closed)")
-            self._require_non_neg_int_field(f"reservations[{res_id}].calls", rec.get("calls", 0))
-            self._require_non_neg_int_field(f"reservations[{res_id}].tokens", rec.get("tokens", 0))
+            r_calls = self._require_present_non_neg_int(rec, "calls", f"reservations[{res_id}]")
+            r_tokens = self._require_present_non_neg_int(rec, "tokens", f"reservations[{res_id}]")
+            r_est_in = self._require_present_non_neg_int(rec, "est_input_tokens", f"reservations[{res_id}]")
+            if r_calls < 1 or r_tokens < 1 or r_est_in < 1:
+                raise BudgetExceededError(
+                    f"Corrupt reservation {res_id!r}: calls/tokens/est_input_tokens must be >= 1 (fail-closed)"
+                )
         return {
-            "total_calls": self._require_non_neg_int_field("total_calls", entry.get("total_calls", 0)),
-            "total_tokens": self._require_non_neg_int_field("total_tokens", entry.get("total_tokens", 0)),
-            "unrecorded_retries": self._require_non_neg_int_field(
-                "unrecorded_retries", entry.get("unrecorded_retries", 0)
-            ),
+            "total_calls": self._require_present_non_neg_int(entry, "total_calls", f"days[{day}]"),
+            "total_tokens": self._require_present_non_neg_int(entry, "total_tokens", f"days[{day}]"),
+            "unrecorded_retries": self._require_present_non_neg_int(entry, "unrecorded_retries", f"days[{day}]"),
             "reservations": dict(res_map),
         }
+
+    def _authenticate_reservation_unlocked(
+        self,
+        reservations: dict[str, Any],
+        reservation: BudgetReservation,
+    ) -> tuple[int, int, int]:
+        """
+        Authenticate a caller-supplied BudgetReservation against the authoritative persisted disk entry.
+        Fails closed on unknown ID or ANY mismatch in calls, tokens, or est_input_tokens (#29).
+        """
+        if not isinstance(reservation, BudgetReservation):
+            raise BudgetExceededError(f"Invalid BudgetReservation type {type(reservation).__name__!r}")
+        if reservation.reservation_id not in reservations:
+            raise BudgetExceededError(
+                f"Unknown or already-settled budget reservation {reservation.reservation_id!r} (fail-closed)"
+            )
+        persisted = reservations[reservation.reservation_id]
+        if not isinstance(persisted, dict):
+            raise BudgetExceededError(f"Corrupt persisted reservation {reservation.reservation_id!r} (fail-closed)")
+        auth_calls = self._require_present_non_neg_int(persisted, "calls", f"reservation[{reservation.reservation_id}]")
+        auth_tokens = self._require_present_non_neg_int(persisted, "tokens", f"reservation[{reservation.reservation_id}]")
+        auth_est_input = self._require_present_non_neg_int(
+            persisted, "est_input_tokens", f"reservation[{reservation.reservation_id}]"
+        )
+        if (
+            reservation.reserved_calls != auth_calls
+            or reservation.reserved_tokens != auth_tokens
+            or reservation.est_input_tokens != auth_est_input
+        ):
+            raise BudgetExceededError(
+                f"Forged BudgetReservation mismatch for {reservation.reservation_id!r}: "
+                f"caller=({reservation.reserved_calls},{reservation.reserved_tokens},{reservation.est_input_tokens}) "
+                f"!= persisted=({auth_calls},{auth_tokens},{auth_est_input})"
+            )
+        return auth_calls, auth_tokens, auth_est_input
 
     def _state_for_day(self, data: dict[str, Any], day: str) -> BudgetState:
         entry = self._day_entry_unlocked(data, day)
         res_map: dict[str, Any] = entry["reservations"]
-        res_calls = sum(int(v.get("calls", 0)) for v in res_map.values() if isinstance(v, dict))
-        res_tokens = sum(int(v.get("tokens", 0)) for v in res_map.values() if isinstance(v, dict))
+        res_calls = sum(int(v["calls"]) for v in res_map.values())
+        res_tokens = sum(int(v["tokens"]) for v in res_map.values())
         return BudgetState(
             date_cst=day,
             total_calls=entry["total_calls"],
@@ -835,21 +1055,8 @@ class BudgetLedger:
             data = self._read_raw_unlocked()
             entry = self._day_entry_unlocked(data, day)
             reservations = dict(entry["reservations"])
-            if reservation.reservation_id not in reservations:
-                raise RuntimeError(f"Budget reservation {reservation.reservation_id!r} already settled or unknown")
-            persisted = reservations.pop(reservation.reservation_id)
-            auth_calls = self._require_non_neg_int_field("reservation.calls", persisted.get("calls", 0))
-            auth_tokens = self._require_non_neg_int_field("reservation.tokens", persisted.get("tokens", 0))
-            if (
-                reservation.reserved_calls != auth_calls
-                or reservation.reserved_tokens != auth_tokens
-            ):
-                # Re-insert reservation untouched and fail closed on forged BudgetReservation fields
-                raise BudgetExceededError(
-                    f"Forged BudgetReservation mismatch for {reservation.reservation_id!r}: "
-                    f"caller=({reservation.reserved_calls},{reservation.reserved_tokens}) "
-                    f"!= persisted=({auth_calls},{auth_tokens})"
-                )
+            auth_calls, auth_tokens, _ = self._authenticate_reservation_unlocked(reservations, reservation)
+            reservations.pop(reservation.reservation_id)
 
             settlement_ceiling = min(
                 max(
@@ -859,8 +1066,8 @@ class BudgetLedger:
                 self.max_tokens_per_call * 2,
             )
 
-            res_calls = sum(int(v.get("calls", 0)) for v in reservations.values() if isinstance(v, dict))
-            res_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values() if isinstance(v, dict))
+            res_calls = sum(int(v["calls"]) for v in reservations.values())
+            res_tokens = sum(int(v["tokens"]) for v in reservations.values())
             updated = BudgetState(
                 date_cst=day,
                 total_calls=entry["total_calls"] + auth_calls,
@@ -881,22 +1088,46 @@ class BudgetLedger:
 
     def settle_failed_reservation(self, reservation: BudgetReservation) -> BudgetState:
         """
-        Atomically settle a failed/timed-out/malformed reserved call ONCE using the failure penalty
-        (releasing unused output-token reservation without double-counting the call).
+        Atomically settle a failed/timed-out/malformed reserved call ONCE using the authoritative
+        persisted `est_input_tokens` and failure penalty (never trusting forged `reservation.est_input_tokens`).
         """
-        penalty_tokens = max(self.failed_call_token_penalty, reservation.est_input_tokens)
-        return self.settle_reservation(reservation, actual_tokens=penalty_tokens, is_retry=True)
-
-    def release_reservation(self, reservation: BudgetReservation) -> BudgetState:
-        """Release an unused reservation without billing (only when aborted before model invocation)."""
         day = reservation.date_cst
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
             entry = self._day_entry_unlocked(data, day)
             reservations = dict(entry["reservations"])
-            reservations.pop(reservation.reservation_id, None)
-            res_calls = sum(int(v.get("calls", 0)) for v in reservations.values() if isinstance(v, dict))
-            res_tokens = sum(int(v.get("tokens", 0)) for v in reservations.values() if isinstance(v, dict))
+            auth_calls, _, auth_est_input = self._authenticate_reservation_unlocked(reservations, reservation)
+            reservations.pop(reservation.reservation_id)
+            penalty_tokens = max(self.failed_call_token_penalty, auth_est_input)
+            res_calls = sum(int(v["calls"]) for v in reservations.values())
+            res_tokens = sum(int(v["tokens"]) for v in reservations.values())
+            updated = BudgetState(
+                date_cst=day,
+                total_calls=entry["total_calls"] + auth_calls,
+                total_tokens=entry["total_tokens"] + penalty_tokens,
+                total_usd="unrecorded",
+                unrecorded_retries=entry["unrecorded_retries"] + 1,
+                reserved_calls=res_calls,
+                reserved_tokens=res_tokens,
+            )
+            self._write_unlocked(data, updated, reservations=reservations)
+            return updated
+
+    def release_reservation(self, reservation: BudgetReservation) -> BudgetState:
+        """
+        Release an unused reservation without billing (only when aborted before model invocation).
+        Authenticates `reservation` against the authoritative persisted disk entry (#29); rejects
+        unknown IDs or forged calls/tokens/est_input_tokens fail-closed.
+        """
+        day = reservation.date_cst
+        with _exclusive_file_lock(self.path):
+            data = self._read_raw_unlocked()
+            entry = self._day_entry_unlocked(data, day)
+            reservations = dict(entry["reservations"])
+            self._authenticate_reservation_unlocked(reservations, reservation)
+            reservations.pop(reservation.reservation_id)
+            res_calls = sum(int(v["calls"]) for v in reservations.values())
+            res_tokens = sum(int(v["tokens"]) for v in reservations.values())
             updated = BudgetState(
                 date_cst=day,
                 total_calls=entry["total_calls"],
