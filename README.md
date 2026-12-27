@@ -1,6 +1,6 @@
 # nautilus-binance-rsi (`Alexloi4071/ScalableX-OPD-RSI`)
 
-基於 **`Nautilus Trader 1.231.0`** 與 **OPD（在線策略蒸餾）× RSI（遞歸自我改進）雙迴圈** 的 Binance USDS-M 永續合約量化交易與自我進化框架。
+基於 **`Nautilus Trader 1.231.0`** 與 **證據門＋記憶演化迴路（Harness & Strategy Evolution × Evidence-Gated Memory Loop）** 的 Binance USDS-M 永續合約量化交易與統計治理框架（純 CPU／零 GPU 權重在線蒸餾）。
 
 > 最高工程規範請見 [GEMINI.md](./GEMINI.md)，專案進度與驗收標準請見 [PROGRESS.md](./PROGRESS.md)，Codex CLI 行為憲法請見 [AGENTS.md](./AGENTS.md)。
 
@@ -10,9 +10,9 @@
 
 | 目錄 | 版控屬性 | 用途 |
 | :--- | :--- | :--- |
-| `rsi_core/` | **進 Git 版控** | OPD × RSI 統計閘門（`statistics`/`selectors`/`judge`/`chain`/`rules`）、輕量文本治理檔案（`registry.json`、`PLAN.md`、`commits.jsonl`、`memory/`、`memos/`、`postmortems/`、`infra_snap/`）與 Codex 無頭橋接層（`diagnosis.py`、`agent_bridge.py`） |
-| `trading/` | **進 Git 版控** | 動態選幣、動態 Funding 追蹤（異動覆蓋＋預設 `8h`）、主網 WS 雙連線分流錄盤（`/public/stream` + `/market/stream`）、Tardis 冷啟動轉換、V1 深掛單策略、做法 A 嚴格回放與 **Immutable Harness 硬風控層（對 Codex 唯讀）** |
-| `ops/` & `jobs/` | **進 Git 版控** | 跨平台進程管家（`supervisor.py`）、30s 看門狗（`watchdog.py`）、Discord 4 頻道控制面（`notifier_discord.py`）、純 Python 排程守護（`scheduler.py`）與 5 項每日任務 |
+| `rsi_core/` | **進 Git 版控** | 統計閘門與多重檢定防護（`statistics` 含 Deflated Sharpe Ratio / `selectors` / `judge` / `chain` / `rules`）、輕量文本治理檔案（`registry.json` 含 `trials_count`、`PLAN.md`、`commits.jsonl`、`memory/`、`memos/`、`postmortems/`、`infra_snap/`）與 Codex 無頭橋接層（`diagnosis.py`、`agent_bridge.py`）；`distill.py` 僅為離線 OpenAI chat JSONL 匯出工具（無實時訓練消費者） |
+| `trading/` | **進 Git 版控** | 動態選幣、動態 Funding 與 ADL/Mark-Last 尾險追蹤（`/fapi/v1/fundingInfo` + `/fapi/v1/symbolAdlRisk`）、主網 WS 雙連線分流錄盤（`/public/stream` + `/market/stream`，`!forceOrder@arr` 嚴格過濾 UM `st=1`）、Tardis 冷啟動轉換、V1 深掛單策略、做法 A 嚴格回放與 **Immutable Harness 硬風控層（對 Codex 唯讀，內建不可逾越美元硬上限）** |
+| `ops/` & `jobs/` | **進 Git 版控** | 跨平台進程管家（`supervisor.py`）、30s 看門狗（`watchdog.py`）、Discord 4 頻道控制面（`notifier_discord.py`）、純 Python 排程守護（`scheduler.py`）與 5 項每日任務（*2026-12-27 起凍結非核心新功能，待 EXP-02 驗證正邊際*） |
 | `storage/` | **進 `.gitignore`** | 重型與本機運行數據：`catalog/` Parquet（Zstd 45 日保留）、`rollouts/` JSON、`state.db`（SQLite WAL）、`budget_summary.json`、`distill.jsonl`、`logs/`、`backups/` |
 
 ---

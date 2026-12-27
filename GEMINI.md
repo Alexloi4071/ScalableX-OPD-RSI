@@ -14,7 +14,7 @@
    * **90 天試用到期退路**：自第 1 天即建立 SQLite＋Parquet＋Git 私有庫一鍵備份腳本，確保 GCP `$300` 試用 90 天到期後可在 10 分鐘內遷移至平價 VPS。
 3. **市場優先順序與第二階段美股／IBKR 擴展邊界**：
    * **第一階段（R9 決策門 — 2026-12-25 正式拍板「選項 A」）**：使用者明確核准採用 **Binance USDS-M `1x` 逐倉永續合約**（`OPTION_A_USDS_M_PERPETUAL_1X_ISOLATED`，已鎖定於 `config/risk_limits.yaml` `product_authorization`）。同時正式留檔確認：**`1x` 逐倉永續不等於現貨**，須承受 1h–8h 動態資金費率、標記價偏差與清算機制風險；唯換取較現貨低 5 倍之 Maker/Taker 費率與真實連環強平盤口。**真錢放行硬閘門**：在完成 R10 運維落地、自錄 14 日主網真實 L2、新實驗（`EXP-02`+）通過盲測與四道加量門檻、並驗證 `$20U` 金絲雀（40 筆／10 日）之前，`live_capital_unlocked` 維持 `false`，嚴禁投入真錢。
-   * **第二階段（美股／期權 IBKR 保留邊界）**：底層選用 `Nautilus Trader` 是為了不把 Binance 結構寫死在策略外殼與治理層中，但**絕不把「深掛單接插針」策略搬去美股**（主流美股做市商極厚，深掛單接到通常只會是財報暴雷等逆向選擇），日後僅複用 **OPD × RSI 治理外殼＋Nautilus 引擎** 搭配中低頻策略。已核對之 IBKR Non-Pro 規則留檔備查：美股 L1 數據 `$4.50/月`＋OPRA 期權 `$1.50/月`（月佣金滿 `$20` 免除）、實時訂閱上限 100 條、歷史回測不走 IBKR（改用 `yfinance` / Finnhub / Databento / Polygon）、Gateway 每日重啟需配合 IBC Docker。
+   * **第二階段（美股／期權 IBKR 保留邊界）**：底層選用 `Nautilus Trader` 是為了不把 Binance 結構寫死在策略外殼與治理層中，但**絕不把「深掛單接插針」策略搬去美股**（主流美股做市商極厚，深掛單接到通常只會是財報暴雷等逆向選擇），日後僅複用 **證據門＋記憶演化治理外殼＋Nautilus 引擎** 搭配中低頻策略。已核對之 IBKR Non-Pro 規則留檔備查：美股 L1 數據 `$4.50/月`＋OPRA 期權 `$1.50/月`（月佣金滿 `$20` 免除）、實時訂閱上限 100 條、歷史回測不走 IBKR（改用 `yfinance` / Finnhub / Databento / Polygon）、Gateway 每日重啟需配合 IBC Docker。
 4. **控制面與自動化偏好**：
    * 採用 **Discord 私人伺服器**（4 頻道分類＋無狀態 Webhook 單向警報＋`discord.py` 互動指令與審批按鈕），不使用 Telegram。
    * **一鍵批准自動重啟**：在 Discord 點擊 `[批准合併並重啟]` 後，系統自動執行 `pytest`（必須 100% 通過）→ 合併 Git 分支 → 透過進程管家 `ops/supervisor.py` 優雅停機並自動重啟交易引擎（Windows 本地與 Linux `systemd` 雙相容）。
@@ -34,7 +34,7 @@
 | **歷史冷啟動與 L2 錄製** | `Tardis.dev`（每月 1 號免費全量樣本）＋ `data.binance.vision` ＋ 自錄主網 WS | 不買付費 Tardis：開發期用 Tardis 免費 `book_snapshot_25` / `liquidations` 校準做法 A；`data.binance.vision` 的 `aggTrades` / `klines` 僅用於宏觀波動與插針分佈統計（**絕不把百分比彙總的 `bookDepth` 當成逐檔 L2**）。部署至非受限環境後第 0 天起自錄 7–14 天連續主網 L2 |
 | **網路與非同步** | 標準 `asyncio`、`aiohttp>=3.10.0`、`websockets>=13.0`、`httpx>=0.27.0` | Windows 不支援 `uvloop`，全專案統一使用標準 `asyncio` 與 `pathlib.Path` |
 | **控制與運維** | `discord.py>=2.4.0`、`pyyaml>=6.0.2`、`pydantic>=2.9.0`、`python-dotenv>=1.0.1`、`psutil>=6.0.0` | `pyproject.toml` 同步納入 `psutil`；內置跨平台純 Python 排程守護（`ops/scheduler.py`），不依賴 Windows 工作排程器或 Linux Cron |
-| **OPD × RSI 大腦** | 純 Python 標準庫（`math`、`statistics`、`random`、`json`、`hashlib`、`itertools`） | 移植 `agent-rsi`＋`llm-honing` 數學核心，零 GPU / PyTorch / SciPy 依賴 |
+| **證據門＋記憶演化大腦（Harness & Strategy Evolution × Evidence-Gated Memory Loop）** | 純 Python 標準庫（`math`、`statistics`、`random`、`json`、`hashlib`、`itertools`） | 移植 `agent-rsi`＋`llm-honing` 統計閘門與純 stdlib Deflated Sharpe Ratio（DSR），**零 GPU / PyTorch / 權重在線蒸餾（OPD）依賴**；`rsi_core/distill.py` 僅作為離線 OpenAI chat JSONL 匯出工具（無實時訓練消費者） |
 | **AI 復盤與日報** | `codex-cli 0.178.0`（參考 `llm-honing/integrations/_shared/exp0/diagnose.py`） | 無頭呼叫採 `codex exec --json --output-schema ...`（只讀診斷/日報用 `--sandbox read-only`，寫分支補丁才用 `--sandbox workspace-write`）；**嚴禁無條件硬寫 `--ignore-user-config` / `--ignore-rules`**（以免抹除本地 `~/.codex/config.toml` 中轉設定），停用 MCP 與 config 隔離策略（如專案專屬純淨 `CODEX_HOME` 或顯式清空 MCP 覆寫）於 `config/settings.yaml` 可配置，待拉回本地 Windows 實測 `codex exec --help` 後鎖定確切參數 |
 | **測試框架** | `pytest>=8.3.0`、`pytest-asyncio>=0.24.0`（`asyncio_mode = "auto"`） | 批准任何 PR 或重啟前必須 100% 通過 |
 
@@ -177,13 +177,15 @@ ScalableX-OPD-RSI/                   # 倉庫根目錄（pyproject.toml name = "
   * **不可打斷本地中轉設定**：嚴禁無條件硬寫 `--ignore-user-config` / `--ignore-rules`（避免抹除 `~/.codex/config.toml` 中轉設定）；停用 MCP（避開 `openai/codex#15451`）與 config 隔離策略（如專案專屬純淨 `CODEX_HOME` 或顯式清空 MCP 覆寫）做成 `config/settings.yaml` 可配置項，並於拉回本地 Windows 實測 `codex exec --help` 後鎖定確切參數。
 * **Discord 4 頻道**：`#日報-daily-report`、`#警報與熔斷-alerts`、`#成交與復盤-rollouts`、`#平台變更-infra-watch`。
 
-### 4.2 不可繞過硬風控參數（`config/risk_limits.yaml`，對 Codex CLI 唯讀）
+### 4.2 不可繞過硬風控參數（`config/risk_limits.yaml`，對 Codex CLI 唯讀；並於程式碼硬編碼上限）
 
+* **2026-12-27 拍板硬編碼上限（防 YAML 竄改）**：以下 Alex 核准之原值上限已同步硬編碼於 `KellyLimits.__post_init__` 與 `CorrelationLimits.__post_init__`（任何 YAML 設定超過硬上限時**直接拒絕啟動**）：`$20U` 金絲雀 / `$80U` 凱利單筆封頂 / `0.25` 凱利分數 / `3` 隻同時持倉 / `$250U` 總名義曝險 / `-$30U` 單日虧損熔斷 / `1R = $0.50U`。
 * **帳戶模式**：初始模擬權益 `$1,000.0 USDT`，強制 `1x` 槓桿 + `ISOLATED`（逐倉）。
-* **金絲雀門檻（前期設計鎖定）**：單筆限 `$20.0 USDT`（`2%`），必須跑滿 **`40` 筆真實成交且橫跨至少 `10` 個不同交易日** 並通過四道門檻，方解鎖凱利加倉。
+* **金絲雀門檻（前期設計鎖定）**：單筆限 `$20.0 USDT`（`2%`），必須跑滿 **`40` 筆真實成交（實盤模式下強制驗證 `execution_mode IN ('live_canary', 'live_production')`，嚴禁以 sandbox 紙單灌水）且橫跨至少 `10` 個不同交易日** 並通過真實簽章之四道門檻，方解鎖凱利加倉。
 * **1/4 凱利與單向棘輪（前期設計鎖定）**：`kelly_fraction: 0.25`，單筆硬封頂 `$80.0 USDT`（`8%`）；僅 `03:00–03:59 (UTC+8)` 允許升倉，盤中只降不升。
 * **防相關性共振鎖**：同時最多持倉 `3` 隻山寨幣；全帳總名義曝險上限 `$250.0 USDT`（`25%`）。
 * **BTC 大盤急跌熔斷**：`BTCUSDT` 5 分鐘跌幅 $> 2.0\%$ 或 15 分鐘跌幅 $> 3.5\%$ → 立即撤銷所有未成交深掛買單並冷卻 `30` 分鐘。
+* **永續尾險與強平流隔離**：`!forceOrder@arr` 嚴格過濾僅收 USDS-M（`st == 1` 且排除 Coin-M `_` 合約）；`funding_tracker.py` 支援官方公開 `GET /fapi/v1/symbolAdlRisk` 與 Mark/Last 價差監控（ADL=`high` 或價差超 `1%` 阻擋新倉）。
 * **復盤紅線與雙尺度映射（防時間桶截斷，Locked Spec）**：
   * **單筆快圈復盤尺度**：預設硬止損 `2.5%` → `loss_unit_r_usdt = 0.50`（`1R = $0.50 USDT`）；`bad_rollout_threshold_r = 1.0`（單筆淨虧損 `> $0.50 USDT` 即進 Bad 桶強制當日復盤）；單筆診斷映射尺度 `judge_single_scale_usdt = 1.00`（`2.0 × 1R`，刻意異於 `agent-rsi` demo 原版之 `4 × LOSS_UNIT`）。
   * **時間桶配對尺度（進 `PairedIntervalSelector`）**：獨立拆分為 **`judge_bucket_scale_usdt = 3.00`**（對應 `max_concurrent_positions=3 × 2R`，防止全組合 6h 時間桶加總多筆交易後因超出 `±$1.00` 被截斷至 `0.0` / `1.0` 導致尾端大虧失明），並保留於 `rsi_core/PLAN.md` 評分前依樣本分佈鎖死調整之介面。

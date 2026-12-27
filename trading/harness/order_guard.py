@@ -166,6 +166,24 @@ class BinanceFuturesModeVerifier:
             margin_norm = "CROSSED"
         return ExchangeAccountMode(symbol=sym, leverage=lev, margin_type=margin_norm)
 
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        base_url: str = "https://fapi.binance.com",
+        timeout_sec: float = 5.0,
+    ) -> "BinanceFuturesModeVerifier":
+        """Production factory building a live Binance USDS-M read-only mode verifier from environment keys."""
+        import os
+
+        api_key = os.environ.get("BINANCE_API_KEY", "").strip()
+        api_secret = os.environ.get("BINANCE_API_SECRET", "").strip()
+        if not api_key or not api_secret:
+            raise ValueError(
+                "BinanceFuturesModeVerifier.from_env requires BINANCE_API_KEY and BINANCE_API_SECRET"
+            )
+        return cls(api_key=api_key, api_secret=api_secret, base_url=base_url, timeout_sec=timeout_sec)
+
 
 BENCHMARK_ONLY_SYMBOLS = frozenset({"BTCUSDT"})
 
@@ -392,7 +410,12 @@ class OrderGuard:
         c_limits = CorrelationLimits.from_yaml(risk_limits_path)
         o_limits = OrderGuardLimits.from_yaml(risk_limits_path)
         return cls(
-            kelly_guard=KellyGuard(k_limits, db_path=db_path, registry_path=registry_path),
+            kelly_guard=KellyGuard(
+                k_limits,
+                db_path=db_path,
+                registry_path=registry_path,
+                require_live_execution_mode=execution_mode.is_live,
+            ),
             correlation_guard=CorrelationGuard(
                 c_limits,
                 db_path=db_path,
@@ -662,6 +685,12 @@ class OrderGuard:
             self.release_reservation(approval_token, reason="exchange_verifier_error", now_utc=now_utc)
             return False, f"exchange_mode_verification_failed: {type(exc).__name__}: {exc}"
 
+        if str(verified.symbol).upper().strip() != intent.symbol.upper().strip():
+            self.release_reservation(approval_token, reason="exchange_symbol_mismatch", now_utc=now_utc)
+            return (
+                False,
+                f"exchange_symbol_mismatch (verified={verified.symbol!r}, expected={intent.symbol!r})",
+            )
         if int(verified.leverage) != self.limits.required_leverage or int(verified.leverage) != int(intent.leverage):
             self.release_reservation(approval_token, reason="exchange_leverage_mismatch", now_utc=now_utc)
             return (

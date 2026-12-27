@@ -330,6 +330,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("discord_webhook", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]{20,}")),
     ("discord_bot_token", re.compile(r"\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b")),
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{24,}")),
     (
         "credential_assignment",
@@ -337,9 +338,16 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"""(?i)\b(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|bot[_-]?token|password|passwd)\s*[:=]\s*["']?[A-Za-z0-9+/=_-]{20,}["']?"""
         ),
     ),
+    (
+        "hex_secret_assignment",
+        re.compile(
+            r"""(?i)\b(?:api[_-]?key|api[_-]?secret|secret[_-]?key|access[_-]?token|private[_-]?key|hmac[_-]?secret|signing[_-]?key)\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
+        ),
+    ),
 )
 
 _HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
+_BINANCE_API_CREDENTIAL_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{64}(?![A-Za-z0-9])")
 _PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
@@ -362,6 +370,17 @@ def scan_secret_patterns(text: str) -> list[str]:
     for name, pattern in _SECRET_PATTERNS:
         if pattern.search(text):
             categories.append(name)
+
+    for match in _BINANCE_API_CREDENTIAL_RE.finditer(text):
+        tok = match.group(0)
+        if _PURE_HEX_RE.match(tok):
+            continue
+        has_upper = any(c.isupper() for c in tok)
+        has_lower = any(c.islower() for c in tok)
+        has_digit = any(c.isdigit() for c in tok)
+        if has_upper and has_lower and has_digit and _shannon_entropy(tok) >= 4.2:
+            categories.append("binance_api_credential")
+            break
 
     for match in _HIGH_ENTROPY_CANDIDATE_RE.finditer(text):
         tok = match.group(0)
@@ -520,6 +539,7 @@ class BudgetLedger:
         max_tokens_per_call: int = 60_000,
         max_output_tokens_per_call: int = 8_000,
         failed_call_token_penalty: int = 2_000,
+        max_settlement_multiplier: float = 2.0,
         clock_fn: Callable[[], str] | None = None,
     ) -> None:
         if (
@@ -533,12 +553,15 @@ class BudgetLedger:
             raise ValueError(
                 f"max_output_tokens_per_call ({max_output_tokens_per_call}) must be < max_tokens_per_call ({max_tokens_per_call})"
             )
+        if not math.isfinite(float(max_settlement_multiplier)) or float(max_settlement_multiplier) < 1.0:
+            raise ValueError(f"max_settlement_multiplier must be finite and >= 1.0, got {max_settlement_multiplier!r}")
         self.path = Path(path)
         self.max_daily_tokens = int(max_daily_tokens)
         self.max_daily_calls = int(max_daily_calls)
         self.max_tokens_per_call = int(max_tokens_per_call)
         self.max_output_tokens_per_call = int(max_output_tokens_per_call)
         self.failed_call_token_penalty = max(1, int(failed_call_token_penalty))
+        self.max_settlement_multiplier = float(max_settlement_multiplier)
         self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
 
     @classmethod
@@ -552,6 +575,7 @@ class BudgetLedger:
             max_daily_calls=int(cb.get("max_daily_calls", 10)),
             max_tokens_per_call=int(cb.get("max_tokens_per_call", 60_000)),
             max_output_tokens_per_call=int(cb.get("max_output_tokens_per_call", 8_000)),
+            max_settlement_multiplier=float(cb.get("max_settlement_multiplier", 2.0)),
         )
 
     def _today_cst(self, _ignored_caller_date_cst: str | None = None) -> str:
@@ -563,10 +587,19 @@ class BudgetLedger:
             return {"days": {}}
         raw = self.path.read_text(encoding="utf-8").strip()
         if not raw:
-            return {"days": {}}
-        data = json.loads(raw)
+            raise BudgetExceededError(
+                f"Corrupt empty budget ledger at {self.path} (fail-closed; manual recovery required)"
+            )
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BudgetExceededError(
+                f"Corrupt JSON budget ledger at {self.path}: {exc.msg} (fail-closed)"
+            ) from None
         if not isinstance(data, dict):
-            return {"days": {}}
+            raise BudgetExceededError(
+                f"Corrupt non-object budget ledger at {self.path} (got {type(data).__name__}; fail-closed)"
+            )
         days = data.get("days")
         if not isinstance(days, dict):
             days = {}
@@ -771,8 +804,18 @@ class BudgetLedger:
         """
         Atomically settle an active reservation with actual token consumption and release
         any unused reserved headroom. Raises RuntimeError if settled twice.
+        If `actual_tokens` grossly exceeds the reserved ceiling (`reserved_tokens * max_settlement_multiplier`),
+        the billed overage is STILL persisted to lock out further spend before raising `BudgetExceededError`.
         """
         day = reservation.date_cst
+        actual_int = max(0, int(actual_tokens))
+        settlement_ceiling = min(
+            max(
+                int(math.ceil(reservation.reserved_tokens * self.max_settlement_multiplier)),
+                self.failed_call_token_penalty,
+            ),
+            self.max_tokens_per_call * 2,
+        )
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
             entry = self._day_entry_unlocked(data, day)
@@ -786,13 +829,19 @@ class BudgetLedger:
             updated = BudgetState(
                 date_cst=day,
                 total_calls=entry["total_calls"] + reservation.reserved_calls,
-                total_tokens=entry["total_tokens"] + max(0, int(actual_tokens)),
+                total_tokens=entry["total_tokens"] + actual_int,
                 total_usd="unrecorded",
                 unrecorded_retries=entry["unrecorded_retries"] + (1 if is_retry else 0),
                 reserved_calls=res_calls,
                 reserved_tokens=res_tokens,
             )
             self._write_unlocked(data, updated, reservations=reservations)
+            if actual_int > settlement_ceiling:
+                raise BudgetExceededError(
+                    f"settlement_exceeded_reservation_ceiling: actual_tokens={actual_int} "
+                    f"> ceiling={settlement_ceiling} (reserved={reservation.reserved_tokens}; "
+                    f"overage persisted to lock out further spend)"
+                )
             return updated
 
     def settle_failed_reservation(self, reservation: BudgetReservation) -> BudgetState:

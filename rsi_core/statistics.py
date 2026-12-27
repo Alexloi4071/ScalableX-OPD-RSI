@@ -238,3 +238,153 @@ def gate_metrics(evaluation: EvaluationResult) -> dict[str, float]:
         "gate_difference_low": difference.low,
         "gate_difference_high": difference.high,
     }
+
+
+_EULER_MASCHERONI = 0.5772156649015329
+
+
+def _norm_cdf(z: float) -> float:
+    """Standard normal cumulative distribution function using pure stdlib math.erf."""
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+
+def _norm_ppf(p: float) -> float:
+    """
+    Inverse standard normal CDF (Acklam rational approximation, |err| < 1.15e-9, pure stdlib).
+    """
+    require(0.0 < p < 1.0, f"p must be strictly in (0, 1), got {p}")
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    if p < p_low:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+            (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        )
+    if p <= p_high:
+        q = p - 0.5
+        r = q * q
+        return (
+            (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+            * q
+            / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+        )
+    q = math.sqrt(-2.0 * math.log(1.0 - p))
+    return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / (
+        (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+    )
+
+
+@dataclass(frozen=True)
+class DeflatedSharpeResult:
+    """
+    Bailey & López de Prado (2014) Deflated Sharpe Ratio result accounting for multiple testing
+    (`n_trials`) and non-normal return moments (`skewness`, `kurtosis`).
+    """
+
+    observed_sr: float
+    n_obs: int
+    n_trials: int
+    expected_max_sr: float
+    sr_std: float
+    z_score: float
+    dsr: float
+    passed_95: bool
+
+
+def compute_deflated_sharpe_ratio(
+    *,
+    observed_sr: float,
+    n_obs: int,
+    n_trials: int,
+    skewness: float = 0.0,
+    kurtosis: float = 3.0,
+    sr_benchmark: float = 0.0,
+    trial_sr_std: float | None = None,
+) -> DeflatedSharpeResult:
+    """
+    Compute the Bailey & López de Prado (2014) Deflated Sharpe Ratio (DSR) in pure stdlib Python.
+
+    Args:
+        observed_sr: Non-annualized per-period Sharpe Ratio estimate (e.g. per-6h-bucket SR).
+        n_obs: Number of return observations (must be >= 2).
+        n_trials: Total cumulative trials searched across strategy iterations (must be >= 1).
+        skewness: Sample skewness of returns (0.0 for normal).
+        kurtosis: Sample Pearson kurtosis of returns (3.0 for normal; must be >= 1.0).
+        sr_benchmark: Baseline Sharpe Ratio floor (default 0.0).
+        trial_sr_std: Optional cross-trial standard deviation of Sharpe Ratios. When omitted, uses the
+            null-hypothesis sampling std `1 / sqrt(n_obs - 1)`.
+    """
+    require(not isinstance(observed_sr, bool) and math.isfinite(observed_sr), "observed_sr must be finite")
+    require(not isinstance(n_obs, bool) and isinstance(n_obs, int) and n_obs >= 2, f"n_obs must be int >= 2, got {n_obs}")
+    require(
+        not isinstance(n_trials, bool) and isinstance(n_trials, int) and n_trials >= 1,
+        f"n_trials must be int >= 1, got {n_trials}",
+    )
+    require(not isinstance(skewness, bool) and math.isfinite(skewness), "skewness must be finite")
+    require(
+        not isinstance(kurtosis, bool) and math.isfinite(kurtosis) and kurtosis >= 1.0,
+        f"kurtosis must be finite Pearson kurtosis >= 1.0, got {kurtosis}",
+    )
+    require(not isinstance(sr_benchmark, bool) and math.isfinite(sr_benchmark), "sr_benchmark must be finite")
+
+    if trial_sr_std is not None:
+        require(
+            not isinstance(trial_sr_std, bool) and math.isfinite(trial_sr_std) and trial_sr_std > 0.0,
+            f"trial_sr_std must be finite and > 0, got {trial_sr_std}",
+        )
+        scale = float(trial_sr_std)
+    else:
+        scale = 1.0 / math.sqrt(n_obs - 1)
+
+    if n_trials == 1:
+        expected_max_sr = float(sr_benchmark)
+    else:
+        z1 = _norm_ppf(1.0 - (1.0 / n_trials))
+        z2 = _norm_ppf(1.0 - (1.0 / (n_trials * math.e)))
+        expected_max_sr = float(sr_benchmark) + scale * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2)
+
+    var_num = 1.0 - float(skewness) * float(observed_sr) + ((float(kurtosis) - 1.0) / 4.0) * (float(observed_sr) ** 2)
+    require(var_num > 0.0, f"Invalid return moments yielding non-positive SR variance numerator: {var_num}")
+    sr_std = math.sqrt(var_num / (n_obs - 1))
+    z_score = (float(observed_sr) - expected_max_sr) / sr_std
+    dsr = _norm_cdf(z_score)
+    return DeflatedSharpeResult(
+        observed_sr=float(observed_sr),
+        n_obs=n_obs,
+        n_trials=n_trials,
+        expected_max_sr=expected_max_sr,
+        sr_std=sr_std,
+        z_score=z_score,
+        dsr=dsr,
+        passed_95=dsr >= 0.95,
+    )
+

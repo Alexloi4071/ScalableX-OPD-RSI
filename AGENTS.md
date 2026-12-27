@@ -32,9 +32,9 @@
 每筆進入 Bad 桶的 Rollout 必須當日產出復盤至 `rsi_core/postmortems/YYYY-MM-DD_{task}.md`，且**只能單選一個歸因層級**：
 
 1. **`algorithm`**（參數、標的篩選、倉位或進出場邏輯問題）：
-   * 走慢圈：先寫 `rsi_core/PLAN.md`（鎖死 70% 探索 / 30% 盲測與 6h 時間桶配對清單）並於 `rsi_core/registry.json` 事前登記，經做法 A 離線重播與四道加量門檻檢定通過後始可發布。
+   * 走慢圈：先寫 `rsi_core/PLAN.md`（鎖死 70% 探索 / 30% 盲測與 6h 時間桶配對清單）並於 `rsi_core/registry.json` 事前登記；每次參數/假設嘗試須呼叫 `Registry.record_trial()` 累計全域 `trials_count` 供 Deflated Sharpe Ratio（DSR）扣減多重檢定膨脹，經做法 A 離線重播與四道加量門檻檢定通過後始可發布。
 2. **`model`**（判斷或操作習慣失誤）：
-   * 寫入一條記憶規則至 `rsi_core/memory/{name}.md`（必含 YAML frontmatter、`Why`、`How to apply`）並同步更新 `rsi_core/memory/INDEX.md`，再由 `rsi_core/distill.py` 匯出至 `storage/distill.jsonl`。
+   * 寫入一條記憶規則至 `rsi_core/memory/{name}.md`（必含 YAML frontmatter、`Why`、`How to apply`）並同步更新 `rsi_core/memory/INDEX.md`（`rsi_core/distill.py` 僅為離線 OpenAI chat JSONL 資料匯出工具，本系統不執行 GPU 權重 OPD 訓練）。
 3. **`harness`**（缺少硬風控守衛、對帳或排程檢查）：
    * 依第 2 節開分支寫測試送 Discord 人工審批，絕不直接動 `main`。
 4. **`uncertain`**（證據不足、無法單一歸因）：
@@ -45,10 +45,11 @@
 ## 4. 反過擬合與禁止偷改門檻紅線
 
 * **實驗開始後門檻只能收緊，嚴禁事後放寬。**
-* **失敗實驗永久保留於 `rsi_core/registry.json`**，嚴禁刪除或覆蓋失敗紀錄。
+* **失敗實驗與多重檢定次數永久保留於 `rsi_core/registry.json`**（含 append-only `trials_count`），嚴禁刪除、歸零或覆蓋失敗紀錄。
 * **防跨版本污染**：任何批次回測或統計評分必須通過 `rsi_core/rules.py` 的 `batch_from_one_release` 校驗（同一 `strategy_version`、`harness_hash`、`memory_hash`）。
 * **做法 A 撮合鐵律**：嚴禁將 `prob_fill_on_limit` 改回非 0、嚴禁移除 250ms 延遲、嚴禁取消 `0.07%` 止損懲罰滑點或動態 Funding 補扣。
 * **時間桶雙尺度鐵律**：單筆復盤紅線 `1R = $0.50U`（單筆尺度 `$1.00U`）；進入 `PairedIntervalSelector` 的 6h 全組合時間桶使用獨立尺度 `judge_bucket_scale_usdt = 3.00`，防止尾端截斷失明。
+* **硬上限不可逾越**：Alex 拍板之風控上限（`$20U` 金絲雀 / `$80U` 凱利封頂 / `0.25` 凱利分數 / 最多 `3` 幣 / `$250U` 總曝險 / `-$30U` 日虧熔斷）已硬編碼於 `KellyLimits` / `CorrelationLimits`，嚴禁透過修改 YAML 突破。
 
 ---
 

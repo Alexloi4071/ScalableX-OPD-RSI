@@ -516,3 +516,128 @@ class FundingTracker:
         finally:
             if own_session:
                 await session.close()
+
+
+ALLOWED_ADL_RISK_RATINGS = frozenset({"low", "medium", "high"})
+
+
+@dataclass(frozen=True)
+class PerpetualTailRiskReport:
+    """Perpetual contract tail-risk assessment combining Mark/Last divergence and Binance ADL risk rating."""
+
+    symbol: str
+    mark_price: float
+    last_price: float
+    mark_last_divergence_pct: float
+    adl_risk_rating: str | None
+    block_new_entry: bool
+    alerts: tuple[str, ...]
+
+
+def parse_symbol_adl_risk(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """
+    Parse Binance USDS-M public `GET /fapi/v1/symbolAdlRisk` response into `{SYMBOL: 'low'|'medium'|'high'}`.
+    Official endpoint updates every ~30 minutes; invalid ratings fail closed with ValueError.
+    """
+    result: dict[str, str] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise ValueError(f"Expected mapping item in /fapi/v1/symbolAdlRisk response, got {type(row).__name__}")
+        sym = str(row.get("symbol", "")).upper().strip()
+        if not sym:
+            continue
+        raw_rating = row.get("adlRisk", row.get("adl_risk", row.get("riskLevel", "")))
+        rating = str(raw_rating).strip().lower()
+        if rating not in ALLOWED_ADL_RISK_RATINGS:
+            raise ValueError(
+                f"Unexpected adlRisk rating {raw_rating!r} for {sym} (allowed={sorted(ALLOWED_ADL_RISK_RATINGS)})"
+            )
+        result[sym] = rating
+    return result
+
+
+async def fetch_symbol_adl_risk(
+    rest_base_url: str = "https://fapi.binance.com",
+    proxy_url: str | None = None,
+    session: aiohttp.ClientSession | None = None,
+) -> dict[str, str]:
+    """Fetch public Binance USDS-M `GET /fapi/v1/symbolAdlRisk` ratings."""
+    own_session = session is None
+    if own_session:
+        session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15))
+    assert session is not None
+    try:
+        async with session.get(f"{rest_base_url}/fapi/v1/symbolAdlRisk", proxy=proxy_url) as resp:
+            resp.raise_for_status()
+            rows = await resp.json()
+        if not isinstance(rows, list):
+            raise ValueError(f"Expected list from /fapi/v1/symbolAdlRisk, got {type(rows).__name__}")
+        return parse_symbol_adl_risk(rows)
+    finally:
+        if own_session:
+            await session.close()
+
+
+def assess_perpetual_tail_risk(
+    *,
+    symbol: str,
+    mark_price: float,
+    last_price: float,
+    adl_risk_rating: str | None = None,
+    max_mark_last_divergence_pct: float = 0.01,
+    block_on_medium_adl: bool = False,
+) -> PerpetualTailRiskReport:
+    """
+    Evaluate perpetual-specific tail risks absent in spot markets:
+      1. Mark/Last price divergence exceeding `max_mark_last_divergence_pct` (default 1.0%) — guards against
+         wick/depeg traps where Mark-based liquidation/funding diverges sharply from Last trade price.
+      2. Official Binance `GET /fapi/v1/symbolAdlRisk` rating (`high` unconditionally blocks new entries).
+    """
+    sym = str(symbol).upper().strip()
+    if not sym:
+        raise ValueError("symbol must be non-empty")
+    mp = float(mark_price)
+    lp = float(last_price)
+    if not math.isfinite(mp) or mp <= 0.0:
+        raise ValueError(f"mark_price must be finite and positive, got {mark_price!r}")
+    if not math.isfinite(lp) or lp <= 0.0:
+        raise ValueError(f"last_price must be finite and positive, got {last_price!r}")
+    if not math.isfinite(max_mark_last_divergence_pct) or max_mark_last_divergence_pct <= 0.0:
+        raise ValueError(f"max_mark_last_divergence_pct must be > 0, got {max_mark_last_divergence_pct!r}")
+
+    norm_adl: str | None = None
+    if adl_risk_rating is not None and str(adl_risk_rating).strip() != "":
+        norm_adl = str(adl_risk_rating).strip().lower()
+        if norm_adl not in ALLOWED_ADL_RISK_RATINGS:
+            raise ValueError(
+                f"Invalid adl_risk_rating={adl_risk_rating!r}; allowed={sorted(ALLOWED_ADL_RISK_RATINGS)}"
+            )
+
+    divergence_pct = abs(lp - mp) / mp
+    alerts: list[str] = []
+    block = False
+
+    if divergence_pct > max_mark_last_divergence_pct:
+        alerts.append(
+            f"mark_last_divergence_exceeded:{divergence_pct * 100.0:.3f}%>{max_mark_last_divergence_pct * 100.0:.3f}%"
+        )
+        block = True
+
+    if norm_adl == "high":
+        alerts.append("adl_risk_high")
+        block = True
+    elif norm_adl == "medium":
+        alerts.append("adl_risk_medium")
+        if block_on_medium_adl:
+            block = True
+
+    return PerpetualTailRiskReport(
+        symbol=sym,
+        mark_price=mp,
+        last_price=lp,
+        mark_last_divergence_pct=divergence_pct,
+        adl_risk_rating=norm_adl,
+        block_new_entry=block,
+        alerts=tuple(alerts),
+    )
+

@@ -99,7 +99,8 @@ CREATE TABLE IF NOT EXISTS rollouts (
     strategy_version TEXT NOT NULL,
     harness_hash TEXT NOT NULL,
     memory_hash TEXT NOT NULL,
-    risk_limits_hash TEXT NOT NULL DEFAULT ''
+    risk_limits_hash TEXT NOT NULL DEFAULT '',
+    execution_mode TEXT NOT NULL DEFAULT 'sandbox'
 );
 """
 
@@ -129,6 +130,10 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
         (
             "bucket_attribution_rule",
             "ALTER TABLE rollouts ADD COLUMN bucket_attribution_rule TEXT NOT NULL DEFAULT 'exit_ts_utc'",
+        ),
+        (
+            "execution_mode",
+            "ALTER TABLE rollouts ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sandbox'",
         ),
     ]
     for col, ddl in migrations:
@@ -196,6 +201,7 @@ class RolloutRecord:
     side: str = "BUY"
     funding_source: str = ""
     bucket_attribution_rule: str = BUCKET_ATTRIBUTION_RULE
+    execution_mode: str = "sandbox"
     funding_events: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -245,6 +251,7 @@ class RolloutLogger:
         harness_hash: str,
         memory_hash: str,
         risk_limits_hash: str | None = None,
+        execution_mode: str = "sandbox",
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
@@ -387,6 +394,7 @@ class RolloutLogger:
             side=side_norm,
             funding_source=funding_source,
             bucket_attribution_rule=BUCKET_ATTRIBUTION_RULE,
+            execution_mode=str(execution_mode or "sandbox").strip().lower(),
             funding_events=funding_events,
             metadata=meta_out,
         )
@@ -414,8 +422,8 @@ class RolloutLogger:
                         symbol, side, entry_price, exit_price, qty,
                         entry_ts_utc, exit_ts_utc, exit_reason, notional_usdt, gross_pnl_usdt, fee_usdt,
                         funding_usdt, funding_interval_hours, funding_source, net_pnl_usdt, return_pct, r_multiple,
-                        bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash, execution_mode
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.rollout_id,
@@ -446,6 +454,7 @@ class RolloutLogger:
                         record.harness_hash,
                         record.memory_hash,
                         record.risk_limits_hash,
+                        record.execution_mode,
                     ),
                 )
                 conn.commit()

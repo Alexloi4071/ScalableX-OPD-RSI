@@ -82,7 +82,7 @@ class Registry:
     @staticmethod
     def _row_integrity_sha256(row: Mapping[str, Any]) -> str:
         """Compute canonical SHA-256 over all immutable/governed fields of a registry row."""
-        core = {
+        core: dict[str, Any] = {
             "id": row.get("id"),
             "change": row.get("change"),
             "method": row.get("method"),
@@ -97,6 +97,11 @@ class Registry:
             "paired_tasks_locked_at": row.get("paired_tasks_locked_at"),
             "paired_tasks_sha256": row.get("paired_tasks_sha256"),
         }
+        # Include append-only multiple-testing trial counter when present (preserving pre-existing row hashes)
+        if "trials_count" in row:
+            core["trials_count"] = int(row.get("trials_count") or 0)
+        if "trials_log" in row:
+            core["trials_log"] = row.get("trials_log", [])
         return hashlib.sha256(_canonical_json(core).encode("utf-8")).hexdigest()
 
     def _verify_rows_on_load(self, rows: Sequence[dict[str, Any]]) -> None:
@@ -200,6 +205,8 @@ class Registry:
             "progress": [],
             "verdict": None,
             "paired_tasks": locked_tasks,
+            "trials_count": 0,
+            "trials_log": [],
         }
         # S3-4: Direct paired_tasks passed to add() MUST be stamped immediately with system clock & SHA-256!
         if locked_tasks:
@@ -395,3 +402,59 @@ class Registry:
                 if last_day < cutoff:
                     result.append(r)
         return result
+
+    def record_trial(
+        self,
+        rid: str,
+        params_summary: str,
+        *,
+        note: str = "",
+        at: str | None = None,
+    ) -> int:
+        """
+        Append-only multiple-testing trial counter for Bailey & López de Prado (2014) DSR accounting.
+        Every explored parameter/hypothesis variant MUST be logged here before blind evaluation;
+        `trials_count` is monotonic and sealed inside `row_integrity_sha256`.
+        """
+        row = self.get(rid)
+        if row is None:
+            raise KeyError(f"Experiment {rid!r} not found")
+        if row.get("verdict") is not None:
+            raise ValueError(f"Cannot record additional trials for {rid!r}: verdict already recorded")
+        cleaned_params = str(params_summary).strip()
+        if not cleaned_params:
+            raise ValueError("params_summary must be non-empty when recording a trial")
+        prev_count = int(row.get("trials_count") or 0)
+        if prev_count < 0:
+            raise ValueError(f"Corrupt negative trials_count={prev_count} for {rid!r}")
+        new_count = prev_count + 1
+        stamp = at or self._now_utc().isoformat()
+        entry = {
+            "trial_index": new_count,
+            "at_utc": stamp,
+            "params_summary": cleaned_params,
+            "note": str(note).strip(),
+        }
+        row["trials_count"] = new_count
+        trials_log = list(row.get("trials_log") or [])
+        trials_log.append(entry)
+        row["trials_log"] = trials_log
+        self.legacy_unverified_ids.discard(rid)
+        self.save()
+        return new_count
+
+    def total_trials(self) -> int:
+        """
+        Return cumulative global trial count across ALL registered experiments (including historical
+        rejected baselines, each counting at least 1 trial) for Deflated Sharpe Ratio multiple-testing penalty.
+        """
+        total = 0
+        for row in self.rows:
+            raw = row.get("trials_count")
+            if raw is None:
+                # Historical rows created before trials_count tracking count as at least 1 trial
+                total += 1
+            else:
+                total += max(1, int(raw))
+        return total
+

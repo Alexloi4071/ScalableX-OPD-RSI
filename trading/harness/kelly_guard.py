@@ -50,11 +50,22 @@ def _ensure_account_state_columns(conn: sqlite3.Connection) -> None:
         )
 
 
+HARD_MAX_CANARY_ORDER_USDT: float = 20.0
+HARD_MAX_KELLY_ORDER_USDT: float = 80.0
+HARD_MAX_KELLY_FRACTION: float = 0.25
+LIVE_EXECUTION_MODES: tuple[str, ...] = ("live_canary", "live_production")
+
+
 def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
     """
-    Fail-closed proof check against rsi_core/registry.json:
-    Returns True ONLY if at least one selected entry carries all 6 gate_summary booleans strictly True.
+    S1-2 / S3-3 Fail-closed proof check against `rsi_core/registry.json`:
+    Returns True ONLY if at least one selected entry carries a cryptographically verified
+    `gate_summary` (decision_digest + all REQUIRED_GATE_NAMES + positive trades/coverage +
+    row_integrity_sha256 + paired_tasks_sha256 binding). Rejects hand-forged dicts!
     """
+    from rsi_core.judge import verify_persisted_gate_summary
+    from rsi_core.registry import Registry
+
     if registry_path is None:
         return False
     p = Path(registry_path)
@@ -66,22 +77,39 @@ def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
         return False
     if not isinstance(items, list):
         return False
-    required_true = (
-        "approved",
-        "selector_selected",
-        "mean_pnl_not_worse",
-        "worst_rollout_not_worse",
-        "worst_day_not_worse",
-        "split_half_positive",
-    )
+
     for entry in reversed(items):
         if not isinstance(entry, dict):
             continue
-        if str(entry.get("verdict", "")).lower().strip() != "selected":
+        verdict = entry.get("verdict")
+        if isinstance(verdict, dict):
+            is_selected = (
+                verdict.get("selected") is True
+                and str(verdict.get("status", "")).lower().strip() == "selected"
+            )
+        else:
+            is_selected = str(verdict or "").lower().strip() == "selected"
+        if not is_selected:
             continue
+
+        stored_row_hash = entry.get("row_integrity_sha256")
+        if stored_row_hash is not None:
+            if str(stored_row_hash) != Registry._row_integrity_sha256(entry):
+                continue
+
         gs = entry.get("gate_summary")
-        if isinstance(gs, dict) and all(gs.get(k) is True for k in required_true):
-            return True
+        if not verify_persisted_gate_summary(gs):
+            continue
+
+        locked_tasks = entry.get("paired_tasks")
+        if isinstance(locked_tasks, list) and locked_tasks:
+            expected_tasks_hash = Registry._tasks_sha256([str(x) for x in locked_tasks])
+            if str(entry.get("paired_tasks_sha256", "")) != expected_tasks_hash:
+                continue
+            if str(gs.get("locked_bucket_ids_sha256", "")) != expected_tasks_hash:
+                continue
+
+        return True
     return False
 
 
@@ -89,12 +117,16 @@ def verify_canary_proof_from_sources(
     db_path: Path | str,
     registry_path: Path | str | None,
     limits: "KellyLimits",
+    *,
+    require_live_execution_mode: bool = False,
 ) -> tuple[bool, "CanaryProgress", str]:
     """
     Independently verify Stage 3 (LIVE_KELLY) unlock proofs directly from authoritative sources:
       1. SQLite `rollouts` table: completed_trades >= canary_min_trades (40)
+         (when require_live_execution_mode=True, ONLY counts live_canary/live_production fills,
+         so shadow/sandbox fills can NEVER unlock live Kelly!).
       2. SQLite `rollouts` table: distinct trade_date_cst >= canary_min_days (10)
-      3. `registry_path`: verified selected experiment passing all 4 gates + split_half_positive
+      3. `registry_path`: verified selected experiment passing authentic S3-3 4-gate summary
     Never trusts DB `canary_unlocked` flag alone.
     """
     p_db = Path(db_path)
@@ -106,9 +138,19 @@ def verify_canary_proof_from_sources(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
             ).fetchone()
             if has_rollouts is not None:
-                row = conn.execute(
-                    "SELECT COUNT(*), COUNT(DISTINCT trade_date_cst) FROM rollouts"
-                ).fetchone()
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
+                if require_live_execution_mode:
+                    if "execution_mode" in cols:
+                        row = conn.execute(
+                            "SELECT COUNT(*), COUNT(DISTINCT trade_date_cst) FROM rollouts "
+                            "WHERE LOWER(TRIM(execution_mode)) IN ('live_canary', 'live_production')"
+                        ).fetchone()
+                    else:
+                        row = (0, 0)
+                else:
+                    row = conn.execute(
+                        "SELECT COUNT(*), COUNT(DISTINCT trade_date_cst) FROM rollouts"
+                    ).fetchone()
                 if row is not None:
                     completed = int(row[0] or 0)
                     distinct_days = int(row[1] or 0)
@@ -119,7 +161,8 @@ def verify_canary_proof_from_sources(
         four_gates_passed=four_gates,
     )
     if completed < limits.canary_min_trades:
-        return False, prog, f"insufficient_trades ({completed} < {limits.canary_min_trades})"
+        mode_note = "live_" if require_live_execution_mode else ""
+        return False, prog, f"insufficient_{mode_note}trades ({completed} < {limits.canary_min_trades})"
     if distinct_days < limits.canary_min_days:
         return False, prog, f"insufficient_distinct_days ({distinct_days} < {limits.canary_min_days})"
     if not four_gates:
@@ -209,12 +252,30 @@ class KellyLimits:
 
     def __post_init__(self) -> None:
         require_finite_float("initial_equity_usdt", self.initial_equity_usdt, min_value=0.0, strict_min=True)
-        require_finite_float("canary_order_usdt", self.canary_order_usdt, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "canary_order_usdt",
+            self.canary_order_usdt,
+            min_value=0.0,
+            max_value=HARD_MAX_CANARY_ORDER_USDT,
+            strict_min=True,
+        )
         require_int_in_range("canary_min_trades", self.canary_min_trades, min_value=1)
         require_int_in_range("canary_min_days", self.canary_min_days, min_value=1)
-        require_finite_float("kelly_fraction", self.kelly_fraction, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float(
+            "kelly_fraction",
+            self.kelly_fraction,
+            min_value=0.0,
+            max_value=HARD_MAX_KELLY_FRACTION,
+            strict_min=True,
+        )
         require_finite_float("kelly_max_order_pct", self.kelly_max_order_pct, min_value=0.0, max_value=1.0, strict_min=True)
-        require_finite_float("kelly_max_order_usdt", self.kelly_max_order_usdt, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "kelly_max_order_usdt",
+            self.kelly_max_order_usdt,
+            min_value=0.0,
+            max_value=HARD_MAX_KELLY_ORDER_USDT,
+            strict_min=True,
+        )
         require_int_in_range("ratchet_scale_up_hour_cst", self.ratchet_scale_up_hour_cst, min_value=0, max_value=23)
         require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
 
@@ -462,10 +523,13 @@ class KellyGuard:
         db_path: Path | str | None = None,
         initial_cap_usdt: float | None = None,
         registry_path: Path | str | None = None,
+        *,
+        require_live_execution_mode: bool = False,
     ) -> None:
         self.limits = limits
         self.db_path = Path(db_path) if db_path is not None else None
         self.registry_path = Path(registry_path) if registry_path is not None else None
+        self.require_live_execution_mode = bool(require_live_execution_mode)
         self.current_cap_usdt: float = (
             float(initial_cap_usdt) if initial_cap_usdt is not None else limits.canary_order_usdt
         )
@@ -495,12 +559,6 @@ class KellyGuard:
         assert self.db_path is not None
         with self._connect() as conn:
             _ensure_account_state_columns(conn)
-            has_rollouts = (
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
-                ).fetchone()
-                is not None
-            )
             row = conn.execute(
                 "SELECT equity_usdt, allowed_order_cap_usdt, canary_unlocked "
                 "FROM account_state ORDER BY id DESC LIMIT 1"
@@ -511,14 +569,16 @@ class KellyGuard:
             db_unlocked = bool(int(row[2] or 0))
             self.canary_unlocked = db_unlocked
 
-            # S1-2: Never trust DB unlock flag or elevated cap (> $20) alone!
-            # Whenever rollouts table exists or registry_path is provided, independently re-verify all 3 proofs.
-            if (self.registry_path is not None or has_rollouts) and (
-                db_unlocked or self.current_cap_usdt > self.limits.canary_order_usdt + 1e-9
-            ):
+            # S1-2 (hardened fail-closed): ALWAYS re-verify authoritative proofs at boot whenever
+            # DB claims canary_unlocked=True OR allowed_order_cap_usdt > canary cap ($20U)!
+            # Never skip just because registry_path=None or rollouts table is absent.
+            if db_unlocked or self.current_cap_usdt > self.limits.canary_order_usdt + 1e-9:
                 eff_registry = self.registry_path or Path("rsi_core/registry.json")
                 proof_ok, _, reason = verify_canary_proof_from_sources(
-                    self.db_path, eff_registry, self.limits
+                    self.db_path,
+                    eff_registry,
+                    self.limits,
+                    require_live_execution_mode=self.require_live_execution_mode,
                 )
                 if not proof_ok:
                     self.canary_unlocked = False

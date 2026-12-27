@@ -124,8 +124,60 @@ def test_intraday_ratchet_blocks_scale_up_outside_03_cst_and_allows_scale_down(t
     assert dec_down.allowed is True
     assert dec_down.effective_cap_usdt == pytest.approx(35.0)
 
-    # Persistence across restart preserves the lowered cap ($35U)
-    reloaded = KellyGuard(limits, db_path=db)
+    # 1. Without authoritative rollouts + registry proof on disk, unconditional boot verification
+    #    MUST revoke any elevated cap (> $20U) back down to $20U (fail-closed against DB tampering).
+    reloaded_no_proof = KellyGuard(limits, db_path=db)
+    assert reloaded_no_proof.current_cap_usdt == pytest.approx(20.0)
+    assert reloaded_no_proof.canary_unlocked is False
+
+    # 2. With genuine rollouts (40+ trades / 10+ days) + authentic S3-3 verified registry proof,
+    #    restarting preserves the lowered intraday cap ($35U)!
+    from datetime import timedelta
+
+    from rsi_core.judge import judge_paired_rollouts
+    from rsi_core.registry import Registry
+    from trading.harness.rollout_logger import RolloutLogger
+
+    db_verified = tmp_path / "verified.db"
+    rl = RolloutLogger(db_path=db_verified, rollouts_dir=tmp_path / "ro")
+    base_dt = datetime(2026, 12, 1, 1, 0, tzinfo=timezone.utc)
+    for i in range(42):
+        dt_e = base_dt + timedelta(hours=6 * i)
+        rl.log_rollout(
+            rollout_id=f"KR-{i}",
+            symbol="WIFUSDT",
+            side="BUY",
+            entry_price=1.0,
+            exit_price=1.0065,
+            qty=20.0,
+            entry_ts_utc=dt_e,
+            exit_ts_utc=dt_e + timedelta(minutes=10),
+            exit_reason="TAKE_PROFIT",
+            fee_usdt=0.008,
+            strategy_version="v1.1.0",
+            harness_hash="h1",
+            memory_hash="m1",
+        )
+    buckets = [f"2026-12-{1 + (i // 4):02d}_B{i % 4}" for i in range(40)]
+    cand = [
+        {"rollout_id": f"C-{i}", "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT", "trade_date_utc": f"2026-12-{1 + (i // 4):02d}", "bucket_window_id": b, "net_pnl_usdt": 1.2, "strategy_version": "v1.1.0", "harness_hash": "h1", "memory_hash": "m1"}
+        for i, b in enumerate(buckets)
+    ]
+    inc = [
+        {"rollout_id": f"I-{i}", "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT", "trade_date_utc": f"2026-12-{1 + (i // 4):02d}", "bucket_window_id": b, "net_pnl_usdt": -0.3, "strategy_version": "v1.0.0", "harness_hash": "h1", "memory_hash": "m1"}
+        for i, b in enumerate(buckets)
+    ]
+    outcome = judge_paired_rollouts(cand_rollouts=cand, inc_rollouts=inc, locked_bucket_ids=buckets, kind="improve")
+    reg_path = tmp_path / "reg.json"
+    t_lock = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc)
+    reg = Registry(reg_path, clock_fn=lambda: t_lock)
+    reg.add("EXP-KR", change="c", method="m", prediction="p", gate="g", worst_case="w", judge_by="2026-12-31", paired_tasks=buckets)
+    reg.verdict("EXP-KR", "ok", selected=True, evaluation_ts_utc=t_lock + timedelta(hours=1), gate_outcome=outcome)
+
+    guard2 = KellyGuard(limits, db_path=db_verified, initial_cap_usdt=20.0, registry_path=reg_path)
+    guard2.update_cap(proposed_cap_usdt=60.0, equity_usdt=1000.0, now_utc=_cst_to_utc(2026, 12, 24, 3, 10), canary=unlocked)
+    guard2.update_cap(proposed_cap_usdt=35.0, equity_usdt=950.0, now_utc=_cst_to_utc(2026, 12, 24, 14, 30), canary=unlocked)
+    reloaded = KellyGuard(limits, db_path=db_verified, registry_path=reg_path)
     assert reloaded.current_cap_usdt == pytest.approx(35.0)
     ok, _ = reloaded.check_order_notional(35.0)
     assert ok is True

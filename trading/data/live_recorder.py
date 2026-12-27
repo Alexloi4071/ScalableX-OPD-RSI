@@ -303,9 +303,18 @@ def parse_ws_message(raw: str | bytes | dict[str, Any]) -> ParsedStreamEvent | N
         )
 
     # 4. Liquidation Snapshot (!forceOrder@arr) -> e="forceOrder"
+    # Binance merged UM (st=1) and CM (st=2) into !forceOrder@arr; strictly keep UM only.
     if "forceOrder" in stream_name or event_type == "forceOrder":
         order = data.get("o", {}) if isinstance(data.get("o"), dict) else {}
+        raw_st = data.get("st") if data.get("st") not in (None, "") else order.get("st")
+        if raw_st not in (None, ""):
+            st_code = _parse_positive_int(raw_st)
+            if st_code != 1:
+                return None
         sym = str(order.get("s", "")).upper().strip()
+        if "_" in sym:
+            # Reject Coin-M contracts (e.g. BTCUSD_PERP, ETHUSD_250328) even if st is omitted
+            return None
         event_ts = _parse_positive_int(data.get("E"))
         side = str(order.get("S", "")).upper().strip()
         price = _parse_positive_float(order.get("p"))

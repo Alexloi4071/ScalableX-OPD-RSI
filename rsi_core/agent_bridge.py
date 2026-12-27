@@ -323,43 +323,33 @@ def _has_explicit_cli_mcp_disable(args: Sequence[str]) -> bool:
     return False
 
 
-def _config_toml_has_mcp(data: Mapping[str, Any]) -> bool:
-    for key, val in data.items():
-        if "mcp" in str(key).lower():
-            if isinstance(val, Mapping) and len(val) > 0:
+def _config_toml_has_mcp(data: Any) -> bool:
+    """Recursively scan parsed TOML structures for any non-empty MCP configuration."""
+    if isinstance(data, Mapping):
+        for key, val in data.items():
+            if "mcp" in str(key).lower():
+                if isinstance(val, Mapping) and len(val) > 0:
+                    return True
+                if isinstance(val, list) and len(val) > 0:
+                    return True
+                if isinstance(val, str) and val.strip():
+                    return True
+                if isinstance(val, bool) and val is True:
+                    return True
+            if _config_toml_has_mcp(val):
                 return True
-            if isinstance(val, list) and len(val) > 0:
-                return True
-            if isinstance(val, str) and val.strip():
-                return True
-            if isinstance(val, bool) and val is True:
-                return True
+        return False
+    if isinstance(data, list):
+        return any(_config_toml_has_mcp(item) for item in data)
     return False
 
 
-def _verify_codex_config_no_mcp(env: Mapping[str, str], config: "CodexBridgeConfig") -> None:
-    """
-    S2-2: Config-level MCP ban verification.
-    Inspects the effective `config.toml` (`CODEX_HOME/config.toml` or `HOME/.codex/config.toml`).
-      - In `project_codex_home` mode: ANY non-empty MCP section or dangerous sandbox/approval
-        directive in `project_codex_home/config.toml` is unconditionally rejected.
-      - In `preserve_user_config` / `custom_flags` mode: if the user's `config.toml` defines
-        non-empty `mcp_servers` without an explicit CLI disable override in `mcp_disable_args`,
-        reject fail-closed.
-      - Malformed TOML fails closed.
-    """
-    codex_home_val = env.get("CODEX_HOME")
-    if codex_home_val:
-        config_path = Path(codex_home_val) / "config.toml"
-    else:
-        home_val = env.get("HOME") or env.get("USERPROFILE")
-        if not home_val:
-            return
-        config_path = Path(home_val) / ".codex" / "config.toml"
-
-    if not config_path.exists():
-        return
-
+def _verify_single_codex_config(
+    config_path: Path,
+    *,
+    strict_mode: bool,
+    config: "CodexBridgeConfig",
+) -> None:
     try:
         parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -370,20 +360,20 @@ def _verify_codex_config_no_mcp(env: Mapping[str, str], config: "CodexBridgeConf
         raise CodexBridgeError(f"Invalid Codex config.toml structure at {config_path}")
 
     has_mcp = _config_toml_has_mcp(parsed)
-    if config.isolation_mode == "project_codex_home":
+    if strict_mode:
         if has_mcp:
-            logger.warning("Blocked MCP server config in project_codex_home/config.toml (%s)", config_path)
+            logger.warning("Blocked MCP server config in strict Codex config.toml (%s)", config_path)
             raise CodexBridgeError(
-                f"MCP servers configured in project_codex_home config.toml ({config_path}) are forbidden"
+                f"MCP servers configured in Codex config.toml ({config_path}) are forbidden"
             )
         sandbox_cfg = str(parsed.get("sandbox_mode", "")).strip().lower()
         if sandbox_cfg and sandbox_cfg not in (ALLOWED_READ_SANDBOXES | ALLOWED_WRITE_SANDBOXES):
             raise CodexBridgeError(
-                f"Disallowed sandbox_mode={sandbox_cfg!r} in project_codex_home config.toml"
+                f"Disallowed sandbox_mode={sandbox_cfg!r} in Codex config.toml ({config_path})"
             )
         approval_cfg = str(parsed.get("approval_policy", "")).strip().lower()
         if approval_cfg == "never":
-            raise CodexBridgeError("approval_policy='never' in project_codex_home config.toml is forbidden")
+            raise CodexBridgeError(f"approval_policy='never' in Codex config.toml ({config_path}) is forbidden")
     else:
         if has_mcp and not _has_explicit_cli_mcp_disable(config.mcp_disable_args):
             logger.warning(
@@ -394,6 +384,55 @@ def _verify_codex_config_no_mcp(env: Mapping[str, str], config: "CodexBridgeConf
                 f"MCP servers detected in Codex config.toml ({config_path}) without explicit CLI disable override "
                 "(set codex_bridge.mcp_disable_args or use clean project_codex_home)"
             )
+
+
+def _verify_codex_config_no_mcp(
+    env: Mapping[str, str],
+    config: "CodexBridgeConfig",
+    *,
+    workdir: Path | None = None,
+) -> None:
+    """
+    S2-2 + Post-S8 hardening: Config-level MCP ban verification.
+    Inspects BOTH the effective user/CODEX_HOME `config.toml` AND any project-local `<workdir>/.codex/config.toml`.
+      - If neither `CODEX_HOME` nor `HOME`/`USERPROFILE` is set and no explicit CLI MCP disable override
+        is present, fails closed (`CodexBridgeError`) rather than silently skipping verification.
+      - Recursive TOML scanning catches nested `[profiles.<name>.mcp_servers]` tables.
+      - Project-local `<workdir>/.codex/config.toml` is ALWAYS verified in strict mode (zero MCP allowed).
+      - Malformed TOML fails closed.
+    """
+    primary_path: Path | None = None
+    codex_home_val = env.get("CODEX_HOME")
+    if codex_home_val:
+        primary_path = Path(codex_home_val) / "config.toml"
+    else:
+        home_val = env.get("HOME") or env.get("USERPROFILE")
+        if not home_val:
+            if not _has_explicit_cli_mcp_disable(config.mcp_disable_args):
+                raise CodexBridgeError(
+                    "Cannot verify Codex config.toml MCP ban: neither CODEX_HOME nor HOME/USERPROFILE is set "
+                    "(fail-closed; set CODEX_HOME/HOME or configure explicit mcp_disable_args)"
+                )
+        else:
+            primary_path = Path(home_val) / ".codex" / "config.toml"
+
+    paths_to_check: list[tuple[Path, bool]] = []
+    seen_resolved: set[Path] = set()
+    if primary_path is not None and primary_path.exists():
+        resolved_primary = primary_path.resolve()
+        seen_resolved.add(resolved_primary)
+        paths_to_check.append((primary_path, config.isolation_mode == "project_codex_home"))
+
+    if workdir is not None:
+        proj_cfg = Path(workdir).resolve() / ".codex" / "config.toml"
+        if proj_cfg.exists():
+            resolved_proj = proj_cfg.resolve()
+            if resolved_proj not in seen_resolved:
+                seen_resolved.add(resolved_proj)
+                paths_to_check.append((proj_cfg, True))
+
+    for cfg_path, strict_mode in paths_to_check:
+        _verify_single_codex_config(cfg_path, strict_mode=strict_mode, config=config)
 
 
 def _validate_patch_branch_name(branch_name: str) -> str:
@@ -414,7 +453,10 @@ def _validate_patch_branch_name(branch_name: str) -> str:
 
 
 def _normalize_rel_path(p: str) -> str:
-    return p.replace("\\", "/").lstrip("./")
+    norm = p.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
 
 
 def _matches_prefix(rel_path: str, prefix: str) -> bool:
@@ -453,6 +495,90 @@ def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str]]:
         elif full.is_file():
             try:
                 data = full.read_bytes()
+                snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
+            except OSError:
+                snap[rel] = (-2, "unreadable")
+    return snap
+
+
+def _capture_ignored_file_backups(
+    repo: Path,
+    pre_ignored: Mapping[str, tuple[int, str]],
+    *,
+    max_file_bytes: int = 1_048_576,
+) -> dict[str, bytes]:
+    """Capture raw bytes of small pre-existing ignored files (<= 1 MiB) so tampered bytes can be restored safely."""
+    backups: dict[str, bytes] = {}
+    for rel, (size, _) in pre_ignored.items():
+        if size < 0 or size > max_file_bytes:
+            continue
+        full = repo / rel
+        if full.is_file() and not full.is_symlink():
+            try:
+                backups[rel] = full.read_bytes()
+            except OSError:
+                pass
+    return backups
+
+
+def _restore_tampered_ignored_files(
+    repo: Path,
+    pre_ignored: Mapping[str, tuple[int, str]],
+    post_ignored: Mapping[str, tuple[int, str]],
+    backups: Mapping[str, bytes],
+) -> None:
+    """
+    Restore exact pre-run bytes ONLY for pre-existing ignored files whose content was tampered by Codex.
+    NEVER deletes any pre-existing ignored/untracked file.
+    """
+    for rel, pre_meta in pre_ignored.items():
+        if post_ignored.get(rel) != pre_meta and rel in backups:
+            target = (repo / rel).resolve()
+            try:
+                target.relative_to(repo)
+            except ValueError:
+                continue
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(backups[rel])
+            except OSError:
+                pass
+
+
+def _snapshot_git_internals(repo: Path) -> dict[str, tuple[int, str]]:
+    """
+    Snapshot security-critical Git metadata (`.git/config` and `.git/hooks/*`) to detect
+    sandboxed hook/config tampering that `git status` and `git ls-files --ignored` ignore.
+    """
+    res = subprocess.run(
+        ["git", "rev-parse", "--git-dir"],
+        cwd=str(repo),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=15,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise CodexBridgeError("Failed to locate .git directory for security snapshot (fail-closed)")
+    git_dir = Path(res.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = (repo / git_dir).resolve()
+    snap: dict[str, tuple[int, str]] = {}
+    targets: list[Path] = [git_dir / "config"]
+    hooks_dir = git_dir / "hooks"
+    if hooks_dir.is_dir():
+        targets.extend(sorted(p for p in hooks_dir.rglob("*") if p.is_file() or p.is_symlink()))
+    for path in targets:
+        if not path.exists() and not path.is_symlink():
+            continue
+        rel = _normalize_rel_path(str(path.relative_to(git_dir)))
+        if path.is_symlink():
+            target = os.readlink(path)
+            snap[rel] = (-1, hashlib.sha256(target.encode("utf-8", errors="replace")).hexdigest())
+        elif path.is_file():
+            try:
+                data = path.read_bytes()
                 snap[rel] = (len(data), hashlib.sha256(data).hexdigest())
             except OSError:
                 snap[rel] = (-2, "unreadable")
@@ -707,7 +833,12 @@ class CodexAgentBridge:
         cmd.append("-")
         return cmd
 
-    def build_subprocess_env(self, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    def build_subprocess_env(
+        self,
+        base_env: Mapping[str, str] | None = None,
+        *,
+        workdir: Path | None = None,
+    ) -> dict[str, str]:
         """
         Build child env strictly via allowlist (P0 #21) AND verify config.toml MCP ban (S2-2):
         only OS runtime + Codex relay API keys are forwarded; Binance/Discord/GitHub/AWS secrets
@@ -733,7 +864,7 @@ class CodexAgentBridge:
         elif self.config.isolation_mode not in ("preserve_user_config", "custom_flags"):
             raise CodexBridgeError(f"Unknown codex_bridge.isolation_mode: {self.config.isolation_mode!r}")
 
-        _verify_codex_config_no_mcp(env, self.config)
+        _verify_codex_config_no_mcp(env, self.config, workdir=workdir)
         return env
 
     def _invoke_exec(
@@ -757,7 +888,7 @@ class CodexAgentBridge:
                 workdir=run_dir,
                 sandbox=sandbox,
             )
-            env = self.build_subprocess_env()
+            env = self.build_subprocess_env(workdir=run_dir)
             outcome = self._runner(cmd, prompt_text, run_dir, env, self.config.timeout_sec)
             if outcome.returncode != 0:
                 raise CodexBridgeError(
@@ -968,6 +1099,8 @@ class CodexAgentBridge:
             if p.strip()
         }
         pre_ignored = _snapshot_ignored_files(repo)
+        pre_ignored_backups = _capture_ignored_file_backups(repo, pre_ignored)
+        pre_git_internals = _snapshot_git_internals(repo)
 
         # 2. Switch/create isolated patch branch BEFORE launching Codex
         if orig_branch != clean_branch:
@@ -991,6 +1124,8 @@ class CodexAgentBridge:
             )
         except Exception:
             self.budget.settle_failed_reservation(reservation)
+            post_ignored_err = _snapshot_ignored_files(repo)
+            _restore_tampered_ignored_files(repo, pre_ignored, post_ignored_err, pre_ignored_backups)
             self._revert_patch_worktree(
                 repo=repo,
                 pre_head=pre_head,
@@ -1003,10 +1138,10 @@ class CodexAgentBridge:
             actual_tokens=reply.total_tokens if reply.total_tokens > 0 else self.budget.failed_call_token_penalty,
         )
 
-        # 4. Post-run branch + positive path allowlist + ignored-file change audit
+        # 4. Post-run branch + positive path allowlist (--no-renames) + ignored-file + .git internals + secret audit
         post_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        diff_tracked = _run_git(repo, "diff", "--name-only", pre_head, check=False).stdout.splitlines()
-        diff_cached = _run_git(repo, "diff", "--cached", "--name-only", check=False).stdout.splitlines()
+        diff_tracked = _run_git(repo, "diff", "--no-renames", "--name-only", pre_head, check=False).stdout.splitlines()
+        diff_cached = _run_git(repo, "diff", "--cached", "--no-renames", "--name-only", check=False).stdout.splitlines()
         untracked = _run_git(repo, "ls-files", "--others", "--exclude-standard", check=False).stdout.splitlines()
         touched = sorted({_normalize_rel_path(p) for p in (*diff_tracked, *diff_cached, *untracked) if p.strip()})
 
@@ -1019,12 +1154,24 @@ class CodexAgentBridge:
             }
         )
 
+        post_git_internals = _snapshot_git_internals(repo)
+        git_internals_changed = sorted(
+            {
+                rel
+                for rel in (set(pre_git_internals) | set(post_git_internals))
+                if pre_git_internals.get(rel) != post_git_internals.get(rel)
+            }
+        )
+
         violations: list[str] = []
         if post_branch in PROTECTED_BRANCHES or post_branch != clean_branch:
             violations.append(f"branch_escaped_to_{post_branch}")
 
         for rel in ignored_changed:
             violations.append(f"ignored_file_modified:{rel}")
+
+        for rel in git_internals_changed:
+            violations.append(f"git_internals_modified:{rel}")
 
         for rel in touched:
             if ".." in Path(rel).parts:
@@ -1040,6 +1187,7 @@ class CodexAgentBridge:
                 violations.append(f"path_not_allowed:{rel}")
 
         if violations:
+            _restore_tampered_ignored_files(repo, pre_ignored, post_ignored, pre_ignored_backups)
             self._revert_patch_worktree(
                 repo=repo,
                 pre_head=pre_head,
@@ -1048,6 +1196,23 @@ class CodexAgentBridge:
             )
             raise CodexBridgeError(
                 f"Patch policy violation detected & reverted on branch {clean_branch!r}: {violations}"
+            )
+
+        reply_secret_cats = detect_secret_categories(reply.text)
+        if reply_secret_cats:
+            logger.warning(
+                "Blocked patch model output on branch %s due to secret categories=%s (raw content omitted)",
+                clean_branch,
+                reply_secret_cats,
+            )
+            self._revert_patch_worktree(
+                repo=repo,
+                pre_head=pre_head,
+                orig_branch=orig_branch,
+                pre_untracked=pre_untracked,
+            )
+            raise DiagnosisContractError(
+                f"Patch model output contains secrets (leak blocked: {','.join(reply_secret_cats)})"
             )
 
         return reply

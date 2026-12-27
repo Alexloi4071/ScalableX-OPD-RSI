@@ -96,6 +96,11 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
+HARD_MAX_CONCURRENT_POSITIONS: int = 3
+HARD_MAX_TOTAL_EXPOSURE_USDT: float = 250.0
+HARD_MAX_DAILY_LOSS_USDT: float = 30.0
+
+
 @dataclass(frozen=True)
 class CorrelationLimits:
     max_concurrent_positions: int = 3
@@ -110,14 +115,31 @@ class CorrelationLimits:
     lock_until_hour_cst: int = 8
 
     def __post_init__(self) -> None:
-        require_int_in_range("max_concurrent_positions", self.max_concurrent_positions, min_value=1)
+        require_int_in_range(
+            "max_concurrent_positions",
+            self.max_concurrent_positions,
+            min_value=1,
+            max_value=HARD_MAX_CONCURRENT_POSITIONS,
+        )
         require_finite_float("max_total_exposure_pct", self.max_total_exposure_pct, min_value=0.0, max_value=1.0, strict_min=True)
-        require_finite_float("max_total_exposure_usdt", self.max_total_exposure_usdt, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "max_total_exposure_usdt",
+            self.max_total_exposure_usdt,
+            min_value=0.0,
+            max_value=HARD_MAX_TOTAL_EXPOSURE_USDT,
+            strict_min=True,
+        )
         require_finite_float("btc_crash_5m_drop_pct", self.btc_crash_5m_drop_pct, min_value=0.0, max_value=1.0, strict_min=True)
         require_finite_float("btc_crash_15m_drop_pct", self.btc_crash_15m_drop_pct, min_value=0.0, max_value=1.0, strict_min=True)
         require_int_in_range("btc_crash_cooldown_minutes", self.btc_crash_cooldown_minutes, min_value=1)
         require_finite_float("btc_feed_max_age_sec", self.btc_feed_max_age_sec, min_value=0.0, strict_min=True)
-        require_finite_float("daily_loss_limit_usdt", self.daily_loss_limit_usdt, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "daily_loss_limit_usdt",
+            self.daily_loss_limit_usdt,
+            min_value=0.0,
+            max_value=HARD_MAX_DAILY_LOSS_USDT,
+            strict_min=True,
+        )
         require_finite_float("daily_loss_limit_pct", self.daily_loss_limit_pct, min_value=0.0, max_value=1.0, strict_min=True)
         require_int_in_range("lock_until_hour_cst", self.lock_until_hour_cst, min_value=0, max_value=23)
 
