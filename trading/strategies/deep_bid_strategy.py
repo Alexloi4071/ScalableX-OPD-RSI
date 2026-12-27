@@ -394,7 +394,15 @@ class DeepBidStrategyLogic:
         order_notional_usdt: float,
         now_utc: datetime,
     ) -> tuple[PulseSnapshot, OrderApproval | None, ManagedPosition | None]:
-        sym = symbol.upper()
+        import uuid
+
+        from trading.harness.order_guard import BENCHMARK_ONLY_SYMBOLS
+
+        sym = symbol.upper().strip()
+        if sym in BENCHMARK_ONLY_SYMBOLS:
+            empty_pulse = PulseSnapshot(False, None, 0.0, 0.0, 0.0)
+            return empty_pulse, OrderApproval(approved=False, reason=f"benchmark_only_symbol_entry_forbidden ({sym})"), None
+
         pulse = self._detector(sym).evaluate(now_utc)
         if not pulse.triggered:
             return pulse, None, None
@@ -415,12 +423,29 @@ class DeepBidStrategyLogic:
         if qty <= 0.0:
             return pulse, OrderApproval(approved=False, reason="qty_rounded_to_zero_by_step_size"), None
 
+        actual_notional = limit_px * qty
+        if actual_notional < spec.min_notional_usdt - 1e-9:
+            return (
+                pulse,
+                OrderApproval(
+                    approved=False,
+                    reason=f"order_below_min_notional ({actual_notional:.4f} < {spec.min_notional_usdt:.4f})",
+                ),
+                None,
+            )
+
         tp_px = align_price_up(limit_px * (1.0 + self.params.take_profit_pct), spec.tick_size)
         if tp_px <= limit_px:
             tp_px = float(Decimal(str(limit_px)) + spec.tick_size)
 
         self._seq += 1
-        rollout_id = f"{self.params.strategy_version}-{sym}-{int(now_utc.timestamp())}-{self._seq:04d}"
+        db_seq = (
+            self.coordinator.fsm_store.next_rollout_sequence()
+            if hasattr(self.coordinator.fsm_store, "next_rollout_sequence")
+            else self._seq
+        )
+        uniq = uuid.uuid4().hex[:8]
+        rollout_id = f"{self.params.strategy_version}-{sym}-{int(now_utc.timestamp())}-{db_seq:06d}-{uniq}"
         intent = EntryOrderIntent(
             symbol=sym,
             side="BUY",

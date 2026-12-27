@@ -167,6 +167,9 @@ class BinanceFuturesModeVerifier:
         return ExchangeAccountMode(symbol=sym, leverage=lev, margin_type=margin_norm)
 
 
+BENCHMARK_ONLY_SYMBOLS = frozenset({"BTCUSDT"})
+
+
 @dataclass(frozen=True)
 class OrderGuardLimits:
     required_leverage: int = HARDCODED_REQUIRED_LEVERAGE
@@ -174,6 +177,7 @@ class OrderGuardLimits:
     default_hard_stop_pct: float = 0.025
     max_ttl_minutes: int = 240
     approval_ttl_sec: float = 15.0
+    min_notional_usdt: float = 5.0
     product_type: str = "BINANCE_USDS_M_PERPETUAL"
     live_capital_unlocked: bool = False
 
@@ -196,6 +200,7 @@ class OrderGuardLimits:
         require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
         require_int_in_range("max_ttl_minutes", self.max_ttl_minutes, min_value=1)
         require_finite_float("approval_ttl_sec", self.approval_ttl_sec, min_value=0.0, strict_min=True)
+        require_finite_float("min_notional_usdt", self.min_notional_usdt, min_value=0.0, strict_min=True)
 
     @classmethod
     def from_yaml(cls, path: Path | str = "config/risk_limits.yaml") -> "OrderGuardLimits":
@@ -480,6 +485,14 @@ class OrderGuard:
             if not math.isfinite(intent.take_profit_price) or intent.take_profit_price <= intent.limit_price:
                 return OrderApproval(approved=False, reason="invalid_or_non_finite_take_profit_price")
 
+        # 0b. S6-6: Forbid entries on benchmark-only symbols (e.g. BTCUSDT)
+        sym_norm = intent.symbol.upper().strip()
+        if sym_norm in BENCHMARK_ONLY_SYMBOLS:
+            return OrderApproval(
+                approved=False,
+                reason=f"benchmark_only_symbol_entry_forbidden ({sym_norm})",
+            )
+
         # 1. Enforce 1x isolated margin
         if intent.leverage != self.limits.required_leverage:
             return OrderApproval(
@@ -492,13 +505,18 @@ class OrderGuard:
                 reason=f"margin_type_violation (got {intent.margin_type}, required {self.limits.required_margin_type})",
             )
 
-        # 2. Enforce BUY side + Post-Only (GTX) + positive price/qty
+        # 2. Enforce BUY side + Post-Only (GTX) + positive price/qty + min_notional_usdt
         if intent.side.upper() != "BUY":
             return OrderApproval(approved=False, reason=f"v1_only_allows_buy_entries (got {intent.side})")
         if not intent.post_only:
             return OrderApproval(approved=False, reason="post_only_required_for_entry_orders")
         if intent.limit_price <= 0.0 or intent.qty <= 0.0:
             return OrderApproval(approved=False, reason="price_and_qty_must_be_positive")
+        if intent.notional_usdt < self.limits.min_notional_usdt - 1e-9:
+            return OrderApproval(
+                approved=False,
+                reason=f"order_below_min_notional ({intent.notional_usdt:.4f} < {self.limits.min_notional_usdt:.4f})",
+            )
 
         # 3. Enforce non-cancellable TTL bounds
         if not isinstance(intent.ttl_minutes, int) or intent.ttl_minutes <= 0 or intent.ttl_minutes > self.limits.max_ttl_minutes:

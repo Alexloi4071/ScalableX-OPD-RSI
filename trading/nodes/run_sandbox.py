@@ -47,6 +47,14 @@ from nautilus_trader.model.identifiers import AccountId, ClientId, Venue
 from nautilus_trader.model.objects import Currency, Money
 from nautilus_trader.portfolio.base import PortfolioFacade
 
+from trading.data.live_recorder import DEFAULT_WS_MARKET_URL, DEFAULT_WS_PUBLIC_URL, validate_mainnet_ws_url
+from trading.execution.mode_a_simulator import (
+    DECISION_LATENCY_DISCLOSURE,
+    MIN_MODE_A_LATENCY_MS,
+    MIN_MODE_A_MAKER_FEE_RATE,
+    MIN_MODE_A_SLIPPAGE_RATE,
+    MIN_MODE_A_TAKER_FEE_RATE,
+)
 from trading.harness.kelly_guard import require_finite_float, validate_finite_yaml_tree
 
 
@@ -61,18 +69,38 @@ class StrictSandboxSettings:
     prob_fill_on_limit: float = 0.0
     prob_slippage: float = 0.0
     simulated_latency_ms: float = 250.0
+    decision_latency_ms: float = 0.0
+    maker_fee_rate: float = 0.0002
+    taker_fee_rate: float = 0.0005
+    stop_loss_penalty_slippage: float = 0.0007
     book_type: str = "L2_MBP"
     queue_position: bool = True
     liquidity_consumption: bool = True
     trade_execution: bool = True
     reconcile_interval_sec: float = 10.0
+    ws_public_url: str = DEFAULT_WS_PUBLIC_URL
+    ws_market_url: str = DEFAULT_WS_MARKET_URL
 
     def __post_init__(self) -> None:
         require_finite_float("starting_balance_usdt", self.starting_balance_usdt, min_value=0.0, strict_min=True)
         require_finite_float("prob_fill_on_limit", self.prob_fill_on_limit, min_value=0.0, max_value=0.0)
         require_finite_float("prob_slippage", self.prob_slippage, min_value=0.0, max_value=1.0)
-        require_finite_float("simulated_latency_ms", self.simulated_latency_ms, min_value=250.0)
+        require_finite_float("simulated_latency_ms", self.simulated_latency_ms, min_value=MIN_MODE_A_LATENCY_MS)
+        require_finite_float("decision_latency_ms", self.decision_latency_ms, min_value=0.0)
+        require_finite_float("maker_fee_rate", self.maker_fee_rate, min_value=MIN_MODE_A_MAKER_FEE_RATE)
+        require_finite_float("taker_fee_rate", self.taker_fee_rate, min_value=MIN_MODE_A_TAKER_FEE_RATE)
+        require_finite_float(
+            "stop_loss_penalty_slippage", self.stop_loss_penalty_slippage, min_value=MIN_MODE_A_SLIPPAGE_RATE
+        )
         require_finite_float("reconcile_interval_sec", self.reconcile_interval_sec, min_value=0.0, strict_min=True)
+        validate_mainnet_ws_url(self.ws_public_url)
+        validate_mainnet_ws_url(self.ws_market_url)
+
+    @property
+    def decision_latency_disclosure(self) -> str:
+        if self.decision_latency_ms > 0.0:
+            return f"Decision latency explicitly modeled at {self.decision_latency_ms:.1f}ms."
+        return DECISION_LATENCY_DISCLOSURE
 
     @classmethod
     def from_yaml(
@@ -85,12 +113,22 @@ class StrictSandboxSettings:
         validate_finite_yaml_tree(s, source=str(settings_path))
         validate_finite_yaml_tree(r, source=str(risk_limits_path))
         sim = s["execution_sim"]
+        b_cfg = s["binance"]
         prob_fill = require_finite_float("execution_sim.prob_fill_on_limit", sim["prob_fill_on_limit"])
         latency_ms = require_finite_float("execution_sim.simulated_latency_ms", sim["simulated_latency_ms"])
+        maker_fee = require_finite_float("execution_sim.maker_fee_rate", sim["maker_fee_rate"])
+        taker_fee = require_finite_float("execution_sim.taker_fee_rate", sim["taker_fee_rate"])
+        slip = require_finite_float("execution_sim.stop_loss_penalty_slippage", sim["stop_loss_penalty_slippage"])
         if prob_fill != 0.0:
             raise ValueError(f"Mode A forbids prob_fill_on_limit != 0.0 (got {prob_fill})")
-        if latency_ms < 250.0:
-            raise ValueError(f"Mode A requires simulated_latency_ms >= 250.0 (got {latency_ms})")
+        if latency_ms < MIN_MODE_A_LATENCY_MS:
+            raise ValueError(f"Mode A requires simulated_latency_ms >= {MIN_MODE_A_LATENCY_MS} (got {latency_ms})")
+        if maker_fee < MIN_MODE_A_MAKER_FEE_RATE:
+            raise ValueError(f"Mode A requires maker_fee_rate >= {MIN_MODE_A_MAKER_FEE_RATE} (got {maker_fee})")
+        if taker_fee < MIN_MODE_A_TAKER_FEE_RATE:
+            raise ValueError(f"Mode A requires taker_fee_rate >= {MIN_MODE_A_TAKER_FEE_RATE} (got {taker_fee})")
+        if slip < MIN_MODE_A_SLIPPAGE_RATE:
+            raise ValueError(f"Mode A requires stop_loss_penalty_slippage >= {MIN_MODE_A_SLIPPAGE_RATE} (got {slip})")
         return cls(
             starting_balance_usdt=require_finite_float(
                 "account.initial_equity_usdt", r["account"]["initial_equity_usdt"], min_value=0.0, strict_min=True
@@ -98,9 +136,17 @@ class StrictSandboxSettings:
             default_leverage=Decimal(str(r["account"]["leverage"])),
             prob_fill_on_limit=prob_fill,
             simulated_latency_ms=latency_ms,
-            reconcile_interval_sec=require_finite_float(
-                "binance.reconcile_interval_sec", s["binance"]["reconcile_interval_sec"], min_value=0.0, strict_min=True
+            decision_latency_ms=require_finite_float(
+                "execution_sim.decision_latency_ms", sim.get("decision_latency_ms", 0.0), min_value=0.0
             ),
+            maker_fee_rate=maker_fee,
+            taker_fee_rate=taker_fee,
+            stop_loss_penalty_slippage=slip,
+            reconcile_interval_sec=require_finite_float(
+                "binance.reconcile_interval_sec", b_cfg["reconcile_interval_sec"], min_value=0.0, strict_min=True
+            ),
+            ws_public_url=validate_mainnet_ws_url(str(b_cfg.get("ws_public_url", DEFAULT_WS_PUBLIC_URL))),
+            ws_market_url=validate_mainnet_ws_url(str(b_cfg.get("ws_market_url", DEFAULT_WS_MARKET_URL))),
         )
 
 
@@ -342,6 +388,351 @@ def _safe_finite_float(val: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+@dataclass(frozen=True)
+class RemotePositionsSnapshot:
+    """Independent remote/exchange position snapshot (never sourced from local SQLite FSM)."""
+
+    positions_by_symbol: dict[str, float]
+    source: str
+    verified: bool
+    note: str = ""
+
+
+class BinanceRestPositionProvider:
+    """
+    S6-4: Authoritative read-only Binance USDS-M REST position provider (/fapi/v2/positionRisk).
+    When API credentials are absent, explicitly returns verified=False ('未驗證') rather than
+    fabricating a self-reconciliation snapshot from local SQLite FSM.
+    """
+
+    def __init__(
+        self,
+        api_key: str = "",
+        api_secret: str = "",
+        *,
+        base_url: str = "https://fapi.binance.com",
+        timeout_sec: float = 5.0,
+        transport: Any = None,
+    ) -> None:
+        self.api_key = str(api_key or "").strip()
+        self.api_secret = str(api_secret or "").strip()
+        self.base_url = base_url.rstrip("/")
+        self.timeout_sec = float(timeout_sec)
+        self._transport = transport
+
+    def fetch_remote_positions(self) -> RemotePositionsSnapshot:
+        if not self.api_key or not self.api_secret:
+            return RemotePositionsSnapshot(
+                positions_by_symbol={},
+                source="unverified_binance_rest_no_credentials",
+                verified=False,
+                note="未驗證：未提供 Binance 唯讀 API 金鑰，實機 REST 對帳留待實盤環境驗證。",
+            )
+        import hashlib
+        import hmac
+        import urllib.parse
+
+        from trading.harness.order_guard import _default_readonly_http_get
+
+        params = [("timestamp", str(int(time.time() * 1000))), ("recvWindow", "5000")]
+        qs = urllib.parse.urlencode(params)
+        sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+        url = f"{self.base_url}/fapi/v2/positionRisk?{qs}&signature={sig}"
+        http_get = self._transport or _default_readonly_http_get
+        resp = http_get("GET", url, {"X-MBX-APIKEY": self.api_key}, self.timeout_sec)
+        status_code = int(getattr(resp, "status_code", 0))
+        body = getattr(resp, "body", None)
+        if status_code != 200 or not isinstance(body, list):
+            raise RuntimeError(f"Binance REST positionRisk failed: status={status_code}, body={body!r}")
+        qty_map: dict[str, float] = {}
+        for row in body:
+            if not isinstance(row, dict):
+                continue
+            sym = str(row.get("symbol", "")).upper().strip()
+            amt = _safe_finite_float(row.get("positionAmt"))
+            if sym and amt is not None and abs(amt) > 1e-9:
+                qty_map[sym] = abs(amt)
+        return RemotePositionsSnapshot(
+            positions_by_symbol=qty_map,
+            source="binance_rest_fapi_v2_positionRisk",
+            verified=True,
+            note="verified_via_binance_rest",
+        )
+
+
+def check_reconcile_and_halt(
+    *,
+    fsm_store: Any,
+    correlation_guard: Any,
+    remote_qty_by_symbol: dict[str, float],
+    now_utc: datetime,
+    stop_event: asyncio.Event,
+    on_alert: Callable[[str, str], None] | None = None,
+    qty_tol: float = 1e-6,
+) -> Any:
+    """
+    S6-4: Reconcile local FSM against an independent remote position map.
+    When drift exceeds qty_tol -> IMMEDIATELY halt engine (lock kill switch + set stop_event)
+    AND emit critical red-light alert (never log-and-keep-trading).
+    """
+    rep = fsm_store.reconcile_positions(
+        remote_qty_by_symbol=remote_qty_by_symbol,
+        now_utc=now_utc,
+        qty_tol=qty_tol,
+    )
+    if rep.drift_detected:
+        detail = (
+            f"phantom={rep.phantom_remote_symbols}, "
+            f"missing={rep.missing_remote_symbols}, "
+            f"mismatch={rep.qty_mismatch_symbols}"
+        )
+        correlation_guard.force_manual_kill_lock(now_utc, reason=f"reconcile_drift_halt: {detail}")
+        stop_event.set()
+        title = "🛑 [HALT] 10s 對帳偵測到倉位漂移，已停機並鎖死開倉"
+        logger.critical("%s | %s", title, detail)
+        if on_alert is not None:
+            on_alert(title, detail)
+    return rep
+
+
+def configure_rotating_file_logger(
+    log_dir: Path | str,
+    *,
+    name: str = "scalablex.sandbox",
+    filename: str = "sandbox.log",
+    max_bytes: int = 10 * 1024 * 1024,
+    backup_count: int = 5,
+) -> logging.Logger:
+    """S6-6: Configure bounded RotatingFileHandler so 24/7 daemon logs never exhaust disk."""
+    from logging.handlers import RotatingFileHandler
+
+    ldir = Path(log_dir)
+    ldir.mkdir(parents=True, exist_ok=True)
+    log_path = ldir / filename
+
+    lg = logging.getLogger(name)
+    lg.setLevel(logging.INFO)
+    # Remove stale file handlers pointing to the same logger name to keep setup idempotent
+    for existing in list(lg.handlers):
+        if isinstance(existing, RotatingFileHandler):
+            lg.removeHandler(existing)
+            existing.close()
+    handler = RotatingFileHandler(
+        log_path,
+        maxBytes=max(128, int(max_bytes)),
+        backupCount=max(1, int(backup_count)),
+        encoding="utf-8",
+    )
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    lg.addHandler(handler)
+    return lg
+
+
+async def supervise_daemon_tasks(
+    tasks: dict[str, asyncio.Task[Any]],
+    *,
+    stop_event: asyncio.Event,
+    on_failure: Callable[[str, BaseException], None] | None = None,
+) -> None:
+    """
+    S6-6: Fail-closed task supervisor replacing bare `asyncio.gather()`.
+    If ANY child task crashes (or exits unexpectedly while stop_event is not set), immediately
+    fires on_failure alert, sets stop_event, cancels all sibling tasks cleanly, and re-raises.
+    """
+    if not tasks:
+        return
+    name_by_task = {t: name for name, t in tasks.items()}
+    pending: set[asyncio.Task[Any]] = set(tasks.values())
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done:
+                tname = name_by_task[finished]
+                exc = finished.exception() if not finished.cancelled() else None
+                if exc is not None:
+                    stop_event.set()
+                    logger.critical("Supervised daemon task '%s' crashed: %s: %s", tname, type(exc).__name__, exc)
+                    if on_failure is not None:
+                        on_failure(tname, exc)
+                    for sib in pending:
+                        sib.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise exc
+                if not stop_event.is_set():
+                    err = RuntimeError(f"Supervised daemon task '{tname}' exited unexpectedly before stop_event")
+                    stop_event.set()
+                    logger.critical("%s", err)
+                    if on_failure is not None:
+                        on_failure(tname, err)
+                    for sib in pending:
+                        sib.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    raise err
+    except asyncio.CancelledError:
+        stop_event.set()
+        for t in tasks.values():
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+        raise
+
+
+class SandboxNautilusRuntime:
+    """
+    S6-5 Option (ii): Live Nautilus Trader 1.231.0 StrictSandboxExecutionClient runtime bridge.
+    Genuinely instantiates, connects, feeds incoming WS OrderBookDelta / TradeTick events into
+    StrictSandboxExecutionClient (with Mode A prob_fill_on_limit=0.0, L2_MBP, queue_position=True,
+    and async 250ms latency), and disconnects cleanly on shutdown.
+    """
+
+    def __init__(
+        self,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        symbols: list[str],
+        starting_balance_usdt: float = 1000.0,
+        simulated_latency_ms: float = 250.0,
+        venue: str = "BINANCE",
+    ) -> None:
+        from nautilus_trader.model.identifiers import TraderId
+        from nautilus_trader.portfolio.portfolio import Portfolio
+
+        from trading.data.hist_downloader import make_binance_perpetual_instrument
+
+        self.clock = LiveClock()
+        self.trader_id = TraderId("SANDBOX-MODE-A-001")
+        self.msgbus = MessageBus(trader_id=self.trader_id, clock=self.clock)
+        self.cache = Cache()
+        self.portfolio = Portfolio(msgbus=self.msgbus, cache=self.cache, clock=self.clock)
+        self.instruments: dict[str, Any] = {}
+        for raw_sym in symbols:
+            sym = raw_sym.upper().strip()
+            if sym and sym not in self.instruments:
+                inst = make_binance_perpetual_instrument(sym, price_precision=4, size_precision=3, ts_ns=1_000)
+                self.cache.add_instrument(inst)
+                self.instruments[sym] = inst
+
+        cfg = SandboxExecutionClientConfig(
+            venue=venue,
+            starting_balances=[f"{starting_balance_usdt:.2f} USDT"],
+            oms_type="NETTING",
+            account_type="MARGIN",
+            default_leverage=Decimal("1"),
+            book_type="L2_MBP",
+            trade_execution=True,
+        )
+        self.client = StrictSandboxExecutionClient(
+            loop=loop,
+            portfolio=self.portfolio,
+            msgbus=self.msgbus,
+            cache=self.cache,
+            clock=self.clock,
+            config=cfg,
+            simulated_latency_ms=simulated_latency_ms,
+        )
+        self.connected: bool = False
+        self.deltas_forwarded: int = 0
+        self.trades_forwarded: int = 0
+        self._seq: int = 0
+
+    def connect(self) -> None:
+        if not self.connected:
+            self.client.connect()
+            self.connected = True
+
+    def disconnect(self) -> None:
+        if self.connected:
+            self.client.disconnect()
+            self.connected = False
+
+    def _ensure_instrument(self, sym: str) -> Any:
+        from trading.data.hist_downloader import make_binance_perpetual_instrument
+
+        key = sym.upper().strip()
+        inst = self.instruments.get(key)
+        if inst is None:
+            inst = make_binance_perpetual_instrument(key, price_precision=4, size_precision=3, ts_ns=1_000)
+            self.cache.add_instrument(inst)
+            self.instruments[key] = inst
+        return inst
+
+    def on_depth20(
+        self,
+        symbol: str,
+        bids: list[Any],
+        asks: list[Any],
+        ts_ns: int,
+    ) -> None:
+        if not self.connected:
+            return
+        from nautilus_trader.model.data import BookOrder, OrderBookDelta
+        from nautilus_trader.model.enums import BookAction, OrderSide, RecordFlag
+        from nautilus_trader.model.objects import Price, Quantity
+
+        inst = self._ensure_instrument(symbol)
+        self._seq += 1
+        self.client.on_data(OrderBookDelta.clear(inst.id, self._seq, ts_ns, ts_ns))
+        levels: list[tuple[OrderSide, float, float]] = []
+        for entry in bids or []:
+            if len(entry) >= 2:
+                px = _safe_finite_float(entry[0])
+                q = _safe_finite_float(entry[1])
+                if px is not None and px > 0.0 and q is not None and q > 0.0:
+                    levels.append((OrderSide.BUY, px, q))
+        for entry in asks or []:
+            if len(entry) >= 2:
+                px = _safe_finite_float(entry[0])
+                q = _safe_finite_float(entry[1])
+                if px is not None and px > 0.0 and q is not None and q > 0.0:
+                    levels.append((OrderSide.SELL, px, q))
+        if not levels:
+            return
+        for idx, (side, px, q) in enumerate(levels):
+            flags = int(RecordFlag.F_SNAPSHOT | (RecordFlag.F_LAST if idx == len(levels) - 1 else 0))
+            delta = OrderBookDelta(
+                inst.id,
+                BookAction.ADD,
+                BookOrder(side, Price(px, inst.price_precision), Quantity(q, inst.size_precision), idx + 1),
+                flags,
+                self._seq,
+                ts_ns,
+                ts_ns,
+            )
+            self.client.on_data(delta)
+            self.deltas_forwarded += 1
+
+    def on_agg_trade(
+        self,
+        symbol: str,
+        price: float,
+        qty: float,
+        is_buyer_maker: bool,
+        ts_ns: int,
+        trade_id: str,
+    ) -> None:
+        if not self.connected:
+            return
+        from nautilus_trader.model.data import TradeTick
+        from nautilus_trader.model.enums import AggressorSide
+        from nautilus_trader.model.identifiers import TradeId
+        from nautilus_trader.model.objects import Price, Quantity
+
+        inst = self._ensure_instrument(symbol)
+        tick = TradeTick(
+            instrument_id=inst.id,
+            price=Price(price, inst.price_precision),
+            size=Quantity(qty, inst.size_precision),
+            aggressor_side=AggressorSide.SELLER if is_buyer_maker else AggressorSide.BUYER,
+            trade_id=TradeId(str(trade_id)[:36]),
+            ts_event=ts_ns,
+            ts_init=ts_ns,
+        )
+        self.client.on_data(tick)
+        self.trades_forwarded += 1
+
+
 class SandboxWsEventHandler:
     """
     Fail-closed WebSocket event dispatcher for Mode A Shadow Paper engine:
@@ -349,6 +740,9 @@ class SandboxWsEventHandler:
         the WS loop, never substitutes 0.0 for NaN, increments explicit isolation counters, and alerts.
       - S5-4: Always uses wall-clock receipt time (`clock()`) as 'now' (NEVER `ev.event_time_ms`),
         forwarding both `event_ts_utc` and `received_at_utc` for BTC freshness & skew tracking.
+      - S6-5(ii): Optionally forwards live depth20 / agg_trade directly to SandboxNautilusRuntime
+        (StrictSandboxExecutionClient).
+      - S6-6: Strictly blocks benchmark-only symbols (BTCUSDT) from force_order entry pathways.
     """
 
     def __init__(
@@ -356,11 +750,13 @@ class SandboxWsEventHandler:
         *,
         simulator: Any,
         funding_tracker: Any,
+        nautilus_runtime: SandboxNautilusRuntime | None = None,
         clock: Callable[[], datetime] | None = None,
         on_alert: Callable[[str, str], None] | None = None,
     ) -> None:
         self.simulator = simulator
         self.funding_tracker = funding_tracker
+        self.nautilus_runtime = nautilus_runtime
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._on_alert = on_alert
         self.candle_state: dict[str, dict[str, Any]] = {}
@@ -368,6 +764,7 @@ class SandboxWsEventHandler:
         self.last_ws_event_mono: float = 0.0
         self.isolated_btc_nan_count: int = 0
         self.isolated_malformed_events_count: int = 0
+        self.blocked_benchmark_events_count: int = 0
         self.last_isolation_reason: str | None = None
 
     def _emit_alert(self, title: str, description: str) -> None:
@@ -388,6 +785,7 @@ class SandboxWsEventHandler:
 
     def handle_event(self, ev: Any) -> None:
         from trading.execution.mode_a_simulator import ReplayEvent
+        from trading.harness.order_guard import BENCHMARK_ONLY_SYMBOLS
 
         self.events_processed += 1
         self.last_ws_event_mono = time.monotonic()
@@ -395,6 +793,7 @@ class SandboxWsEventHandler:
         received_dt = self._clock()
         if received_dt.tzinfo is None:
             received_dt = received_dt.replace(tzinfo=timezone.utc)
+        ts_ns = int(received_dt.timestamp() * 1_000_000_000)
 
         try:
             event_dt = datetime.fromtimestamp(float(ev.event_time_ms) / 1000.0, tz=timezone.utc)
@@ -416,6 +815,10 @@ class SandboxWsEventHandler:
                 return
 
             if ev.stream_type == "force_order":
+                # S6-6: Benchmark-only symbols (BTCUSDT) MUST NEVER trigger trading entries!
+                if sym in BENCHMARK_ONLY_SYMBOLS:
+                    self.blocked_benchmark_events_count += 1
+                    return
                 notional = _safe_finite_float(rec.get("notional_usdt"))
                 side = str(rec.get("side", "")).upper()
                 if notional is None or notional <= 0.0:
@@ -441,6 +844,10 @@ class SandboxWsEventHandler:
                 }
                 if rec.get("bids"):
                     payload["bids"] = rec["bids"]
+                if rec.get("asks"):
+                    payload["asks"] = rec["asks"]
+                if self.nautilus_runtime is not None and (rec.get("bids") or rec.get("asks")):
+                    self.nautilus_runtime.on_depth20(sym, rec.get("bids") or [], rec.get("asks") or [], ts_ns)
                 self.simulator.process_event(ReplayEvent(received_dt, "depth", sym, payload))
                 return
 
@@ -477,6 +884,11 @@ class SandboxWsEventHandler:
                     notional = _safe_finite_float(rec.get("notional_usdt"))
                     qty = (notional / px) if (notional is not None and notional > 0.0) else None
                 is_bm = bool(rec.get("is_buyer_maker", False))
+
+                if self.nautilus_runtime is not None and qty is not None and math.isfinite(qty) and qty > 0.0:
+                    self.nautilus_runtime.on_agg_trade(
+                        sym, px, qty, is_bm, ts_ns, getattr(ev, "dedup_key", f"{sym}-{ts_ns}")
+                    )
 
                 # Build causal 1-minute bar for RollingATR using validated finite prices only
                 minute_bucket = int(ev.event_time_ms) // 60_000
@@ -515,21 +927,29 @@ async def run_shadow_paper_daemon(
     risk_limits_path: Path | str = "config/risk_limits.yaml",
     symbols: list[str] | None = None,
     duration_sec: float | None = None,
+    remote_position_provider: Any = None,
 ) -> dict[str, Any]:
     """
     Boot the $1,000U Mode A Shadow Paper engine:
-      1. Validate all YAML numeric fields are finite (refuse startup on NaN/Inf).
-      2. Recover any unfinished WAL FSM positions in < 3s.
-      3. Wire FundingTracker, KellyGuard, CorrelationGuard, OrderGuard, RolloutLogger, DeepBidStrategyLogic.
-      4. Stream live mainnet WS (/public/stream + /market/stream) with receipt-time BTC freshness & NaN isolation.
-      5. Emit periodic heartbeats, BTC feed stall cancels, and 10-second reconciliation logs.
+      1. Validate all YAML numeric fields are finite & meet Mode A floors + mainnet WS host allowlist.
+      2. Configure RotatingFileHandler log rotation under storage/logs.
+      3. Recover unfinished WAL FSM positions against an INDEPENDENT remote snapshot (NEVER local self-reconcile!).
+      4. Wire real Nautilus 1.231.0 StrictSandboxExecutionClient via SandboxNautilusRuntime (S6-5(ii)).
+      5. Supervise WS recorder + heartbeat/reconcile tasks with fail-closed drift halt & BTC stall cancel.
     """
+    import os
+
+    from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
+    from ops.notifier_discord import DiscordWebhookNotifier
+    from ops.supervisor import acquire_single_engine_pid_lock, release_single_engine_pid_lock
+    from rsi_core.chain import ReleaseChain
     from trading.data.funding_tracker import FundingTracker
     from trading.data.live_recorder import (
         LiveMarketRecorder,
         RecorderConfig,
         _load_symbols_for_cli,
     )
+    from trading.execution.mode_a_simulator import ModeAExecutionSimulator
     from trading.harness.order_guard import ExecutionMode, OrderGuard
     from trading.harness.rollout_logger import RolloutLogger, init_state_db
     from trading.strategies.base_strategy import (
@@ -548,6 +968,8 @@ async def run_shadow_paper_daemon(
     paths = s_raw["paths"]
     sim = s_raw["execution_sim"]
     b_cfg = s_raw["binance"]
+
+    configure_rotating_file_logger(paths["logs_dir"])
 
     db_path = init_state_db(paths["state_db"])
     tracker = FundingTracker(db_path)
@@ -569,13 +991,12 @@ async def run_shadow_paper_daemon(
         bucket_hours=int(s_raw["pairing"]["bucket_hours"]),
     )
     fsm_store = PositionStateMachineStore(db_path)
-    recovery = fsm_store.recover_open_positions(datetime.now(timezone.utc))
+    boot_now = datetime.now(timezone.utc)
+    recovery = fsm_store.recover_open_positions(boot_now, resting_timeout_sec=60.0)
 
     params = DeepBidStrategyParams(
-        stop_loss_penalty_slippage=float(sim["stop_loss_penalty_slippage"]),
+        stop_loss_penalty_slippage=strict_cfg.stop_loss_penalty_slippage,
     )
-    from rsi_core.chain import ReleaseChain
-
     release_chain = ReleaseChain(
         record_path=paths.get("commits_file", "rsi_core/commits.jsonl"),
         harness_dir="trading/harness",
@@ -593,9 +1014,6 @@ async def run_shadow_paper_daemon(
         risk_limits_hash=disk_hashes["risk_limits_hash"],
     )
 
-    from ops.emergency import EmergencyExecutor, SandboxFsmBrokerAdapter
-    from ops.notifier_discord import DiscordWebhookNotifier
-
     notifier = DiscordWebhookNotifier.from_env()
 
     def _send_alert_sync(title: str, desc: str) -> None:
@@ -612,9 +1030,9 @@ async def run_shadow_paper_daemon(
         fsm_store=fsm_store,
         coordinator=coordinator,
         correlation_guard=corr,
-        maker_fee_rate=float(sim["maker_fee_rate"]),
-        taker_fee_rate=float(sim["taker_fee_rate"]),
-        slippage_rate=float(sim["stop_loss_penalty_slippage"]),
+        maker_fee_rate=strict_cfg.maker_fee_rate,
+        taker_fee_rate=strict_cfg.taker_fee_rate,
+        slippage_rate=strict_cfg.stop_loss_penalty_slippage,
     )
     emergency_executor = EmergencyExecutor(
         broker=broker_adapter,
@@ -623,11 +1041,19 @@ async def run_shadow_paper_daemon(
         notifier=notifier,
     )
 
-    from trading.execution.mode_a_simulator import ModeAExecutionSimulator
-
-    boot_now = datetime.now(timezone.utc)
-    # Resolve any stuck transient FSM states (CANCELING / ERROR_RETRY / PLACING / expired RESTING)
-    fsm_store.resolve_recovered_stuck_states(remote_qty_by_symbol=fsm_store.active_in_position_qty(), now_utc=boot_now)
+    # S6-4: Independent remote position snapshot on boot (NEVER self-reconcile local FSM vs local FSM!)
+    provider = remote_position_provider or BinanceRestPositionProvider(
+        api_key=os.environ.get("BINANCE_API_KEY", ""),
+        api_secret=os.environ.get("BINANCE_API_SECRET", ""),
+        base_url=str(b_cfg.get("rest_base_url", "https://fapi.binance.com")),
+    )
+    remote_boot_snap = provider.fetch_remote_positions()
+    fsm_store.resolve_recovered_stuck_states(
+        remote_qty_by_symbol=remote_boot_snap.positions_by_symbol,
+        now_utc=boot_now,
+        closing_timeout_sec=300.0,
+        resting_timeout_sec=float(params.order_resting_timeout_sec),
+    )
 
     # R1 post-restart locked flatten confirmation: if kill switch is already locked on boot, flatten & cancel!
     if corr.is_kill_switch_locked(boot_now):
@@ -669,8 +1095,9 @@ async def run_shadow_paper_daemon(
         fsm_store=fsm_store,
         order_guard=order_guard,
         simulated_latency_ms=strict_cfg.simulated_latency_ms,
-        maker_fee_rate=float(sim["maker_fee_rate"]),
-        taker_fee_rate=float(sim["taker_fee_rate"]),
+        decision_latency_ms=strict_cfg.decision_latency_ms,
+        maker_fee_rate=strict_cfg.maker_fee_rate,
+        taker_fee_rate=strict_cfg.taker_fee_rate,
         initial_equity_usdt=kelly.current_equity_usdt,
         order_notional_usdt=None,  # dynamically tracks KellyGuard.current_cap_usdt
         on_btc_crash_cb=_on_sim_btc_crash,
@@ -679,20 +1106,34 @@ async def run_shadow_paper_daemon(
         on_malformed_event_cb=lambda msg: _send_alert_sync("⚠️ 模擬器隔離異常行情事件", msg),
     )
     broker_adapter.set_price_provider(simulator._ref_price)
-    simulator.sync_recovered_exchange_positions(fsm_store.active_in_position_qty())
+    # Only seed independent simulator exchange ledger if remote snapshot itself was independently verified!
+    if remote_boot_snap.verified:
+        simulator.sync_recovered_exchange_positions(remote_boot_snap.positions_by_symbol)
+
+    # S6-5(ii): Instantiate and connect REAL Nautilus StrictSandboxExecutionClient runtime
+    loop = asyncio.get_running_loop()
+    nautilus_runtime = SandboxNautilusRuntime(
+        loop=loop,
+        symbols=list(target_syms) + list(bench_syms),
+        starting_balance_usdt=strict_cfg.starting_balance_usdt,
+        simulated_latency_ms=strict_cfg.simulated_latency_ms,
+        venue=strict_cfg.venue,
+    )
+    nautilus_runtime.connect()
 
     reconcile_count = 0
     heartbeat_path = Path(paths["logs_dir"]) / "engine_heartbeat.json"
     ws_handler = SandboxWsEventHandler(
         simulator=simulator,
         funding_tracker=tracker,
+        nautilus_runtime=nautilus_runtime,
         clock=lambda: datetime.now(timezone.utc),
         on_alert=_send_alert_sync,
     )
 
     rec_cfg = RecorderConfig(
-        ws_public_url=str(b_cfg["ws_public_url"]),
-        ws_market_url=str(b_cfg["ws_market_url"]),
+        ws_public_url=strict_cfg.ws_public_url,
+        ws_market_url=strict_cfg.ws_market_url,
         ws_reconnect_hours=float(b_cfg["ws_reconnect_hours"]),
         parquet_flush_interval_sec=float(b_cfg["parquet_flush_interval_sec"]),
         data_retention_days=int(b_cfg["data_retention_days"]),
@@ -734,7 +1175,6 @@ async def run_shadow_paper_daemon(
                     reason=ks_live.reason,
                     lock_kill_switch=True,
                 )
-            # If kill switch became locked externally (e.g. Discord /kill), enforce flatten immediately
             elif corr.is_kill_switch_locked(now_dt) and (
                 broker_adapter.get_open_order_count() > 0 or broker_adapter.get_open_position_count() > 0
             ):
@@ -743,33 +1183,35 @@ async def run_shadow_paper_daemon(
                     lock_kill_switch=True,
                 )
 
-            # R4 P0 #16: Real reconciliation against independent simulated exchange ledger (NEVER local vs local!)
-            reconcile_rep = fsm_store.reconcile_positions(
+            # S6-4: Real reconciliation against independent simulated exchange ledger; drift HALTS + ALERTS!
+            reconcile_rep = check_reconcile_and_halt(
+                fsm_store=fsm_store,
+                correlation_guard=corr,
                 remote_qty_by_symbol=simulator.exchange_positions_qty(),
                 now_utc=now_dt,
+                stop_event=stop_event,
+                on_alert=_send_alert_sync,
             )
             reconcile_count += 1
             if reconcile_rep.drift_detected:
-                notifier.send_sync(
-                    "alerts",
-                    title="⚠️ 10s 對帳偵測到倉位漂移 (Reconcile Drift)",
-                    description=(
-                        f"phantom={reconcile_rep.phantom_remote_symbols}, "
-                        f"missing={reconcile_rep.missing_remote_symbols}, "
-                        f"mismatch={reconcile_rep.qty_mismatch_symbols}"
-                    ),
-                    color=0xE74C3C,
-                )
+                recorder.stop()
+                break
 
             ws_live = ws_handler.last_ws_event_mono > 0.0 and (time.monotonic() - ws_handler.last_ws_event_mono) <= 30.0
             write_heartbeat(
                 heartbeat_path,
                 extra={
                     "mode": "sandbox_mode_a",
+                    "nautilus_client_connected": nautilus_runtime.connected,
+                    "nautilus_deltas_forwarded": nautilus_runtime.deltas_forwarded,
+                    "nautilus_trades_forwarded": nautilus_runtime.trades_forwarded,
+                    "boot_remote_reconcile_source": remote_boot_snap.source,
+                    "boot_remote_reconcile_verified": remote_boot_snap.verified,
                     "ws_connected": ws_live,
                     "btc_feed_fresh": feed_health.fresh,
                     "isolated_btc_nan_count": ws_handler.isolated_btc_nan_count,
                     "isolated_malformed_events_count": ws_handler.isolated_malformed_events_count,
+                    "blocked_benchmark_events_count": ws_handler.blocked_benchmark_events_count,
                     "paused": corr.is_paused(),
                     "kill_switch_locked": corr.is_kill_switch_locked(now_dt),
                     "reconcile_drift": reconcile_rep.drift_detected,
@@ -785,33 +1227,46 @@ async def run_shadow_paper_daemon(
             except asyncio.TimeoutError:
                 continue
 
-    import os
-
-    from ops.supervisor import acquire_single_engine_pid_lock, release_single_engine_pid_lock
-
     pid_lock_path = Path(paths["logs_dir"]) / "engine.pid.lock"
     pid_lock_handle = acquire_single_engine_pid_lock(pid_lock_path, os.getpid())
 
     rec_task = asyncio.create_task(recorder.run())
     hb_task = asyncio.create_task(_heartbeat_and_reconcile_loop())
-    try:
-        if duration_sec is not None and duration_sec > 0:
+    timer_task: asyncio.Task[Any] | None = None
+    if duration_sec is not None and duration_sec > 0:
+
+        async def _stop_after_duration() -> None:
             await asyncio.sleep(duration_sec)
             stop_event.set()
             recorder.stop()
-        await asyncio.gather(rec_task, hb_task)
-    except asyncio.CancelledError:
-        stop_event.set()
-        recorder.stop()
-        await asyncio.gather(rec_task, hb_task, return_exceptions=True)
-        raise
+
+        timer_task = asyncio.create_task(_stop_after_duration())
+
+    try:
+        supervised = {"recorder": rec_task, "heartbeat": hb_task}
+        await supervise_daemon_tasks(
+            supervised,
+            stop_event=stop_event,
+            on_failure=lambda name, exc: _send_alert_sync(
+                f"🛑 [CRITICAL] 引擎子任務異常終止 ({name})",
+                f"{type(exc).__name__}: {exc}",
+            ),
+        )
     finally:
+        if timer_task is not None and not timer_task.done():
+            timer_task.cancel()
+            await asyncio.gather(timer_task, return_exceptions=True)
+        nautilus_runtime.disconnect()
         release_single_engine_pid_lock(pid_lock_path, expected_pid=os.getpid(), lock_handle=pid_lock_handle)
 
     return {
         "symbols": target_syms,
         "recovered_positions": len(recovery.recovered_positions),
         "recovery_elapsed_ms": recovery.elapsed_ms,
+        "boot_remote_reconcile_source": remote_boot_snap.source,
+        "boot_remote_reconcile_verified": remote_boot_snap.verified,
+        "nautilus_deltas_forwarded": nautilus_runtime.deltas_forwarded,
+        "nautilus_trades_forwarded": nautilus_runtime.trades_forwarded,
         "events_processed": ws_handler.events_processed,
         "isolated_btc_nan_count": ws_handler.isolated_btc_nan_count,
         "reconcile_count": reconcile_count,

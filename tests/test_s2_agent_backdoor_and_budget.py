@@ -382,14 +382,23 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         clock_fn=lambda: "2026-12-26",
     )
     tok_invoked = 0
+    in_flight = 0
+    peak_in_flight = 0
+    tok_blocked = 0
     tok_lock = threading.Lock()
     barrier2 = threading.Barrier(20)
+    release_winners = threading.Event()
 
     def slow_tok_invoker(prompt: str, schema_text: str) -> ModelReply:
-        nonlocal tok_invoked
+        nonlocal tok_invoked, in_flight, peak_in_flight
         with tok_lock:
             tok_invoked += 1
-        time.sleep(0.05)
+            in_flight += 1
+            peak_in_flight = max(peak_in_flight, in_flight)
+        # Hold winners open until all 18 contenders have hit BudgetExceededError (deterministic, no sleep race)
+        release_winners.wait(timeout=2.0)
+        with tok_lock:
+            in_flight -= 1
         return ModelReply(
             text=json.dumps({"cause": "uncertain", "confidence": 0.4, "explanation": "ok"}),
             input_tokens=1_000,
@@ -397,6 +406,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         )
 
     def tok_worker(i: int) -> None:
+        nonlocal tok_blocked
         barrier2.wait()
         try:
             run_structured_diagnosis(
@@ -408,7 +418,10 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
                 max_schema_retries=0,
             )
         except BudgetExceededError:
-            pass
+            with tok_lock:
+                tok_blocked += 1
+                if tok_blocked >= 18:
+                    release_winners.set()
 
     threads2 = [threading.Thread(target=tok_worker, args=(i,)) for i in range(20)]
     for t in threads2:
@@ -416,7 +429,9 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
     for t in threads2:
         t.join()
 
+    assert peak_in_flight <= 2, f"Peak concurrent token reservations exceeded cap! peak_in_flight={peak_in_flight}"
     assert tok_invoked <= 2, f"Concurrent token reservations exceeded cap! tok_invoked={tok_invoked}"
+    assert tok_blocked == 18
     tok_st = ledger_tok.load()
     assert tok_st.reserved_calls == 0
     assert tok_st.reserved_tokens == 0

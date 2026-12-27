@@ -370,6 +370,158 @@ class RolloutLogger:
         os.replace(tmp_json, final_json)
         return record
 
+    def get_rollout(self, rollout_id: str) -> RolloutRecord | None:
+        """Load an already-persisted RolloutRecord from SQLite (or JSON sidecar for extra fields)."""
+        with self._connect() as conn:
+            _ensure_rollout_columns(conn)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM rollouts WHERE rollout_id = ?", (rollout_id,)).fetchone()
+        if row is None:
+            return None
+        json_path = self.rollouts_dir / str(row["trade_date_cst"]) / f"{rollout_id}.json"
+        sidecar: dict[str, Any] = {}
+        if json_path.exists():
+            try:
+                loaded = json.loads(json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    sidecar = loaded
+            except Exception:
+                sidecar = {}
+        notional = float(row["notional_usdt"] or 0.0)
+        entry_px = float(sidecar.get("entry_price") or 0.0)
+        exit_px = float(sidecar.get("exit_price") or 0.0)
+        qty = float(sidecar.get("qty") or 0.0)
+        return RolloutRecord(
+            rollout_id=str(row["rollout_id"]),
+            trade_date_cst=str(row["trade_date_cst"]),
+            trade_date_utc=str(row["trade_date_utc"]),
+            bucket_window_id=str(row["bucket_window_id"]),
+            symbol=str(row["symbol"]),
+            entry_ts_utc=str(row["entry_ts_utc"]),
+            exit_ts_utc=str(row["exit_ts_utc"]),
+            exit_reason=str(row["exit_reason"]),
+            entry_price=entry_px,
+            exit_price=exit_px,
+            qty=qty,
+            notional_usdt=notional,
+            gross_pnl_usdt=float(row["gross_pnl_usdt"]),
+            fee_usdt=float(row["fee_usdt"]),
+            funding_usdt=float(row["funding_usdt"]),
+            funding_interval_hours=int(row["funding_interval_hours"]),
+            net_pnl_usdt=float(row["net_pnl_usdt"]),
+            r_multiple=float(row["r_multiple"]),
+            bucket=str(row["bucket"]),
+            reviewed=int(row["reviewed"]),
+            strategy_version=str(row["strategy_version"]),
+            harness_hash=str(row["harness_hash"]),
+            memory_hash=str(row["memory_hash"]),
+            risk_limits_hash=str(row["risk_limits_hash"] or ""),
+            funding_events=list(sidecar.get("funding_events") or []),
+            metadata=dict(sidecar.get("metadata") or {}),
+        )
+
+    def ensure_rollout_json(self, record: RolloutRecord) -> Path:
+        """Materialize final rollout JSON atomically if a crash occurred between DB commit and os.replace."""
+        day_dir = self.rollouts_dir / record.trade_date_cst
+        day_dir.mkdir(parents=True, exist_ok=True)
+        final_json = day_dir / f"{record.rollout_id}.json"
+        tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
+        if not final_json.exists():
+            if tmp_json.exists():
+                os.replace(tmp_json, final_json)
+            else:
+                with open(tmp_json, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(asdict(record), indent=2, ensure_ascii=False))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_json, final_json)
+        elif tmp_json.exists():
+            tmp_json.unlink(missing_ok=True)
+        return final_json
+
+    def log_rollout_idempotent(
+        self,
+        *,
+        rollout_id: str,
+        symbol: str,
+        side: str,
+        entry_price: float,
+        exit_price: float,
+        qty: float,
+        entry_ts_utc: datetime,
+        exit_ts_utc: datetime,
+        exit_reason: str,
+        fee_usdt: float,
+        strategy_version: str,
+        harness_hash: str,
+        memory_hash: str,
+        risk_limits_hash: str | None = None,
+        funding_rates_by_ts_ms: Mapping[int, float] | None = None,
+        mark_prices_by_ts_ms: Mapping[int, float] | None = None,
+        fallback_funding_rate: float | None = None,
+        override_funding_usdt: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> tuple[RolloutRecord, bool]:
+        """
+        S6-3 crash-safe idempotent dual-write settlement:
+          - Returns (record, already_existed).
+          - If rollout_id already committed in SQLite (e.g., crash after DB commit before JSON rename
+            or before FSM CLOSING->CLOSED), loads the canonical DB record, guarantees final JSON exists
+            on disk without modifying DB, and returns (canonical_record, True).
+        """
+        existing = self.get_rollout(rollout_id)
+        if existing is not None:
+            # Fill in price/qty for sidecar reconstruction if JSON was lost before os.replace
+            enriched = RolloutRecord(
+                **{
+                    **asdict(existing),
+                    "entry_price": existing.entry_price or float(entry_price),
+                    "exit_price": existing.exit_price or float(exit_price),
+                    "qty": existing.qty or float(qty),
+                }
+            )
+            self.ensure_rollout_json(enriched)
+            return enriched, True
+        try:
+            rec = self.log_rollout(
+                rollout_id=rollout_id,
+                symbol=symbol,
+                side=side,
+                entry_price=entry_price,
+                exit_price=exit_price,
+                qty=qty,
+                entry_ts_utc=entry_ts_utc,
+                exit_ts_utc=exit_ts_utc,
+                exit_reason=exit_reason,
+                fee_usdt=fee_usdt,
+                strategy_version=strategy_version,
+                harness_hash=harness_hash,
+                memory_hash=memory_hash,
+                risk_limits_hash=risk_limits_hash,
+                funding_rates_by_ts_ms=funding_rates_by_ts_ms,
+                mark_prices_by_ts_ms=mark_prices_by_ts_ms,
+                fallback_funding_rate=fallback_funding_rate,
+                override_funding_usdt=override_funding_usdt,
+                metadata=metadata,
+            )
+            return rec, False
+        except ValueError as exc:
+            if "Duplicate rollout_id" not in str(exc):
+                raise
+            existing_race = self.get_rollout(rollout_id)
+            if existing_race is None:
+                raise
+            enriched_race = RolloutRecord(
+                **{
+                    **asdict(existing_race),
+                    "entry_price": existing_race.entry_price or float(entry_price),
+                    "exit_price": existing_race.exit_price or float(exit_price),
+                    "qty": existing_race.qty or float(qty),
+                }
+            )
+            self.ensure_rollout_json(enriched_race)
+            return enriched_race, True
+
     def list_unreviewed_bad_rollouts(
         self,
         *,

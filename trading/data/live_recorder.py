@@ -446,6 +446,32 @@ class ParquetBufferWriter:
         return removed
 
 
+ALLOWED_MAINNET_WS_HOSTS = frozenset({"fstream.binance.com"})
+
+
+def validate_mainnet_ws_url(url: str) -> str:
+    """
+    S6-6: Fail-closed verification that a WebSocket URL strictly uses wss:// and an
+    authorized Binance USDS-M mainnet host (fstream.binance.com), with no userinfo spoofing.
+    """
+    from urllib.parse import urlparse
+
+    raw = str(url or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "wss":
+        raise ValueError(f"Mainnet WS URL must use wss:// scheme (got {raw!r})")
+    if parsed.username or parsed.password:
+        raise ValueError(f"Mainnet WS URL must not embed credentials (got {raw!r})")
+    host = (parsed.hostname or "").lower().strip()
+    if host not in ALLOWED_MAINNET_WS_HOSTS:
+        raise ValueError(
+            f"Mainnet WS URL host {host!r} is not in authorized mainnet allowlist {sorted(ALLOWED_MAINNET_WS_HOSTS)}"
+        )
+    if not parsed.path or parsed.path == "/":
+        raise ValueError(f"Mainnet WS URL must include an explicit stream path (got {raw!r})")
+    return raw
+
+
 @dataclass
 class RecorderConfig:
     ws_public_url: str = DEFAULT_WS_PUBLIC_URL
@@ -458,6 +484,10 @@ class RecorderConfig:
     max_msg_per_sec: float = DEFAULT_MAX_MSG_PER_SEC
     handoff_confirm_timeout_sec: float = 15.0
     reconnect_backoff_sec: float = 2.0
+
+    def __post_init__(self) -> None:
+        validate_mainnet_ws_url(self.ws_public_url)
+        validate_mainnet_ws_url(self.ws_market_url)
 
 
 ConnectFn = Callable[[str], Coroutine[Any, Any, Any]]
