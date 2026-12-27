@@ -104,12 +104,13 @@ def test_parse_all_four_binance_ws_streams() -> None:
     assert ev_mark.record["funding_rate"] == pytest.approx(0.0001)
     assert ev_mark.record["next_funding_time_ms"] == 1796097600000
 
-    # 4. !forceOrder@arr
+    # 4. !forceOrder@arr (Binance 2026 USDS-M UM event includes st=1)
     liq_msg = {
         "stream": "!forceOrder@arr",
         "data": {
             "e": "forceOrder",
             "E": 1796083202000,
+            "st": 1,
             "o": {
                 "s": "WIFUSDT",
                 "S": "SELL",

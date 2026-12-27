@@ -204,6 +204,8 @@ class FundingTracker:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, FundingSchedule] = {}
+        self._adl_risk_cache: dict[str, str] = {}
+        self._adl_risk_updated_utc: datetime | None = None
         self._init_db()
         self._load_cache()
 
@@ -517,8 +519,123 @@ class FundingTracker:
             if own_session:
                 await session.close()
 
+    def estimate_expected_funding(
+        self,
+        *,
+        symbol: str,
+        notional_usdt: float,
+        side: str,
+        entry_ts_ms: int,
+        expected_hold_minutes: int,
+        explicit_rate: float | None = None,
+        explicit_rate_source: str | None = None,
+    ) -> "ExpectedFundingEstimate":
+        """
+        Compute expected funding cost snapshot for accounting at entry (Batch 1 #16a):
+          - Uses tracked `@markPrice` funding rate (`sched.last_funding_rate`) or an explicitly provided
+            audited rate — NEVER silently fabricates 0.0 when no funding rate has been observed.
+          - High-funding-rate entry rejection filtering is intentionally NOT performed here (deferred to EXP-02).
+        """
+        sym = symbol.upper().strip()
+        sched = self.get_schedule(sym)
+        interval_hours = sched.funding_interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS
+        hold_ms = max(0, int(expected_hold_minutes)) * 60_000
+        settlements = list_funding_timestamps_ms(
+            entry_ts_ms=entry_ts_ms,
+            exit_ts_ms=entry_ts_ms + hold_ms,
+            interval_hours=interval_hours,
+        )
+        rate: float | None
+        rate_source: str
+        if explicit_rate is not None and math.isfinite(explicit_rate):
+            rate = float(explicit_rate)
+            rate_source = str(explicit_rate_source or "explicit_rate").strip() or "explicit_rate"
+        elif sched.last_funding_rate is not None and math.isfinite(sched.last_funding_rate):
+            rate = float(sched.last_funding_rate)
+            rate_source = "tracked_mark_price_ws"
+        else:
+            return ExpectedFundingEstimate(
+                symbol=sym,
+                funding_rate=None,
+                funding_interval_hours=interval_hours,
+                settlements_within_ttl=len(settlements),
+                expected_settlement_funding_usdt=None,
+                prorata_funding_usdt=None,
+                rate_source="missing",
+            )
+
+        sign = 1.0 if side.upper().strip() in ("BUY", "LONG") else -1.0
+        # Signed cashflow convention matching calculate_funding_cashflow_usdt:
+        # LONG pays positive funding rate -> negative cashflow (-notional * rate)
+        settlement_cf = -sign * float(notional_usdt) * rate * float(len(settlements))
+        interval_ms = float(interval_hours * MS_PER_HOUR)
+        prorata_cf = -sign * float(notional_usdt) * rate * (float(hold_ms) / interval_ms) if interval_ms > 0.0 else 0.0
+        return ExpectedFundingEstimate(
+            symbol=sym,
+            funding_rate=rate,
+            funding_interval_hours=interval_hours,
+            settlements_within_ttl=len(settlements),
+            expected_settlement_funding_usdt=round(settlement_cf, 8),
+            prorata_funding_usdt=round(prorata_cf, 8),
+            rate_source=rate_source,
+        )
+
+    def update_adl_risk_ratings(
+        self,
+        ratings: Mapping[str, str],
+        *,
+        updated_at_utc: datetime | None = None,
+    ) -> int:
+        """Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings in tracker cache."""
+        updated = 0
+        for raw_sym, raw_rating in ratings.items():
+            sym = str(raw_sym).upper().strip()
+            if not sym:
+                continue
+            rating = str(raw_rating).strip().lower()
+            if rating not in ALLOWED_ADL_RISK_RATINGS:
+                raise ValueError(
+                    f"Invalid ADL rating {raw_rating!r} for {sym}; allowed={sorted(ALLOWED_ADL_RISK_RATINGS)}"
+                )
+            self._adl_risk_cache[sym] = rating
+            updated += 1
+        self._adl_risk_updated_utc = updated_at_utc or datetime.now(timezone.utc)
+        return updated
+
+    def get_adl_risk_rating(self, symbol: str) -> str | None:
+        return self._adl_risk_cache.get(symbol.upper().strip())
+
+    async def refresh_adl_risk_from_rest(
+        self,
+        rest_base_url: str = "https://fapi.binance.com",
+        proxy_url: str | None = None,
+        session: aiohttp.ClientSession | None = None,
+        *,
+        fetcher: Any = None,
+    ) -> dict[str, str]:
+        """Production refresh calling official `GET /fapi/v1/symbolAdlRisk` via `fetch_symbol_adl_risk`."""
+        fetch_fn = fetcher or fetch_symbol_adl_risk
+        ratings = await fetch_fn(rest_base_url=rest_base_url, proxy_url=proxy_url, session=session)
+        self.update_adl_risk_ratings(ratings)
+        return dict(ratings)
+
 
 ALLOWED_ADL_RISK_RATINGS = frozenset({"low", "medium", "high"})
+# 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
+PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT = 0.25
+
+
+@dataclass(frozen=True)
+class ExpectedFundingEstimate:
+    """Deterministic expected funding cost snapshot for accounting (never fabricates 0.0 when rate is missing)."""
+
+    symbol: str
+    funding_rate: float | None
+    funding_interval_hours: int
+    settlements_within_ttl: int
+    expected_settlement_funding_usdt: float | None
+    prorata_funding_usdt: float | None
+    rate_source: str
 
 
 @dataclass(frozen=True)
@@ -588,7 +705,7 @@ def assess_perpetual_tail_risk(
     block_on_medium_adl: bool = False,
     require_adl_rating: bool = False,
     liquidation_price: float | None = None,
-    min_liquidation_distance_pct: float = 0.25,
+    min_liquidation_distance_pct: float = PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT,
 ) -> PerpetualTailRiskReport:
     """
     Evaluate perpetual-specific tail risks absent in spot markets:
@@ -596,7 +713,9 @@ def assess_perpetual_tail_risk(
          wick/depeg traps where Mark-based liquidation/funding diverges sharply from Last trade price.
       2. Official Binance `GET /fapi/v1/symbolAdlRisk` rating (`high` unconditionally blocks new entries;
          when `require_adl_rating=True`, missing rating also fails closed).
-      3. Optional `1x` isolated liquidation distance check (`(mark_price - liquidation_price) / mark_price`).
+      3. Optional `1x` isolated liquidation distance check (`(mark_price - liquidation_price) / mark_price`);
+         `min_liquidation_distance_pct` defaults to PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT (0.25 暫定未經數據驗證，
+         錄盤後重估，不得弱化).
     """
     sym = str(symbol).upper().strip()
     if not sym:
@@ -643,8 +762,16 @@ def assess_perpetual_tail_risk(
         liq_px = float(liquidation_price)
         if not math.isfinite(liq_px) or liq_px < 0.0:
             raise ValueError(f"liquidation_price must be finite and >= 0, got {liquidation_price!r}")
-        if not math.isfinite(min_liquidation_distance_pct) or min_liquidation_distance_pct <= 0.0 or min_liquidation_distance_pct >= 1.0:
-            raise ValueError(f"min_liquidation_distance_pct must be in (0, 1), got {min_liquidation_distance_pct!r}")
+        if (
+            isinstance(min_liquidation_distance_pct, bool)
+            or not math.isfinite(min_liquidation_distance_pct)
+            or min_liquidation_distance_pct < PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT
+            or min_liquidation_distance_pct >= 1.0
+        ):
+            raise ValueError(
+                f"min_liquidation_distance_pct must be in [{PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT}, 1.0) "
+                f"(provisional anti-weakening floor), got {min_liquidation_distance_pct!r}"
+            )
         liq_dist = (mp - liq_px) / mp
         if liq_dist < min_liquidation_distance_pct:
             alerts.append(

@@ -416,13 +416,13 @@ class DeepBidStrategyLogic:
         # Perpetual tail-risk gate (Mark/Last divergence + Binance ADL risk + liquidation distance)
         if (
             mark_price is not None
-            or last_price is not None
             or adl_risk_rating is not None
             or liquidation_price is not None
             or require_adl_rating
         ):
             eff_mark = best_bid if mark_price is None else mark_price
-            eff_last = best_bid if last_price is None else last_price
+            # Only compare Mark vs Last divergence when a real mark_price observation exists
+            eff_last = (best_bid if last_price is None else last_price) if mark_price is not None else eff_mark
             tail_report = assess_perpetual_tail_risk(
                 symbol=sym,
                 mark_price=eff_mark,

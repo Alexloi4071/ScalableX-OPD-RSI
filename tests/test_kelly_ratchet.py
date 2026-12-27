@@ -160,7 +160,7 @@ def test_intraday_ratchet_blocks_scale_up_outside_03_cst_and_allows_scale_down(t
         )
     buckets = [f"2026-12-{1 + (i // 4):02d}_B{i % 4}" for i in range(40)]
     cand = [
-        {"rollout_id": f"C-{i}", "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT", "trade_date_utc": f"2026-12-{1 + (i // 4):02d}", "bucket_window_id": b, "net_pnl_usdt": 1.2, "strategy_version": "v1.1.0", "harness_hash": "h1", "memory_hash": "m1"}
+        {"rollout_id": f"C-{i}", "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT", "trade_date_utc": f"2026-12-{1 + (i // 4):02d}", "bucket_window_id": b, "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.30, "strategy_version": "v1.1.0", "harness_hash": "h1", "memory_hash": "m1"}
         for i, b in enumerate(buckets)
     ]
     inc = [

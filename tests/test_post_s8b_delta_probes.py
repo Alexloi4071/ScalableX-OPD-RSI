@@ -233,9 +233,13 @@ def test_probe_4_forged_reservation_and_negative_budget_ledger_fail_closed(tmp_p
 
 
 def test_probe_5_execution_mode_propagates_through_base_strategy_and_log_rollout_idempotent(tmp_path: Path) -> None:
-    class _LiveOkVerifier:
-        def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
-            return ExchangeAccountMode(symbol=symbol.upper(), leverage=1, margin_type="ISOLATED")
+    live_verifier = BinanceFuturesModeVerifier(
+        api_key="k",
+        api_secret="s",
+        transport=lambda m, u, h, t: type(
+            "_R", (), {"status_code": 200, "body": [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]}
+        )(),
+    )
 
     db_path = tmp_path / "live_exec.db"
     rollouts_dir = tmp_path / "rollouts"
@@ -246,7 +250,7 @@ def test_probe_5_execution_mode_propagates_through_base_strategy_and_log_rollout
         correlation_guard=CorrelationGuard(CorrelationLimits(), db_path=db_path, require_fresh_btc_feed=False),
         limits=OrderGuardLimits(live_capital_unlocked=True),
         execution_mode=ExecutionMode.LIVE_CANARY,
-        exchange_verifier=_LiveOkVerifier(),
+        exchange_verifier=live_verifier,
     )
     rl = RolloutLogger(db_path=db_path, rollouts_dir=rollouts_dir)
     coord = StrategyExecutionCoordinator(
@@ -486,7 +490,7 @@ def test_probe_7_real_caller_wiring_adl_dsr_mode_verifier_st_float_and_registry_
     reg_path = tmp_path / "reg_tamper.json"
     reg = Registry(reg_path, clock_fn=lambda: datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
     reg.add("EXP-T1", "c", "m", "p", "g", "w", "2027-01-15", paired_tasks=buckets)
-    pass_cand = [{**r, "net_pnl_usdt": 1.30} for r in cand_r]
+    pass_cand = [{**r, "net_pnl_usdt": 1.20 if idx % 2 == 0 else 1.40} for idx, r in enumerate(cand_r)]
     pass_out = judge_paired_rollouts(
         cand_rollouts=pass_cand, inc_rollouts=inc_r, locked_bucket_ids=buckets, kind="improve"
     )

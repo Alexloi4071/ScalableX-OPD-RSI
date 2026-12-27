@@ -523,7 +523,8 @@ class RolloutLogger:
         exit_px = float(row["exit_price"] if row["exit_price"] is not None else (sidecar.get("exit_price") or 0.0))
         qty = float(row["qty"] if row["qty"] is not None else (sidecar.get("qty") or 0.0))
         row_keys = row.keys()
-        exec_mode = str(row["execution_mode"] or "sandbox") if "execution_mode" in row_keys else "sandbox"
+        raw_exec_mode = row["execution_mode"] if "execution_mode" in row_keys else "sandbox"
+        exec_mode = normalize_execution_mode(raw_exec_mode if raw_exec_mode is not None else "sandbox")
         return RolloutRecord(
             rollout_id=str(row["rollout_id"]),
             trade_date_cst=str(row["trade_date_cst"]),
@@ -610,13 +611,19 @@ class RolloutLogger:
         S6-3 crash-safe idempotent dual-write settlement:
           - Returns (record, already_existed).
           - If rollout_id already committed in SQLite (e.g., crash after DB commit before JSON rename
-            or before FSM CLOSING->CLOSED), loads the canonical DB record, guarantees final JSON exists
-            on disk without modifying DB, and returns (canonical_record, True).
+            or before FSM CLOSING->CLOSED), loads the canonical DB record, verifies execution_mode matches
+            (fail-closed on replay mode mismatch), guarantees final JSON exists on disk without modifying DB,
+            and returns (canonical_record, True).
         """
         rollout_id = validate_rollout_id(rollout_id)
         norm_mode = normalize_execution_mode(execution_mode)
         existing = self.get_rollout(rollout_id)
         if existing is not None:
+            if existing.execution_mode != norm_mode:
+                raise ValueError(
+                    f"Idempotent replay execution_mode mismatch for {rollout_id!r}: "
+                    f"db={existing.execution_mode!r} != caller={norm_mode!r}"
+                )
             # Fill in price/qty for sidecar reconstruction if JSON was lost before os.replace
             enriched = RolloutRecord(
                 **{
@@ -661,6 +668,11 @@ class RolloutLogger:
             existing_race = self.get_rollout(rollout_id)
             if existing_race is None:
                 raise
+            if existing_race.execution_mode != norm_mode:
+                raise ValueError(
+                    f"Idempotent replay execution_mode mismatch for {rollout_id!r}: "
+                    f"db={existing_race.execution_mode!r} != caller={norm_mode!r}"
+                ) from exc
             enriched_race = RolloutRecord(
                 **{
                     **asdict(existing_race),

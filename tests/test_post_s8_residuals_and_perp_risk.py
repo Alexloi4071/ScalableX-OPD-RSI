@@ -63,7 +63,7 @@ def _build_authentic_passing_registry(path: Path) -> Registry:
             "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
             "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
             "bucket_window_id": bid,
-            "net_pnl_usdt": 1.30,
+            "net_pnl_usdt": 1.20 if i % 2 == 0 else 1.40,
             "strategy_version": "v2.0.0",
             "harness_hash": "h_test",
             "memory_hash": "m_test",
@@ -256,7 +256,10 @@ def test_decision2_hardcoded_dollar_ceilings_reject_yaml_tampering() -> None:
 def test_s1_3_order_guard_rejects_verifier_symbol_mismatch_and_verifier_from_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class _WrongSymbolVerifier:
+    class _WrongSymbolVerifier(BinanceFuturesModeVerifier):
+        def __init__(self) -> None:
+            super().__init__(api_key="k", api_secret="s")
+
         def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
             return ExchangeAccountMode(
                 symbol="BTCUSDT",  # mismatched on purpose!

@@ -112,14 +112,16 @@ class ModeAExecutionSimulator:
         coordinator: StrategyExecutionCoordinator,
         fsm_store: PositionStateMachineStore,
         order_guard: OrderGuard,
+        funding_tracker: Any = None,
         simulated_latency_ms: float = 250.0,
         decision_latency_ms: float = 0.0,
         maker_fee_rate: float = 0.0002,
         taker_fee_rate: float = 0.0005,
         initial_equity_usdt: float = 1000.0,
         order_notional_usdt: float | None = None,
-        default_funding_rate: float = 0.0,
+        default_funding_rate: float | None = None,
         default_queue_ahead_multiplier: float = 1.0,
+        require_adl_rating: bool = False,
         on_btc_crash_cb: Callable[[str], None] | None = None,
         on_btc_feed_stall_cb: Callable[[str], None] | None = None,
         on_kill_switch_cb: Callable[[str], None] | None = None,
@@ -152,12 +154,19 @@ class ModeAExecutionSimulator:
                 f"default_queue_ahead_multiplier must be finite > 0.0 (non-zero default required), "
                 f"got {default_queue_ahead_multiplier}"
             )
+        if default_funding_rate is not None and (
+            isinstance(default_funding_rate, bool) or not math.isfinite(float(default_funding_rate))
+        ):
+            raise ValueError(f"default_funding_rate must be finite or None, got {default_funding_rate!r}")
 
         self.params = params
         self.logic = logic
         self.coordinator = coordinator
         self.fsm_store = fsm_store
         self.order_guard = order_guard
+        self.funding_tracker = funding_tracker or getattr(
+            getattr(coordinator, "rollout_logger", None), "funding_tracker", None
+        )
         self.simulated_latency_ms = float(simulated_latency_ms)
         self.decision_latency_ms = float(decision_latency_ms)
         self.decision_latency_disclosure: str = (
@@ -170,8 +179,12 @@ class ModeAExecutionSimulator:
         self.taker_fee_rate = float(taker_fee_rate)
         self.equity_usdt = float(initial_equity_usdt)
         self.order_notional_usdt = order_notional_usdt
-        self.default_funding_rate = float(default_funding_rate)
+        # None by default so tracked @markPrice funding rates are used and missing rates fail closed (no 0.0 fallback!)
+        self.default_funding_rate: float | None = (
+            float(default_funding_rate) if default_funding_rate is not None else None
+        )
         self.default_queue_ahead_multiplier = float(default_queue_ahead_multiplier)
+        self.require_adl_rating = bool(require_adl_rating)
         self._on_btc_crash_cb = on_btc_crash_cb
         self._on_btc_feed_stall_cb = on_btc_feed_stall_cb
         self._on_kill_switch_cb = on_kill_switch_cb
@@ -182,6 +195,8 @@ class ModeAExecutionSimulator:
         self.isolated_malformed_events_count: int = 0
         # S6-1: Audit log whenever conservative non-zero default queue ahead is used
         self.queue_fallback_records: list[dict[str, Any]] = []
+        # Batch 1 (#17): Audit counter when perpetual tail-risk blocks an entry
+        self.blocked_tail_risk_entries: list[dict[str, Any]] = []
 
         # Independent simulated exchange ledger (NEVER copied from fsm_store!)
         self._exchange_positions_qty: dict[str, float] = {}
@@ -198,6 +213,9 @@ class ModeAExecutionSimulator:
         self._last_best_bid: dict[str, float] = {}
         self._last_price: dict[str, float] = {}
         self._last_mark_price: dict[str, float] = {}
+        self._last_liquidation_price: dict[str, float] = {}
+        self._adl_risk_by_symbol: dict[str, str] = {}
+        self._expected_funding_by_rollout: dict[str, dict[str, Any]] = {}
         self._last_queue_override: dict[str, float] = {}
         self._last_tp_queue_override: dict[str, float] = {}
         self._last_l2_bids: dict[str, list[tuple[float, float]]] = {}
@@ -206,6 +224,14 @@ class ModeAExecutionSimulator:
         self._last_event_ts: datetime | None = None
 
         self.completed_rollouts: list[RolloutRecord] = []
+
+    def _resolve_adl_risk_rating(self, sym: str) -> str | None:
+        key = sym.upper().strip()
+        if key in self._adl_risk_by_symbol:
+            return self._adl_risk_by_symbol[key]
+        if self.funding_tracker is not None and hasattr(self.funding_tracker, "get_adl_risk_rating"):
+            return self.funding_tracker.get_adl_risk_rating(key)
+        return None
 
     def exchange_positions_qty(self) -> dict[str, float]:
         """Return independent simulated exchange filled position quantities by symbol."""
@@ -403,6 +429,11 @@ class ModeAExecutionSimulator:
         exit_rate = self.maker_fee_rate if is_maker else self.taker_fee_rate
         exit_fee = exit_price * pos.qty * exit_rate
 
+        exit_meta = dict(metadata or {})
+        exp_funding = self._expected_funding_by_rollout.pop(rid, None)
+        if exp_funding is not None:
+            exit_meta["expected_funding_at_entry"] = exp_funding
+
         rec, settled_now = self.coordinator.finalize_exit_with_status(
             rollout_id=rid,
             exit_price=exit_price,
@@ -410,8 +441,8 @@ class ModeAExecutionSimulator:
             exit_reason=exit_reason,
             fee_usdt=entry_fee + exit_fee,
             fallback_funding_rate=self.default_funding_rate,
-            fallback_funding_source="simulator_default_funding_rate" if self.default_funding_rate is not None else None,
-            metadata=metadata,
+            fallback_funding_source="simulator_explicit_funding_rate" if self.default_funding_rate is not None else None,
+            metadata=exit_meta or None,
         )
         if not settled_now:
             self._open_positions.pop(rid, None)
@@ -469,6 +500,8 @@ class ModeAExecutionSimulator:
                 )
 
     def _try_new_entry(self, sym: str, ts: datetime) -> None:
+        from dataclasses import asdict
+
         from trading.harness.order_guard import BENCHMARK_ONLY_SYMBOLS
 
         if sym.upper().strip() in BENCHMARK_ONLY_SYMBOLS:
@@ -484,14 +517,43 @@ class ModeAExecutionSimulator:
         if last_exit is not None and ts <= last_exit:
             return
 
+        # Batch 1 (#17): Production caller genuinely forwards Mark/Last, ADL risk, and liquidation distance!
+        adl_rating = self._resolve_adl_risk_rating(sym)
         _, approval, pos = self.logic.evaluate_entry(
             symbol=sym,
             best_bid=self._last_best_bid[sym],
             equity_usdt=self.equity_usdt,
             order_notional_usdt=self._effective_order_notional(),
             now_utc=ts,
+            mark_price=self._last_mark_price.get(sym),
+            last_price=self._last_price.get(sym),
+            adl_risk_rating=adl_rating,
+            liquidation_price=self._last_liquidation_price.get(sym),
+            require_adl_rating=self.require_adl_rating,
         )
+        if approval is not None and not approval.approved and "perpetual_tail_risk_blocked" in approval.reason:
+            self.blocked_tail_risk_entries.append(
+                {
+                    "symbol": sym,
+                    "ts_utc": ts.isoformat(),
+                    "reason": approval.reason,
+                    "adl_risk_rating": adl_rating,
+                }
+            )
+            return
         if approval and approval.approved and pos is not None and pos.entry_price is not None and pos.qty is not None:
+            # Batch 1 (#16a): Snapshot deterministic expected funding cost into accounting (no 0.0 fabrication!)
+            if self.funding_tracker is not None and hasattr(self.funding_tracker, "estimate_expected_funding"):
+                est = self.funding_tracker.estimate_expected_funding(
+                    symbol=sym,
+                    notional_usdt=pos.entry_price * pos.qty,
+                    side=pos.side,
+                    entry_ts_ms=int(ts.timestamp() * 1000),
+                    expected_hold_minutes=self.params.ttl_minutes,
+                    explicit_rate=self.default_funding_rate,
+                    explicit_rate_source="simulator_explicit_funding_rate" if self.default_funding_rate is not None else None,
+                )
+                self._expected_funding_by_rollout[pos.rollout_id] = asdict(est)
             self.fsm_store.transition(pos.rollout_id, PositionState.RESTING, ts)
             q_ahead = self._estimate_queue_ahead(sym, pos.entry_price, ordered_qty=pos.qty)
             self._resting_orders[pos.rollout_id] = _SimRestingOrder(
@@ -533,6 +595,28 @@ class ModeAExecutionSimulator:
 
         # Advance due cancels, resting expiries, BTC stall cancels, and TTL barriers on EVERY event
         self._process_due_actions(ts)
+
+        if ev.event_type == "adl_risk":
+            from trading.data.funding_tracker import ALLOWED_ADL_RISK_RATINGS
+
+            ratings_map = p.get("ratings")
+            if isinstance(ratings_map, dict):
+                for k_sym, k_val in ratings_map.items():
+                    norm_r = str(k_val).strip().lower()
+                    if norm_r in ALLOWED_ADL_RISK_RATINGS:
+                        self._adl_risk_by_symbol[str(k_sym).upper().strip()] = norm_r
+                if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
+                    self.funding_tracker.update_adl_risk_ratings(self._adl_risk_by_symbol, updated_at_utc=ts)
+            else:
+                raw_r = p.get("adl_risk", p.get("adl_risk_rating"))
+                if raw_r is not None:
+                    norm_r = str(raw_r).strip().lower()
+                    if norm_r not in ALLOWED_ADL_RISK_RATINGS:
+                        raise ValueError(f"Invalid adl_risk event value {raw_r!r} for {sym}")
+                    self._adl_risk_by_symbol[sym] = norm_r
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
+                        self.funding_tracker.update_adl_risk_ratings({sym: norm_r}, updated_at_utc=ts)
+            return
 
         if ev.event_type == "btc_price":
             raw_px = p.get("price")
@@ -589,6 +673,41 @@ class ModeAExecutionSimulator:
             if mp <= 0.0 or not math.isfinite(mp):
                 return
             self._last_mark_price[sym] = mp
+            # Forward live/replayed funding_rate into FundingTracker so actual settlement uses observed rates
+            raw_fr = p.get("funding_rate")
+            if raw_fr is not None and not isinstance(raw_fr, bool):
+                try:
+                    fr_val = float(raw_fr)
+                except (TypeError, ValueError):
+                    fr_val = float("nan")
+                if math.isfinite(fr_val) and self.funding_tracker is not None and hasattr(
+                    self.funding_tracker, "apply_mark_price_event"
+                ):
+                    self.funding_tracker.apply_mark_price_event(
+                        {
+                            "symbol": sym,
+                            "mark_price": mp,
+                            "funding_rate": fr_val,
+                            "event_time_ms": int(p.get("event_time_ms") or int(ts.timestamp() * 1000)),
+                            "next_funding_time_ms": p.get("next_funding_time_ms"),
+                        },
+                        now_utc=ts,
+                    )
+            raw_liq = p.get("liquidation_price")
+            if raw_liq is not None and not isinstance(raw_liq, bool):
+                try:
+                    liq_val = float(raw_liq)
+                except (TypeError, ValueError):
+                    liq_val = float("nan")
+                if math.isfinite(liq_val) and liq_val >= 0.0:
+                    self._last_liquidation_price[sym] = liq_val
+            raw_adl = p.get("adl_risk", p.get("adl_risk_rating"))
+            if raw_adl is not None:
+                from trading.data.funding_tracker import ALLOWED_ADL_RISK_RATINGS
+
+                norm_r = str(raw_adl).strip().lower()
+                if norm_r in ALLOWED_ADL_RISK_RATINGS:
+                    self._adl_risk_by_symbol[sym] = norm_r
             # 1. Execute any due delayed market exits at mark price
             self._execute_due_pending_exits_for_symbol(sym, mp, ts)
             # 2. Check HARD_STOP & TTL_FLATTEN on mark_price (allow_tp=False: Maker TP needs actual trade!)

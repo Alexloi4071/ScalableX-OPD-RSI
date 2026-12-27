@@ -56,7 +56,21 @@ HARD_MAX_KELLY_FRACTION: float = 0.25
 HARD_MAX_KELLY_ORDER_PCT: float = 0.08
 HARD_MIN_CANARY_TRADES: int = 40
 HARD_MIN_CANARY_DAYS: int = 10
+HARD_MAX_HARD_STOP_PCT: float = 0.025
 LIVE_EXECUTION_MODES: tuple[str, ...] = ("live_canary", "live_production")
+ALLOWED_KELLY_EXECUTION_MODES: frozenset[str] = frozenset({"sandbox", "testnet", "live_canary", "live_production"})
+
+
+def _normalize_kelly_execution_mode(mode: Any) -> str:
+    if hasattr(mode, "value") and isinstance(getattr(mode, "value"), str):
+        raw = str(getattr(mode, "value")).strip().lower()
+    elif isinstance(mode, str):
+        raw = mode.strip().lower()
+    else:
+        raise ValueError(f"Invalid execution_mode type {type(mode).__name__!r}")
+    if raw not in ALLOWED_KELLY_EXECUTION_MODES:
+        raise ValueError(f"Invalid execution_mode {mode!r}; allowed={sorted(ALLOWED_KELLY_EXECUTION_MODES)}")
+    return raw
 
 
 def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
@@ -64,7 +78,8 @@ def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
     S1-2 / S3-3 Fail-closed proof check against `rsi_core/registry.json`:
     Returns True ONLY if at least one selected entry carries a cryptographically verified
     `gate_summary` (decision_digest + all REQUIRED_GATE_NAMES + positive trades/coverage +
-    row_integrity_sha256 + paired_tasks_sha256 binding). Rejects hand-forged dicts!
+    mandatory non-empty row_integrity_sha256 + paired_tasks_sha256 binding).
+    Deleting `row_integrity_sha256` from disk fails closed immediately (closing #13).
     """
     from rsi_core.judge import verify_persisted_gate_summary
     from rsi_core.registry import Registry
@@ -95,10 +110,12 @@ def verify_registry_four_gates(registry_path: Path | str | None) -> bool:
         if not is_selected:
             continue
 
+        # Fail-closed (#13): row_integrity_sha256 is MANDATORY on every selected entry; stripping it fails!
         stored_row_hash = entry.get("row_integrity_sha256")
-        if stored_row_hash is not None:
-            if str(stored_row_hash) != Registry._row_integrity_sha256(entry):
-                continue
+        if not isinstance(stored_row_hash, str) or len(stored_row_hash.strip()) != 64:
+            continue
+        if stored_row_hash.strip() != Registry._row_integrity_sha256(entry):
+            continue
 
         gs = entry.get("gate_summary")
         if not verify_persisted_gate_summary(gs):
@@ -171,6 +188,86 @@ def verify_canary_proof_from_sources(
     if not four_gates:
         return False, prog, "four_gates_proof_missing_or_failed"
     return True, prog, "proof_verified"
+
+
+def recompute_kelly_cap_from_db(
+    db_path: Path | str,
+    *,
+    limits: "KellyLimits",
+    equity_usdt: float,
+    canary: "CanaryProgress",
+    require_live_execution_mode: bool = False,
+    execution_mode: str = "sandbox",
+) -> float:
+    """
+    Recompute the exact authoritative quarter-Kelly cap directly from persisted SQLite `rollouts`
+    so a tampered DB `allowed_order_cap_usdt` cannot inflate order size above the true Kelly formula
+    even when unlock proofs pass (#38).
+    """
+    p_db = Path(db_path)
+    if not p_db.exists():
+        return 0.0
+    with sqlite3.connect(p_db) as conn:
+        has_rollouts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
+        ).fetchone()
+        if has_rollouts is None:
+            return 0.0
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
+        where = (
+            " WHERE LOWER(TRIM(execution_mode)) IN ('live_canary', 'live_production')"
+            if (require_live_execution_mode and "execution_mode" in cols)
+            else ""
+        )
+        if require_live_execution_mode and "execution_mode" not in cols:
+            return 0.0
+        if "notional_usdt" in cols and "return_pct" in cols:
+            rows = conn.execute(
+                f"SELECT net_pnl_usdt, notional_usdt, return_pct FROM rollouts{where} ORDER BY exit_ts_utc ASC"
+            ).fetchall()
+        else:
+            rows = [
+                (r[0], None, None)
+                for r in conn.execute(f"SELECT net_pnl_usdt FROM rollouts{where} ORDER BY exit_ts_utc ASC").fetchall()
+            ]
+    if not rows:
+        return 0.0
+    win_rets: list[float] = []
+    loss_rets: list[float] = []
+    for raw_pnl, raw_notional, raw_ret in rows:
+        pnl = float(raw_pnl)
+        if raw_ret is not None:
+            ret = float(raw_ret)
+        else:
+            notional = (
+                float(raw_notional)
+                if (raw_notional is not None and float(raw_notional) > 0.0)
+                else limits.canary_order_usdt
+            )
+            ret = pnl / notional if notional > 0.0 else 0.0
+        if ret > 0.0:
+            win_rets.append(ret)
+        elif ret < 0.0:
+            loss_rets.append(abs(ret))
+    if not win_rets:
+        return 0.0
+    avg_w = sum(win_rets) / float(len(win_rets))
+    if not loss_rets:
+        # 100% historical win rate (e.g. 40/40 wins): apply conservative Laplace shrinkage with 1 pseudo-loss at hard stop
+        win_rate = len(win_rets) / float(len(rows) + 1)
+        avg_l = limits.default_hard_stop_pct
+    else:
+        win_rate = len(win_rets) / float(len(rows))
+        avg_l = sum(loss_rets) / float(len(loss_rets))
+    return compute_kelly_from_returns(
+        equity_usdt=equity_usdt,
+        win_rate=win_rate,
+        avg_win_return_pct=avg_w,
+        avg_loss_return_pct=avg_l,
+        canary=canary,
+        limits=limits,
+        execution_mode=execution_mode,
+    ).capped_notional_usdt
 
 
 def validate_finite_yaml_tree(data: Any, *, source: str = "yaml", _prefix: str = "") -> None:
@@ -286,7 +383,13 @@ class KellyLimits:
             strict_min=True,
         )
         require_int_in_range("ratchet_scale_up_hour_cst", self.ratchet_scale_up_hour_cst, min_value=0, max_value=23)
-        require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
+        require_finite_float(
+            "default_hard_stop_pct",
+            self.default_hard_stop_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_HARD_STOP_PCT,
+            strict_min=True,
+        )
 
     @classmethod
     def from_yaml(cls, path: Path | str = "config/risk_limits.yaml") -> "KellyLimits":
@@ -304,7 +407,13 @@ class KellyLimits:
             kelly_max_order_pct=require_finite_float("position_sizing.kelly_max_order_pct", ps["kelly_max_order_pct"], min_value=0.0, max_value=1.0, strict_min=True),
             kelly_max_order_usdt=require_finite_float("position_sizing.kelly_max_order_usdt", ps["kelly_max_order_usdt"], min_value=0.0, strict_min=True),
             ratchet_scale_up_hour_cst=require_int_in_range("position_sizing.ratchet_scale_up_hour_cst", ps["ratchet_scale_up_hour_cst"], min_value=0, max_value=23),
-            default_hard_stop_pct=require_finite_float("rollout_and_loss_budget.default_hard_stop_pct", rlb.get("default_hard_stop_pct", 0.025), min_value=0.0, max_value=1.0, strict_min=True),
+            default_hard_stop_pct=require_finite_float(
+                "rollout_and_loss_budget.default_hard_stop_pct",
+                rlb.get("default_hard_stop_pct", 0.025),
+                min_value=0.0,
+                max_value=HARD_MAX_HARD_STOP_PCT,
+                strict_min=True,
+            ),
         )
 
 
@@ -356,6 +465,7 @@ def compute_kelly_from_returns(
     avg_loss_return_pct: float,
     canary: CanaryProgress,
     limits: KellyLimits,
+    execution_mode: str = "sandbox",
 ) -> KellyComputation:
     """
     Dimensionally-correct Kelly sizing for finite stop-loss positions:
@@ -363,15 +473,19 @@ def compute_kelly_from_returns(
       Log-wealth growth: g(f_notional) = p * ln(1 + f_notional * W) + q * ln(1 - f_notional * L).
       Optimal notional fraction of equity:
           f_notional* = p / L - q / W = (p - q / b) / L = f_risk* / L.
-      - Before canary unlock: hard-capped at min(canary_order_usdt, equity_usdt).
+      - live_production mode with zero trades or un-unlocked canary: ALWAYS $0.00 (fail-closed).
+      - shadow/sandbox/testnet/live_canary before unlock: hard-capped at min(canary_order_usdt, equity_usdt) ($20U).
       - After canary unlock: if edge <= 0 (f_notional* <= 0) or invalid/non-finite inputs -> $0.00 (fail-closed).
         Otherwise equity * kelly_fraction * f_notional*, capped at min($80, equity * 8%).
     """
+    norm_mode = _normalize_kelly_execution_mode(execution_mode)
     unlocked = canary.is_unlocked(limits)
     if not math.isfinite(equity_usdt) or equity_usdt <= 0.0:
         return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, unlocked)
 
     if not unlocked:
+        if norm_mode == "live_production":
+            return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, False)
         canary_cap = round(min(limits.canary_order_usdt, equity_usdt), 4)
         return KellyComputation(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, canary_cap, canary_cap, False)
 
@@ -435,6 +549,7 @@ def compute_kelly_from_r_multiples(
     risk_pct_per_r: float,
     canary: CanaryProgress,
     limits: KellyLimits,
+    execution_mode: str = "sandbox",
 ) -> KellyComputation:
     """
     Dimensionless R-multiple Kelly sizing (100% invariant to historical USDT order sizes):
@@ -455,6 +570,7 @@ def compute_kelly_from_r_multiples(
             avg_loss_return_pct=0.0,
             canary=canary,
             limits=limits,
+            execution_mode=execution_mode,
         )
     return compute_kelly_from_returns(
         equity_usdt=equity_usdt,
@@ -463,6 +579,7 @@ def compute_kelly_from_r_multiples(
         avg_loss_return_pct=avg_loss_r * risk_pct_per_r,
         canary=canary,
         limits=limits,
+        execution_mode=execution_mode,
     )
 
 
@@ -477,13 +594,22 @@ def compute_quarter_kelly_cap_usdt(
     avg_win_r: float | None = None,
     avg_loss_r: float | None = None,
     risk_pct_per_r: float | None = None,
+    execution_mode: str = "sandbox",
+    allow_zero_trade_canary_starter: bool = False,
 ) -> float:
     """
     Deterministically compute target single-order notional cap (USDT) using dimensionless
     returns (avg_win_return_pct, avg_loss_return_pct) or R-multiples (avg_win_r, avg_loss_r, risk_pct_per_r).
+
+    Zero-trade / empty-return policy (Alex Decision #3):
+      - `live_production`: ALWAYS 0.0 (fail-closed) when trades == 0 or return/R inputs are missing.
+      - `sandbox` / `testnet` / `live_canary`: when `allow_zero_trade_canary_starter=True` and canary is not
+        yet unlocked (e.g. 0-trade day in 03:10 job), returns starter cap min($20U, equity_usdt);
+        direct calls with missing return/R inputs default to `allow_zero_trade_canary_starter=False` -> 0.0.
     """
     lim = limits or KellyLimits()
     can = canary or CanaryProgress(completed_trades=0, distinct_trade_days=0, four_gates_passed=False)
+    norm_mode = _normalize_kelly_execution_mode(execution_mode)
 
     if avg_win_r is not None or avg_loss_r is not None:
         if avg_win_r is None or avg_loss_r is None:
@@ -497,9 +623,18 @@ def compute_quarter_kelly_cap_usdt(
             risk_pct_per_r=r_pct,
             canary=can,
             limits=lim,
+            execution_mode=norm_mode,
         ).capped_notional_usdt
 
     if avg_win_return_pct is None or avg_loss_return_pct is None:
+        if (
+            allow_zero_trade_canary_starter
+            and norm_mode != "live_production"
+            and not can.is_unlocked(lim)
+            and math.isfinite(equity_usdt)
+            and equity_usdt > 0.0
+        ):
+            return round(min(lim.canary_order_usdt, equity_usdt), 4)
         return 0.0
 
     return compute_kelly_from_returns(
@@ -509,6 +644,7 @@ def compute_quarter_kelly_cap_usdt(
         avg_loss_return_pct=avg_loss_return_pct,
         canary=can,
         limits=lim,
+        execution_mode=norm_mode,
     ).capped_notional_usdt
 
 
@@ -523,7 +659,7 @@ def is_scale_up_window_cst(now_utc: datetime, limits: KellyLimits) -> bool:
 class KellyGuard:
     """
     Enforces canary cap, 1/4 Kelly cap, 03:00-03:59 CST one-way scale-up ratchet,
-    and boot-time re-verification of Stage 3 unlock proofs (never trusting DB flag alone).
+    and boot-time re-verification + recomputation of Stage 3 unlock proofs (never trusting DB flag or cap alone).
     """
 
     def __init__(
@@ -534,11 +670,15 @@ class KellyGuard:
         registry_path: Path | str | None = None,
         *,
         require_live_execution_mode: bool = False,
+        execution_mode: str = "sandbox",
     ) -> None:
         self.limits = limits
         self.db_path = Path(db_path) if db_path is not None else None
         self.registry_path = Path(registry_path) if registry_path is not None else None
-        self.require_live_execution_mode = bool(require_live_execution_mode)
+        self.execution_mode: str = _normalize_kelly_execution_mode(execution_mode)
+        self.require_live_execution_mode = bool(
+            require_live_execution_mode or self.execution_mode in LIVE_EXECUTION_MODES
+        )
         if initial_cap_usdt is not None:
             init_cap = require_finite_float(
                 "initial_cap_usdt",
@@ -546,10 +686,11 @@ class KellyGuard:
                 min_value=0.0,
                 max_value=limits.kelly_max_order_usdt,
             )
-            # Before DB proof verification, cap cannot start above canary cap
-            self.current_cap_usdt: float = min(init_cap, limits.canary_order_usdt)
+            # Before DB proof verification: live_production starts fail-closed at 0.0; canary/shadow capped at $20U
+            pre_boot_ceiling = 0.0 if self.execution_mode == "live_production" else limits.canary_order_usdt
+            self.current_cap_usdt: float = min(init_cap, pre_boot_ceiling)
         else:
-            self.current_cap_usdt = limits.canary_order_usdt
+            self.current_cap_usdt = 0.0 if self.execution_mode == "live_production" else limits.canary_order_usdt
         self.current_equity_usdt: float = limits.initial_equity_usdt
         self.canary_unlocked: bool = False
         self.unlock_revoked_reason: str | None = None
@@ -586,12 +727,12 @@ class KellyGuard:
             db_unlocked = bool(int(row[2] or 0))
             self.canary_unlocked = db_unlocked
 
-            # S1-2 (hardened fail-closed): ALWAYS re-verify authoritative proofs at boot whenever
-            # DB claims canary_unlocked=True OR allowed_order_cap_usdt > canary cap ($20U)!
-            # Never skip just because registry_path=None or rollouts table is absent.
-            if db_unlocked or self.current_cap_usdt > self.limits.canary_order_usdt + 1e-9:
+            # S1-2 + #38 (hardened fail-closed): ALWAYS re-verify authoritative proofs at boot whenever
+            # DB claims canary_unlocked=True OR allowed_order_cap_usdt > pre-unlock starter ceiling!
+            pre_unlock_ceiling = 0.0 if self.execution_mode == "live_production" else self.limits.canary_order_usdt
+            if db_unlocked or self.current_cap_usdt > pre_unlock_ceiling + 1e-9:
                 eff_registry = self.registry_path or Path("rsi_core/registry.json")
-                proof_ok, _, reason = verify_canary_proof_from_sources(
+                proof_ok, canary_prog, reason = verify_canary_proof_from_sources(
                     self.db_path,
                     eff_registry,
                     self.limits,
@@ -600,7 +741,11 @@ class KellyGuard:
                 if not proof_ok:
                     self.canary_unlocked = False
                     self.unlock_revoked_reason = f"boot_proof_reverification_failed: {reason}"
-                    clamped_cap = round(min(self.limits.canary_order_usdt, max(0.0, self.current_equity_usdt)), 4)
+                    clamped_cap = (
+                        0.0
+                        if self.execution_mode == "live_production"
+                        else round(min(self.limits.canary_order_usdt, max(0.0, self.current_equity_usdt)), 4)
+                    )
                     self.current_cap_usdt = clamped_cap
                     self._persist_state(
                         self.current_equity_usdt,
@@ -609,7 +754,8 @@ class KellyGuard:
                         canary_unlocked=False,
                     )
                 else:
-                    # Even when proofs pass, NEVER trust an uncapped/tampered DB cap > Kelly hard ceiling!
+                    # #38: Even when proofs pass, RECOMPUTE the exact quarter-Kelly cap from persisted
+                    # rollouts in SQLite (NEVER trust a tampered DB cap just because it sits <= $80 ceiling!).
                     hard_ceiling = round(
                         min(
                             self.limits.kelly_max_order_usdt,
@@ -617,10 +763,23 @@ class KellyGuard:
                         ),
                         4,
                     )
-                    if not math.isfinite(self.current_cap_usdt) or self.current_cap_usdt < 0.0 or self.current_cap_usdt > hard_ceiling + 1e-9:
+                    recomputed_cap = recompute_kelly_cap_from_db(
+                        self.db_path,
+                        limits=self.limits,
+                        equity_usdt=self.current_equity_usdt,
+                        canary=canary_prog,
+                        require_live_execution_mode=self.require_live_execution_mode,
+                        execution_mode=self.execution_mode,
+                    )
+                    auth_ceiling = round(min(hard_ceiling, recomputed_cap), 4)
+                    if (
+                        not math.isfinite(self.current_cap_usdt)
+                        or self.current_cap_usdt < 0.0
+                        or self.current_cap_usdt > auth_ceiling + 1e-9
+                    ):
                         clamped = max(
                             0.0,
-                            min(self.current_cap_usdt if math.isfinite(self.current_cap_usdt) else 0.0, hard_ceiling),
+                            min(self.current_cap_usdt if math.isfinite(self.current_cap_usdt) else 0.0, auth_ceiling),
                         )
                         self.current_cap_usdt = round(clamped, 4)
                         self._persist_state(
@@ -682,7 +841,7 @@ class KellyGuard:
     ) -> KellyUpdateDecision:
         """
         Apply the one-way intraday ratchet:
-          - Hard-clamp proposed_cap_usdt by canary / 8% / $80U ceiling first.
+          - Hard-clamp proposed_cap_usdt by canary / 8% / $80U ceiling first (0.0 in un-unlocked live_production).
           - If clamped > current_cap_usdt and NOT in 03:00-03:59 CST -> REJECT scale-up, keep current_cap_usdt.
           - Decreasing or maintaining cap is ALWAYS allowed at any hour.
         """
@@ -702,11 +861,12 @@ class KellyGuard:
         prev_cap = self.current_cap_usdt
         unlocked = canary.is_unlocked(self.limits)
 
-        ceiling = (
-            min(self.limits.kelly_max_order_usdt, max(0.0, equity_usdt) * self.limits.kelly_max_order_pct)
-            if unlocked
-            else min(self.limits.canary_order_usdt, max(0.0, equity_usdt))
-        )
+        if unlocked:
+            ceiling = min(self.limits.kelly_max_order_usdt, max(0.0, equity_usdt) * self.limits.kelly_max_order_pct)
+        elif self.execution_mode == "live_production":
+            ceiling = 0.0
+        else:
+            ceiling = min(self.limits.canary_order_usdt, max(0.0, equity_usdt))
         clamped = round(max(0.0, min(float(proposed_cap_usdt), ceiling)), 4)
 
         if clamped > prev_cap + 1e-9:
@@ -762,9 +922,11 @@ class KellyGuard:
         avg_win_r: float | None = None,
         avg_loss_r: float | None = None,
         risk_pct_per_r: float | None = None,
+        execution_mode: str | None = None,
     ) -> KellyUpdateDecision:
         can = canary or CanaryProgress(completed_trades=0, distinct_trade_days=0, four_gates_passed=False)
         ts_utc = now_utc or datetime.now(timezone.utc)
+        eff_mode = _normalize_kelly_execution_mode(execution_mode or self.execution_mode)
         target = compute_quarter_kelly_cap_usdt(
             equity_usdt=equity_usdt,
             win_rate=win_rate,
@@ -775,6 +937,8 @@ class KellyGuard:
             avg_win_r=avg_win_r,
             avg_loss_r=avg_loss_r,
             risk_pct_per_r=risk_pct_per_r,
+            execution_mode=eff_mode,
+            allow_zero_trade_canary_starter=(eff_mode != "live_production"),
         )
         return self.update_cap(
             proposed_cap_usdt=target,

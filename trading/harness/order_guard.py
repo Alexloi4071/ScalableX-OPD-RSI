@@ -189,6 +189,11 @@ class BinanceFuturesModeVerifier:
 BENCHMARK_ONLY_SYMBOLS = frozenset({"BTCUSDT"})
 
 
+HARD_MAX_HARD_STOP_PCT: float = 0.025
+HARD_MAX_TTL_MINUTES: int = 240
+HARD_MAX_APPROVAL_TTL_SEC: float = 15.0
+
+
 @dataclass(frozen=True)
 class OrderGuardLimits:
     required_leverage: int = HARDCODED_REQUIRED_LEVERAGE
@@ -216,9 +221,21 @@ class OrderGuardLimits:
                 f"Immutable harness violation: live_capital_unlocked must be strictly bool "
                 f"(got {type(self.live_capital_unlocked).__name__})"
             )
-        require_finite_float("default_hard_stop_pct", self.default_hard_stop_pct, min_value=0.0, max_value=1.0, strict_min=True)
-        require_int_in_range("max_ttl_minutes", self.max_ttl_minutes, min_value=1)
-        require_finite_float("approval_ttl_sec", self.approval_ttl_sec, min_value=0.0, strict_min=True)
+        require_finite_float(
+            "default_hard_stop_pct",
+            self.default_hard_stop_pct,
+            min_value=0.0,
+            max_value=HARD_MAX_HARD_STOP_PCT,
+            strict_min=True,
+        )
+        require_int_in_range("max_ttl_minutes", self.max_ttl_minutes, min_value=1, max_value=HARD_MAX_TTL_MINUTES)
+        require_finite_float(
+            "approval_ttl_sec",
+            self.approval_ttl_sec,
+            min_value=0.0,
+            max_value=HARD_MAX_APPROVAL_TTL_SEC,
+            strict_min=True,
+        )
         require_finite_float("min_notional_usdt", self.min_notional_usdt, min_value=0.0, strict_min=True)
 
     @classmethod
@@ -262,7 +279,20 @@ class OrderGuardLimits:
                 "rollout_and_loss_budget.default_hard_stop_pct",
                 rlb["default_hard_stop_pct"],
                 min_value=0.0,
-                max_value=1.0,
+                max_value=HARD_MAX_HARD_STOP_PCT,
+                strict_min=True,
+            ),
+            max_ttl_minutes=require_int_in_range(
+                "rollout_and_loss_budget.max_ttl_minutes",
+                rlb.get("max_ttl_minutes", HARD_MAX_TTL_MINUTES),
+                min_value=1,
+                max_value=HARD_MAX_TTL_MINUTES,
+            ),
+            approval_ttl_sec=require_finite_float(
+                "rollout_and_loss_budget.approval_ttl_sec",
+                rlb.get("approval_ttl_sec", HARD_MAX_APPROVAL_TTL_SEC),
+                min_value=0.0,
+                max_value=HARD_MAX_APPROVAL_TTL_SEC,
                 strict_min=True,
             ),
             product_type=product_type,
@@ -376,10 +406,11 @@ class OrderGuard:
                 "caller-supplied strings are forbidden."
             )
         if execution_mode.is_live:
-            if exchange_verifier is None or isinstance(exchange_verifier, SandboxModeVerifier):
+            if not isinstance(exchange_verifier, BinanceFuturesModeVerifier):
                 raise ValueError(
-                    "Live/production OrderGuard requires a real ExchangeModeVerifier; "
-                    "None or SandboxModeVerifier is forbidden."
+                    "Live/production OrderGuard requires a real BinanceFuturesModeVerifier "
+                    f"(ExchangeModeVerifier allowlist; got {type(exchange_verifier).__name__}); "
+                    "None, SandboxModeVerifier, and duck-typed stubs are forbidden."
                 )
         self.kelly_guard = kelly_guard
         self.correlation_guard = correlation_guard
@@ -419,6 +450,7 @@ class OrderGuard:
                 db_path=db_path,
                 registry_path=registry_path,
                 require_live_execution_mode=execution_mode.is_live,
+                execution_mode=execution_mode.value,
             ),
             correlation_guard=CorrelationGuard(
                 c_limits,
@@ -679,10 +711,14 @@ class OrderGuard:
         if actual_hash != rec.intent_hash:
             return False, "intent_hash_mismatch_after_approval"
 
-        # S1-3: Mandatory authoritative exchange leverage / margin_type verification (fail-closed)
-        if self.execution_mode.is_live and isinstance(self.exchange_verifier, SandboxModeVerifier):
-            self.release_reservation(approval_token, reason="sandbox_verifier_forbidden", now_utc=now_utc)
-            return False, "exchange_mode_verification_failed: SandboxModeVerifier forbidden in live mode"
+        # S1-3 / #18: Mandatory authoritative BinanceFuturesModeVerifier in live mode (fail-closed against stubs)
+        if self.execution_mode.is_live and not isinstance(self.exchange_verifier, BinanceFuturesModeVerifier):
+            self.release_reservation(approval_token, reason="untrusted_verifier_forbidden", now_utc=now_utc)
+            return (
+                False,
+                "exchange_mode_verification_failed: real BinanceFuturesModeVerifier required in live mode "
+                f"(got {type(self.exchange_verifier).__name__})",
+            )
         try:
             verified = self.exchange_verifier.verify_symbol_mode(intent.symbol)
         except Exception as exc:

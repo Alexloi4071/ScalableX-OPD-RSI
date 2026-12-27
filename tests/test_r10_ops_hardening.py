@@ -233,7 +233,7 @@ def test_r10_job_0310_resolves_real_four_gates_from_registry(tmp_path: Path) -> 
             "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
             "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
             "bucket_window_id": bid,
-            "net_pnl_usdt": 1.20,
+            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.30,
             "strategy_version": "v1.1.0",
             "harness_hash": "h1",
             "memory_hash": "m1",

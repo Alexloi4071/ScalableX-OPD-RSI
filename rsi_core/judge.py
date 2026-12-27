@@ -39,9 +39,14 @@ from rsi_core.statistics import EvaluationResult, UpdateCandidate
 DEFAULT_SINGLE_SCALE_USDT = 1.00
 DEFAULT_BUCKET_SCALE_USDT = 3.00
 DEFAULT_MAX_REGRESSION = 0.01
+HARD_MAX_REGRESSION = 0.01
+HARD_MIN_CONFIDENCE = 0.95
 DEFAULT_CONCENTRATION_WARN_SHARE = 0.60
 # S3-1: Minimum fraction of pre-locked time buckets that MUST contain >= 1 candidate rollout.
 DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
+HARD_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
+# 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
+PROVISIONAL_MIN_DSR = 0.95
 # S7-3: Canonical bucket attribution rule aligned with trading/harness/rollout_logger.py (exit_ts_utc UTC 6h window).
 BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"
 
@@ -245,6 +250,8 @@ def verify_persisted_gate_summary(summary: Any) -> bool:
         return False
     if any(gates.get(g) is not True for g in REQUIRED_GATE_NAMES):
         return False
+    if str(summary.get("kind", "")) == "improve" and gates.get("deflated_sharpe_passed") is not True:
+        return False
     if any(v is not True for v in gates.values()):
         return False
 
@@ -256,7 +263,13 @@ def verify_persisted_gate_summary(summary: Any) -> bool:
         min_cov = float(summary["min_candidate_bucket_coverage"])
     except (KeyError, TypeError, ValueError):
         return False
-    if trade_count <= 0 or covered_buckets <= 0 or bucket_count <= 0:
+    if (
+        trade_count <= 0
+        or covered_buckets <= 0
+        or bucket_count <= 0
+        or not math.isfinite(min_cov)
+        or min_cov < HARD_MIN_CANDIDATE_BUCKET_COVERAGE
+    ):
         return False
 
     digest = str(summary.get("decision_digest", "")).strip()
@@ -410,15 +423,17 @@ def _compute_bucket_dsr_gate(
     mean_x = fmean(cand_bucket_series)
     diffs = [x - mean_x for x in cand_bucket_series]
     var = sum(d * d for d in diffs) / (n_obs - 1)
-    if var <= 0.0:
-        passed = mean_x > 0.0
-        return passed, {
-            "select": passed,
+    if var <= 1e-18:
+        # Fail-closed on constant/zero-variance synthetic series so a constant PnL
+        # can NEVER bypass Deflated Sharpe Ratio across n_trials (e.g. 10,000 trials).
+        return False, {
+            "select": False,
             "n_obs": n_obs,
             "n_trials": n_trials,
-            "observed_sr": math.inf if passed else 0.0,
-            "dsr": 1.0 if passed else 0.0,
+            "observed_sr": 0.0,
+            "dsr": 0.0,
             "min_dsr": min_dsr,
+            "reason": "degenerate_zero_variance_bucket_series",
         }
     std = math.sqrt(var)
     obs_sr = mean_x / std
@@ -459,7 +474,7 @@ def judge_paired_rollouts(
     candidate_meta: UpdateCandidate | None = None,
     tolerance_usdt: float = 1e-9,
     n_trials: int | None = None,
-    min_dsr: float = 0.95,
+    min_dsr: float = PROVISIONAL_MIN_DSR,
     registry_path: str | os.PathLike[str] | None = None,
 ) -> GateEvaluationOutcome:
     """
@@ -467,14 +482,12 @@ def judge_paired_rollouts(
       - Pre-locked bucket task order & count (rollouts outside locked_bucket_ids are strictly excluded)
       - Replay latency >= real latency (finite non-negative)
       - S3-1: Non-empty candidate trades AND candidate bucket coverage >= min_candidate_bucket_coverage
-        (default 50% of locked buckets; zero trades against losing incumbent ALWAYS rejected!)
+        (hard floor >= 50% of locked buckets; zero trades against losing incumbent ALWAYS rejected!)
       - S3-2 Option (i): `PairedIntervalSelector` is MANDATORY for `kind="improve"` (no weak OR bypass);
         `WinLossSelector` is retained strictly as `role="diagnostic_only"`.
-      - Four mandatory promotion gates:
-          (1) Mean PnL per rollout not worse (for improve)
-          (2) Worst single rollout not worse
-          (3) Worst single day not worse
-          (4) Both chronological halves positive (split-half positive)
+      - Hard anti-weakening parameter bounds: max_regression <= 0.01 (cut_risk), confidence >= 0.95,
+        min_candidate_bucket_coverage >= 0.50, min_dsr >= PROVISIONAL_MIN_DSR (0.95 暫定未經數據驗證，不可弱化).
+      - Four mandatory promotion gates + mandatory Deflated Sharpe Ratio (DSR) on kind="improve".
       - S3-1 / S3-3: Candidate version/hashes, locked_bucket_ids_sha256, decision_digest, and runtime
         HMAC seal are cryptographically bound into the returned GateEvaluationOutcome.
     """
@@ -483,15 +496,50 @@ def judge_paired_rollouts(
     if len(locked_bucket_ids) < 2:
         raise ValueError("locked_bucket_ids must have at least 2 time buckets for split-half validation")
     if (
+        isinstance(max_regression, bool)
+        or not isinstance(max_regression, (int, float))
+        or not math.isfinite(max_regression)
+        or max_regression < 0.0
+        or max_regression > HARD_MAX_REGRESSION
+    ):
+        raise ValueError(
+            f"max_regression must be finite in [0.0, {HARD_MAX_REGRESSION}] (hard anti-weakening ceiling), "
+            f"got {max_regression!r}"
+        )
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not math.isfinite(confidence)
+        or confidence < HARD_MIN_CONFIDENCE
+        or confidence >= 1.0
+    ):
+        raise ValueError(
+            f"confidence must be finite in [{HARD_MIN_CONFIDENCE}, 1.0), got {confidence!r}"
+        )
+    if (
         isinstance(min_candidate_bucket_coverage, bool)
         or not isinstance(min_candidate_bucket_coverage, (int, float))
         or not math.isfinite(min_candidate_bucket_coverage)
-        or min_candidate_bucket_coverage <= 0.0
+        or min_candidate_bucket_coverage < HARD_MIN_CANDIDATE_BUCKET_COVERAGE
         or min_candidate_bucket_coverage > 1.0
     ):
         raise ValueError(
-            f"min_candidate_bucket_coverage must be finite in (0, 1], got {min_candidate_bucket_coverage!r}"
+            f"min_candidate_bucket_coverage must be finite in [{HARD_MIN_CANDIDATE_BUCKET_COVERAGE}, 1.0], "
+            f"got {min_candidate_bucket_coverage!r}"
         )
+    if (
+        isinstance(min_dsr, bool)
+        or not isinstance(min_dsr, (int, float))
+        or not math.isfinite(min_dsr)
+        or min_dsr < PROVISIONAL_MIN_DSR
+        or min_dsr > 1.0
+    ):
+        raise ValueError(
+            f"min_dsr must be finite in [{PROVISIONAL_MIN_DSR}, 1.0] (provisional anti-weakening floor), "
+            f"got {min_dsr!r}"
+        )
+    if n_trials is not None and (isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1):
+        raise ValueError(f"n_trials must be a positive integer >= 1, got {n_trials!r}")
 
     check_replay_latency(replay_latency_ms, real_latency_ms)
 
@@ -656,6 +704,8 @@ def judge_paired_rollouts(
         from rsi_core.registry import Registry
 
         eff_trials = max(1, Registry(registry_path).total_trials())
+    if eff_trials is None and kind == "improve":
+        eff_trials = 1
     if eff_trials is not None:
         dsr_ok, dsr_detail = _compute_bucket_dsr_gate(
             cand_bucket_series=[cand_buckets[t] for t in task_ids],
@@ -666,7 +716,8 @@ def judge_paired_rollouts(
         gates["deflated_sharpe_passed"] = dsr_ok
         if not dsr_ok:
             reasons.append(
-                f"deflated_sharpe_failed (dsr={dsr_detail.get('dsr')} < {min_dsr}, n_trials={eff_trials})"
+                f"deflated_sharpe_failed (dsr={dsr_detail.get('dsr')} < {min_dsr}, n_trials={eff_trials}, "
+                f"reason={dsr_detail.get('reason', 'below_min_dsr')})"
             )
     if not candidate_non_empty:
         reasons.append("candidate_rollouts_empty_zero_trades")

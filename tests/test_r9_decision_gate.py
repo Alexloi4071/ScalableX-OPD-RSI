@@ -46,16 +46,25 @@ def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital(tmp_pa
     assert limits.product_type == "BINANCE_USDS_M_PERPETUAL"
     assert limits.live_capital_unlocked is False
 
-    from trading.harness.order_guard import EntryOrderIntent, ExchangeAccountMode, ExecutionMode
+    from trading.harness.order_guard import (
+        BinanceFuturesModeVerifier,
+        EntryOrderIntent,
+        ExecutionMode,
+    )
 
-    # S8-2: Behavioral verification (NOT YAML snapshot-only!) —
+    # S8-2 / Batch 1 (#18): Behavioral verification —
     # (1) Live OrderGuard without ExchangeModeVerifier fails closed;
-    # (2) Even WITH a verified 1x ISOLATED exchange verifier, OrderGuard MUST actively
+    # (2) Even WITH a real verified 1x ISOLATED BinanceFuturesModeVerifier, OrderGuard MUST actively
     #     reject LIVE_CANARY and LIVE_PRODUCTION entry orders while live_capital_unlocked=False,
     #     and allow SANDBOX shadow entries under the same limits.
-    class _StubExchangeVerifier:
-        def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
-            return ExchangeAccountMode(symbol=symbol, leverage=1, margin_type="ISOLATED")
+    def _make_ok_verifier() -> BinanceFuturesModeVerifier:
+        return BinanceFuturesModeVerifier(
+            api_key="k",
+            api_secret="s",
+            transport=lambda m, u, h, t: type(
+                "_R", (), {"status_code": 200, "body": [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]}
+            )(),
+        )
 
     with pytest.raises(ValueError, match="ExchangeModeVerifier"):
         OrderGuard.from_config(
@@ -78,7 +87,7 @@ def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital(tmp_pa
         "config/risk_limits.yaml",
         db_path=tmp_path / "canary.db",
         execution_mode=ExecutionMode.LIVE_CANARY,
-        exchange_verifier=_StubExchangeVerifier(),
+        exchange_verifier=_make_ok_verifier(),
     )
     dec_canary = og_canary.validate_entry(intent, {}, 1000.0, now)
     assert dec_canary.approved is False
@@ -88,7 +97,7 @@ def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital(tmp_pa
         "config/risk_limits.yaml",
         db_path=tmp_path / "prod.db",
         execution_mode=ExecutionMode.LIVE_PRODUCTION,
-        exchange_verifier=_StubExchangeVerifier(),
+        exchange_verifier=_make_ok_verifier(),
     )
     dec_prod = og_prod.validate_entry(intent, {}, 1000.0, now)
     assert dec_prod.approved is False

@@ -149,7 +149,7 @@ def build_subscribe_messages(
 def parse_ws_message(
     raw: str | bytes | dict[str, Any],
     *,
-    require_um_st_field: bool = False,
+    require_um_st_field: bool = True,
 ) -> ParsedStreamEvent | None:
     """
     Parse either combined-stream envelope ({"stream": ..., "data": ...})
@@ -706,7 +706,7 @@ class DualConnectionEndpoint:
             if pending_ack_ids is not None and not pending_ack_ids:
                 self.subscribe_fully_confirmed = True
             return None
-        ev = parse_ws_message(raw)
+        ev = parse_ws_message(raw, require_um_st_field=True)
         if ev is None:
             return None
         if not self.dedup.mark_if_new(ev.dedup_key):
@@ -753,7 +753,7 @@ class DualConnectionEndpoint:
                     if first_ev is not None and not pending_acks:
                         return standby, first_ev, pending_acks
                     continue
-                ev = parse_ws_message(raw)
+                ev = parse_ws_message(raw, require_um_st_field=True)
                 if ev is not None:
                     if first_ev is None:
                         first_ev = ev

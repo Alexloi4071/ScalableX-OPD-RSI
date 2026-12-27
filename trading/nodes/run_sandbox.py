@@ -811,7 +811,13 @@ class SandboxWsEventHandler:
                     self._isolate(f"invalid_mark_price ({sym}): raw={rec.get('mark_price')!r}")
                     return
                 self.funding_tracker.apply_mark_price_event(rec, now_utc=received_dt)
-                self.simulator.process_event(ReplayEvent(received_dt, "mark_price", sym, {"mark_price": mp}))
+                mp_payload: dict[str, Any] = {"mark_price": mp}
+                fr = _safe_finite_float(rec.get("funding_rate"))
+                if fr is not None:
+                    mp_payload["funding_rate"] = fr
+                if rec.get("next_funding_time_ms") is not None:
+                    mp_payload["next_funding_time_ms"] = rec.get("next_funding_time_ms")
+                self.simulator.process_event(ReplayEvent(received_dt, "mark_price", sym, mp_payload))
                 return
 
             if ev.stream_type == "force_order":
@@ -928,6 +934,8 @@ async def run_shadow_paper_daemon(
     symbols: list[str] | None = None,
     duration_sec: float | None = None,
     remote_position_provider: Any = None,
+    adl_risk_fetcher: Any = None,
+    require_adl_rating: bool = True,
 ) -> dict[str, Any]:
     """
     Boot the $1,000U Mode A Shadow Paper engine:
@@ -935,7 +943,8 @@ async def run_shadow_paper_daemon(
       2. Configure RotatingFileHandler log rotation under storage/logs.
       3. Recover unfinished WAL FSM positions against an INDEPENDENT remote snapshot (NEVER local self-reconcile!).
       4. Wire real Nautilus 1.231.0 StrictSandboxExecutionClient via SandboxNautilusRuntime (S6-5(ii)).
-      5. Supervise WS recorder + heartbeat/reconcile tasks with fail-closed drift halt & BTC stall cancel.
+      5. Refresh official Binance `GET /fapi/v1/symbolAdlRisk` ratings on boot & every 30m (fail-closed when missing).
+      6. Supervise WS recorder + heartbeat/reconcile tasks with fail-closed drift halt & BTC stall cancel.
     """
     import os
 
@@ -943,7 +952,7 @@ async def run_shadow_paper_daemon(
     from ops.notifier_discord import DiscordWebhookNotifier
     from ops.supervisor import acquire_single_engine_pid_lock, release_single_engine_pid_lock
     from rsi_core.chain import ReleaseChain
-    from trading.data.funding_tracker import FundingTracker
+    from trading.data.funding_tracker import FundingTracker, fetch_symbol_adl_risk
     from trading.data.live_recorder import (
         LiveMarketRecorder,
         RecorderConfig,
@@ -968,6 +977,7 @@ async def run_shadow_paper_daemon(
     paths = s_raw["paths"]
     sim = s_raw["execution_sim"]
     b_cfg = s_raw["binance"]
+    rest_base_url = str(b_cfg.get("rest_base_url", "https://fapi.binance.com"))
 
     configure_rotating_file_logger(paths["logs_dir"])
 
@@ -1019,6 +1029,19 @@ async def run_shadow_paper_daemon(
     def _send_alert_sync(title: str, desc: str) -> None:
         notifier.send_sync("alerts", title=title, description=desc, color=0xE74C3C)
 
+    # Batch 1 (#17): Production ADL risk refresh calling official GET /fapi/v1/symbolAdlRisk (fail-closed if missing)
+    eff_adl_fetcher = adl_risk_fetcher or fetch_symbol_adl_risk
+    last_adl_refresh_mono = 0.0
+    adl_refresh_interval_sec = 1800.0
+    try:
+        await tracker.refresh_adl_risk_from_rest(rest_base_url=rest_base_url, fetcher=eff_adl_fetcher)
+        last_adl_refresh_mono = time.monotonic()
+    except Exception as exc:
+        _send_alert_sync(
+            "⚠️ 啟動拉取 /fapi/v1/symbolAdlRisk 失敗（Fail-Closed 阻擋開倉）",
+            f"{type(exc).__name__}: {exc}",
+        )
+
     logic = DeepBidStrategyLogic(
         params=params,
         coordinator=coordinator,
@@ -1045,7 +1068,7 @@ async def run_shadow_paper_daemon(
     provider = remote_position_provider or BinanceRestPositionProvider(
         api_key=os.environ.get("BINANCE_API_KEY", ""),
         api_secret=os.environ.get("BINANCE_API_SECRET", ""),
-        base_url=str(b_cfg.get("rest_base_url", "https://fapi.binance.com")),
+        base_url=rest_base_url,
     )
     remote_boot_snap = provider.fetch_remote_positions()
     fsm_store.resolve_recovered_stuck_states(
@@ -1099,12 +1122,15 @@ async def run_shadow_paper_daemon(
         coordinator=coordinator,
         fsm_store=fsm_store,
         order_guard=order_guard,
+        funding_tracker=tracker,
         simulated_latency_ms=strict_cfg.simulated_latency_ms,
         decision_latency_ms=strict_cfg.decision_latency_ms,
         maker_fee_rate=strict_cfg.maker_fee_rate,
         taker_fee_rate=strict_cfg.taker_fee_rate,
         initial_equity_usdt=kelly.current_equity_usdt,
         order_notional_usdt=None,  # dynamically tracks KellyGuard.current_cap_usdt
+        default_funding_rate=None,  # Batch 1 (#16a): never silently fallback to 0.0
+        require_adl_rating=require_adl_rating,  # Batch 1 (#17): fail-closed on missing/high ADL
         on_btc_crash_cb=_on_sim_btc_crash,
         on_btc_feed_stall_cb=_on_sim_btc_feed_stall,
         on_kill_switch_cb=_on_sim_kill_switch,
@@ -1161,9 +1187,15 @@ async def run_shadow_paper_daemon(
     reconcile_sec = max(1.0, float(b_cfg["reconcile_interval_sec"]))
 
     async def _heartbeat_and_reconcile_loop() -> None:
-        nonlocal reconcile_count
+        nonlocal reconcile_count, last_adl_refresh_mono
         while not stop_event.is_set():
             now_dt = datetime.now(timezone.utc)
+            if (time.monotonic() - last_adl_refresh_mono) >= adl_refresh_interval_sec:
+                try:
+                    await tracker.refresh_adl_risk_from_rest(rest_base_url=rest_base_url, fetcher=eff_adl_fetcher)
+                    last_adl_refresh_mono = time.monotonic()
+                except Exception as exc:
+                    _send_alert_sync("⚠️ 定時刷新 /fapi/v1/symbolAdlRisk 失敗", f"{type(exc).__name__}: {exc}")
             # Advance time-based resting expiries, BTC stall cancels, cancel completions, and TTL exits
             simulator.on_timer(now_dt)
 

@@ -24,8 +24,29 @@ from trading.harness.kelly_guard import (
     KellyGuard,
     KellyLimits,
     KellyUpdateDecision,
+    LIVE_EXECUTION_MODES,
+    _normalize_kelly_execution_mode,
+    verify_registry_four_gates,
 )
 from trading.harness.rollout_logger import init_state_db
+
+
+def _resolve_job_execution_mode(explicit_mode: Any, settings: dict[str, Any]) -> str:
+    if explicit_mode is not None:
+        return _normalize_kelly_execution_mode(explicit_mode)
+    raw = str((settings.get("project") or {}).get("mode", "sandbox")).strip().lower()
+    mapping = {
+        "sandbox": "sandbox",
+        "backtest": "sandbox",
+        "shadow": "sandbox",
+        "testnet": "testnet",
+        "testnet_check": "testnet",
+        "live_canary": "live_canary",
+        "live_production": "live_production",
+    }
+    if raw not in mapping:
+        raise ValueError(f"Unsupported project.mode={raw!r} for job_0310_recalc_size")
+    return mapping[raw]
 
 
 @dataclass(frozen=True)
@@ -35,72 +56,21 @@ class RecalcJobSummary:
     completed_trades: int
     distinct_trade_days: int
     win_rate: float
-    avg_win_return_pct: float
-    avg_loss_return_pct: float
-    avg_win_r: float
-    avg_loss_r: float
+    avg_win_return_pct: float | None
+    avg_loss_return_pct: float | None
+    avg_win_r: float | None
+    avg_loss_r: float | None
     four_gates_passed: bool
     decision: KellyUpdateDecision
+    execution_mode: str = "sandbox"
 
 
 def _resolve_four_gates_passed(registry_path: Path | str | None) -> bool:
     """
-    S8-2 / S3-3 Fail-closed resolver checking whether any selected experiment in
-    `rsi_core/registry.json` has a cryptographically verified `gate_summary` produced by
-    `rsi_core.judge.judge_paired_rollouts()` (decision_digest + all REQUIRED_GATE_NAMES +
-    positive trades/coverage + row_integrity_sha256 + paired_tasks_sha256 binding).
-    Hand-forged shape-only dicts (e.g. {"approved": True, ...}) are strictly REJECTED.
+    Single source of truth delegating to `trading.harness.kelly_guard.verify_registry_four_gates`
+    (mandatory non-empty row_integrity_sha256 + decision_digest + all required gates).
     """
-    from rsi_core.judge import verify_persisted_gate_summary
-    from rsi_core.registry import Registry
-
-    if registry_path is None:
-        return False
-    p = Path(registry_path)
-    if not p.exists():
-        return False
-    try:
-        items = json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    if not isinstance(items, list):
-        return False
-
-    for entry in reversed(items):
-        if not isinstance(entry, dict):
-            continue
-        verdict = entry.get("verdict")
-        if isinstance(verdict, dict):
-            is_selected = (
-                verdict.get("selected") is True
-                and str(verdict.get("status", "")).lower().strip() == "selected"
-            )
-        else:
-            is_selected = str(verdict or "").lower().strip() == "selected"
-        if not is_selected:
-            continue
-
-        # Verify row_integrity_sha256 if present (reject tampered registry rows)
-        stored_row_hash = entry.get("row_integrity_sha256")
-        if stored_row_hash is not None:
-            if str(stored_row_hash) != Registry._row_integrity_sha256(entry):
-                continue
-
-        gs = entry.get("gate_summary")
-        if not verify_persisted_gate_summary(gs):
-            continue
-
-        # Bind locked paired_tasks hash when present on the registry entry
-        locked_tasks = entry.get("paired_tasks")
-        if isinstance(locked_tasks, list) and locked_tasks:
-            expected_tasks_hash = Registry._tasks_sha256([str(x) for x in locked_tasks])
-            if str(entry.get("paired_tasks_sha256", "")) != expected_tasks_hash:
-                continue
-            if str(gs.get("locked_bucket_ids_sha256", "")) != expected_tasks_hash:
-                continue
-
-        return True
-    return False
+    return verify_registry_four_gates(registry_path)
 
 
 def _load_rollout_stats(
@@ -109,22 +79,31 @@ def _load_rollout_stats(
     *,
     fallback_notional_usdt: float = 20.0,
     risk_pct_per_r: float = 0.025,
+    require_live_execution_mode: bool = False,
 ) -> dict[str, Any]:
     with sqlite3.connect(db_path) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
         has_notional = "notional_usdt" in cols and "return_pct" in cols
-        if has_notional:
-            rows = conn.execute(
-                "SELECT trade_date_cst, net_pnl_usdt, notional_usdt, return_pct "
-                "FROM rollouts ORDER BY exit_ts_utc ASC"
-            ).fetchall()
+        if require_live_execution_mode and "execution_mode" not in cols:
+            rows: list[tuple[Any, ...]] = []
         else:
-            rows = [
-                (r[0], r[1], None, None)
-                for r in conn.execute(
-                    "SELECT trade_date_cst, net_pnl_usdt FROM rollouts ORDER BY exit_ts_utc ASC"
+            where = (
+                " WHERE LOWER(TRIM(execution_mode)) IN ('live_canary', 'live_production')"
+                if (require_live_execution_mode and "execution_mode" in cols)
+                else ""
+            )
+            if has_notional:
+                rows = conn.execute(
+                    f"SELECT trade_date_cst, net_pnl_usdt, notional_usdt, return_pct "
+                    f"FROM rollouts{where} ORDER BY exit_ts_utc ASC"
                 ).fetchall()
-            ]
+            else:
+                rows = [
+                    (r[0], r[1], None, None)
+                    for r in conn.execute(
+                        f"SELECT trade_date_cst, net_pnl_usdt FROM rollouts{where} ORDER BY exit_ts_utc ASC"
+                    ).fetchall()
+                ]
 
     pnls: list[float] = []
     win_returns: list[float] = []
@@ -139,7 +118,11 @@ def _load_rollout_stats(
         if raw_ret is not None:
             ret = float(raw_ret)
         else:
-            notional = float(raw_notional) if (raw_notional is not None and float(raw_notional) > 0.0) else fallback_notional_usdt
+            notional = (
+                float(raw_notional)
+                if (raw_notional is not None and float(raw_notional) > 0.0)
+                else fallback_notional_usdt
+            )
             ret = pnl / notional if notional > 0.0 else 0.0
 
         if ret > 0.0:
@@ -150,11 +133,12 @@ def _load_rollout_stats(
     total_pnl = sum(pnls)
     equity = round(initial_equity_usdt + total_pnl, 6)
     win_rate = (len(win_returns) / len(pnls)) if pnls else 0.0
-    avg_win_return_pct = (sum(win_returns) / len(win_returns)) if win_returns else 0.0
-    avg_loss_return_pct = (sum(loss_returns) / len(loss_returns)) if loss_returns else 0.0
+    # Never fabricate 0.0 when win/loss return samples are absent (#14)
+    avg_win_return_pct: float | None = (sum(win_returns) / len(win_returns)) if win_returns else None
+    avg_loss_return_pct: float | None = (sum(loss_returns) / len(loss_returns)) if loss_returns else None
     r_denom = risk_pct_per_r if risk_pct_per_r > 0.0 else 0.025
-    avg_win_r = avg_win_return_pct / r_denom
-    avg_loss_r = avg_loss_return_pct / r_denom
+    avg_win_r: float | None = (avg_win_return_pct / r_denom) if avg_win_return_pct is not None else None
+    avg_loss_r: float | None = (avg_loss_return_pct / r_denom) if avg_loss_return_pct is not None else None
 
     return {
         "completed_trades": len(pnls),
@@ -177,11 +161,14 @@ def run_job(
     four_gates_passed: bool | None = None,
     now_utc: datetime | None = None,
     notifier: DiscordWebhookNotifier | None = None,
+    execution_mode: Any = None,
 ) -> RecalcJobSummary:
     settings = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
     resolved_db = init_state_db(db_path or settings["paths"]["state_db"])
     resolved_registry = registry_path or settings["paths"].get("registry_file", "rsi_core/registry.json")
     limits = KellyLimits.from_yaml(risk_limits_path)
+    resolved_mode = _resolve_job_execution_mode(execution_mode, settings)
+    require_live = resolved_mode in LIVE_EXECUTION_MODES
 
     ts_utc = now_utc or datetime.now(timezone.utc)
     if ts_utc.tzinfo is None:
@@ -198,6 +185,7 @@ def run_job(
         limits.initial_equity_usdt,
         fallback_notional_usdt=limits.canary_order_usdt,
         risk_pct_per_r=limits.default_hard_stop_pct,
+        require_live_execution_mode=require_live,
     )
     canary = CanaryProgress(
         completed_trades=stats["completed_trades"],
@@ -205,7 +193,13 @@ def run_job(
         four_gates_passed=resolved_gates,
     )
 
-    guard = KellyGuard(limits=limits, db_path=resolved_db, registry_path=resolved_registry)
+    guard = KellyGuard(
+        limits=limits,
+        db_path=resolved_db,
+        registry_path=resolved_registry,
+        require_live_execution_mode=require_live,
+        execution_mode=resolved_mode,
+    )
     decision = guard.recalculate_from_stats(
         equity_usdt=stats["equity_usdt"],
         win_rate=stats["win_rate"],
@@ -213,6 +207,7 @@ def run_job(
         avg_loss_return_pct=stats["avg_loss_return_pct"],
         canary=canary,
         now_utc=ts_utc,
+        execution_mode=resolved_mode,
     )
 
     summary = RecalcJobSummary(
@@ -227,6 +222,7 @@ def run_job(
         avg_loss_r=stats["avg_loss_r"],
         four_gates_passed=resolved_gates,
         decision=decision,
+        execution_mode=resolved_mode,
     )
 
     if notifier is not None:

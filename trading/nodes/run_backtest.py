@@ -224,7 +224,8 @@ def replay_strategy_events_with_report(
     risk_limits_path: Path | str = "config/risk_limits.yaml",
     memory_hash: str = "genesis",
     funding_overrides: Sequence[dict[str, Any]] | None = None,
-    default_funding_rate: float = 0.0,
+    default_funding_rate: float | None = None,
+    require_adl_rating: bool = False,
 ) -> tuple[list[RolloutRecord], NautilusExecutionProof]:
     """
     S6-5(ii): Deterministically replay chronological market events through a REAL Nautilus 1.231.0
@@ -269,6 +270,7 @@ def replay_strategy_events_with_report(
         coordinator=coordinator,
         fsm_store=fsm_store,
         order_guard=order_guard,
+        funding_tracker=tracker,
         simulated_latency_ms=cfg.simulated_latency_ms,
         decision_latency_ms=cfg.decision_latency_ms,
         maker_fee_rate=cfg.maker_fee_rate,
@@ -277,6 +279,7 @@ def replay_strategy_events_with_report(
         order_notional_usdt=cfg.order_notional_usdt,
         default_funding_rate=default_funding_rate,
         default_queue_ahead_multiplier=cfg.default_queue_ahead_multiplier,
+        require_adl_rating=require_adl_rating,
     )
 
     ordered = sorted(events, key=lambda e: e.ts_utc)
@@ -343,7 +346,8 @@ def replay_strategy_events(
     risk_limits_path: Path | str = "config/risk_limits.yaml",
     memory_hash: str = "genesis",
     funding_overrides: Sequence[dict[str, Any]] | None = None,
-    default_funding_rate: float = 0.0,
+    default_funding_rate: float | None = None,
+    require_adl_rating: bool = False,
 ) -> list[RolloutRecord]:
     """
     Deterministically replay chronological market events through the real Nautilus 1.231.0
@@ -358,6 +362,7 @@ def replay_strategy_events(
         memory_hash=memory_hash,
         funding_overrides=funding_overrides,
         default_funding_rate=default_funding_rate,
+        require_adl_rating=require_adl_rating,
     )
     return records
 
@@ -373,10 +378,15 @@ def run_paired_backtest(
     bucket_scale_usdt: float = DEFAULT_BUCKET_SCALE_USDT,
     sim_cfg: ReplaySimulationConfig | None = None,
     real_latency_ms: float = 250.0,
+    registry_path: Path | str = "rsi_core/registry.json",
+    n_trials: int | None = None,
+    funding_overrides: Sequence[dict[str, Any]] | None = None,
+    default_funding_rate: float | None = None,
+    require_adl_rating: bool = False,
 ) -> tuple[GateEvaluationOutcome, list[RolloutRecord], list[RolloutRecord]]:
     """
     Replay identical recorded market events for incumbent & candidate through real Nautilus BacktestEngine,
-    enforce batch_from_one_release on both batches, and judge via unified 4-gate PairedInterval judge.
+    enforce batch_from_one_release on both batches, and judge via unified 4-gate PairedInterval + DSR judge.
     """
     cfg = sim_cfg or ReplaySimulationConfig()
     wdir = Path(work_dir)
@@ -385,12 +395,18 @@ def run_paired_backtest(
         params=incumbent_params,
         work_dir=wdir / "incumbent",
         sim_cfg=cfg,
+        funding_overrides=funding_overrides,
+        default_funding_rate=default_funding_rate,
+        require_adl_rating=require_adl_rating,
     )
     cand_recs = replay_strategy_events(
         events=events,
         params=candidate_params,
         work_dir=wdir / "candidate",
         sim_cfg=cfg,
+        funding_overrides=funding_overrides,
+        default_funding_rate=default_funding_rate,
+        require_adl_rating=require_adl_rating,
     )
 
     inc_dicts = [asdict(r) for r in inc_recs]
@@ -419,6 +435,8 @@ def run_paired_backtest(
         bucket_scale_usdt=bucket_scale_usdt,
         replay_latency_ms=cfg.simulated_latency_ms,
         real_latency_ms=real_latency_ms,
+        n_trials=n_trials,
+        registry_path=registry_path,
     )
     return outcome, cand_recs, inc_recs
 
@@ -434,15 +452,21 @@ def evaluate_and_record_release(
     harness_dir: Path | str = "trading/harness",
     risk_limits_path: Path | str = "config/risk_limits.yaml",
     memory_dir: Path | str = "rsi_core/memory",
+    registry_path: Path | str = "rsi_core/registry.json",
+    n_trials: int | None = None,
     kind: str = "improve",
     bucket_scale_usdt: float = DEFAULT_BUCKET_SCALE_USDT,
     sim_cfg: ReplaySimulationConfig | None = None,
     real_latency_ms: float = 250.0,
+    funding_overrides: Sequence[dict[str, Any]] | None = None,
+    default_funding_rate: float | None = None,
+    require_adl_rating: bool = False,
 ) -> tuple[GateEvaluationOutcome, Any]:
     """
     S3-3 production release-chain entrypoint:
     Runs paired replay via real Nautilus BacktestEngine, constructs a disk-verified `ReleaseChain`,
-    initializes genesis release if empty, and records `publish()` or `record_reject()`.
+    initializes genesis release if empty, evaluates via 4-gate PairedInterval + DSR judge wired to
+    `registry_path`, and records `publish()` or `record_reject()`.
     """
     from rsi_core.chain import ReleaseChain
 
@@ -473,6 +497,9 @@ def evaluate_and_record_release(
         sim_cfg=cfg,
         risk_limits_path=risk_limits_path,
         memory_hash=disk_hashes["memory_hash"],
+        funding_overrides=funding_overrides,
+        default_funding_rate=default_funding_rate,
+        require_adl_rating=require_adl_rating,
     )
     cand_recs = replay_strategy_events(
         events=events,
@@ -481,6 +508,9 @@ def evaluate_and_record_release(
         sim_cfg=cfg,
         risk_limits_path=risk_limits_path,
         memory_hash=disk_hashes["memory_hash"],
+        funding_overrides=funding_overrides,
+        default_funding_rate=default_funding_rate,
+        require_adl_rating=require_adl_rating,
     )
     inc_dicts = [asdict(r) for r in inc_recs]
     cand_dicts = [asdict(r) for r in cand_recs]
@@ -509,6 +539,8 @@ def evaluate_and_record_release(
         bucket_scale_usdt=bucket_scale_usdt,
         replay_latency_ms=cfg.simulated_latency_ms,
         real_latency_ms=real_latency_ms,
+        n_trials=n_trials,
+        registry_path=registry_path,
     )
     if outcome.selected:
         snap = chain.publish(

@@ -87,23 +87,25 @@ def _build_synthetic_multi_bucket_events(num_buckets: int = 36) -> tuple[list[Re
             ReplayEvent(t, "bar", "WIFUSDT", {"high": 0.2010, "low": 0.1990, "close": 0.2000})
         )
 
-    # One clean liquidation wick + rebound inside each 6h bucket (shallow bid stops out; deeper bid rebounds to TP)
+    # One clean liquidation wick + rebound inside each 6h bucket (realistic varying prices across 14 days)
     for b_idx in range(num_buckets):
         t = base_day + timedelta(hours=b_idx * 6, minutes=20)
         bucket_id = f"{t.strftime('%Y-%m-%d')}_B{t.hour // 6}"
         buckets.append(bucket_id)
+        bump = (b_idx % 4) * 0.0040
+        best_bid = round(0.2000 + bump, 4)
         # Fresh BTCUSDT benchmark tick (fail-closed BTC freshness requirement)
         events.append(ReplayEvent(t, "btc_price", "BTCUSDT", {"price": 95_000.0}))
-        # Depth best_bid = 0.2000
-        events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": 0.2000, "top5_bid_notional_usdt": 150_000.0}))
-        # Force order triggers deep bid placement (inc k=2.5 -> 0.1950; cand k=3.0 -> 0.1940)
+        # Depth best_bid varies across buckets
+        events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": best_bid, "top5_bid_notional_usdt": 150_000.0}))
+        # Force order triggers deep bid placement (inc k=2.5; cand k=3.0)
         events.append(ReplayEvent(t + timedelta(milliseconds=100), "force_order", "WIFUSDT", {"side": "SELL", "notional_usdt": 80_000.0}))
         # Trade before 250ms latency arrives must NOT fill
-        events.append(ReplayEvent(t + timedelta(milliseconds=200), "agg_trade", "WIFUSDT", {"price": 0.1930, "qty": 500.0, "is_buyer_maker": True}))
-        # Trade AFTER 250ms latency strictly trades through both 0.1950 and 0.1940
-        events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": 0.1935, "qty": 500.0, "is_buyer_maker": True}))
-        # Rebound strictly trades above TP (+0.65% of 0.1950 = 0.1963; +4.5% of 0.1940 = 0.2027)
-        events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": 0.2050, "qty": 500.0, "is_buyer_maker": False}))
+        events.append(ReplayEvent(t + timedelta(milliseconds=200), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0070, 4), "qty": 500.0, "is_buyer_maker": True}))
+        # Trade AFTER 250ms latency strictly trades through both inc and cand bids
+        events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0065, 4), "qty": 500.0, "is_buyer_maker": True}))
+        # Rebound strictly trades above TP
+        events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.06, 4), "qty": 500.0, "is_buyer_maker": False}))
 
     return events, buckets
 
