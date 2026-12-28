@@ -411,11 +411,18 @@ def test_b2_31_generic_secret_token_and_bare_hex64_caught_while_labeled_hashes_a
     assert detect_secret_categories('client_secret: "Zx9QpLmN2vK8wR4tY6uI0oP3aS5dF7gH"')
     assert "bare_hex_secret" in detect_secret_categories(f'RAW_VAL = "{hex64}"')
 
-    # Generic sha256=/commit/digest labels can wrap real secrets and MUST now be blocked (#31),
-    # while strict governed JSON telemetry keys & safe placeholders remain allowed.
+    # Generic sha256=/commit/digest labels AND default governed JSON keys are blocked (#31),
+    # while explicit telemetry opt-in (`allow_governed_json_hashes=True`) & safe placeholders remain allowed.
     assert "bare_hex_secret" in detect_secret_categories(f"bundle sha256={hex64}")
     assert "bare_hex_secret" in detect_secret_categories(json.dumps({"commit": hex64, "digest": hex64}))
-    assert detect_secret_categories(json.dumps({"bundle_sha256": hex64, "decision_digest": hex64})) == []
+    assert "bare_hex_secret" in detect_secret_categories(json.dumps({"bundle_sha256": hex64, "decision_digest": hex64}))
+    assert (
+        detect_secret_categories(
+            json.dumps({"bundle_sha256": hex64, "decision_digest": hex64}),
+            allow_governed_json_hashes=True,
+        )
+        == []
+    )
     assert detect_secret_categories('secret = "placeholder"\ntoken = "unrecorded"\n') == []
 
     # End-to-end through propose_patch_on_branch

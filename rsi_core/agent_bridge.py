@@ -454,27 +454,68 @@ def _validate_patch_branch_name(branch_name: str) -> str:
 
 
 def _normalize_rel_path(p: str) -> str:
+    """Normalize a path for cross-platform policy prefix matching ONLY (never use for POSIX unlink/stat!)."""
     norm = p.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
 
 
+def _raw_rel_path(path: Path, base: Path) -> str:
+    """
+    Compute OS-native relative path preserving literal backslashes inside POSIX filenames (#28).
+    On POSIX, `\\` is a valid filename byte and MUST NOT be rewritten to `/` before stat/unlink/restore.
+    """
+    rel = str(path.relative_to(base))
+    if os.name == "nt":
+        rel = rel.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+def _raw_parts(rel: str) -> tuple[str, ...]:
+    """Split an OS-native relative path strictly on OS directory separators (never splitting POSIX `\\`)."""
+    sep = "/" if os.name != "nt" else "/"
+    cleaned = rel.replace("\\", "/") if os.name == "nt" else rel
+    return tuple(part for part in cleaned.split(sep) if part and part != ".")
+
+
+def _raw_join(base: Path, rel: str) -> Path:
+    """Join an OS-native relative path onto `base` preserving literal backslashes on POSIX."""
+    cur = base
+    for part in _raw_parts(rel):
+        cur = cur / part
+    return cur
+
+
 def _matches_prefix(rel_path: str, prefix: str) -> bool:
-    norm_p = _normalize_rel_path(rel_path)
     norm_pref = _normalize_rel_path(prefix)
-    if norm_pref.endswith("/"):
-        return norm_p.startswith(norm_pref)
-    return norm_p == norm_pref or norm_p.startswith(norm_pref + "/")
+    candidates = {rel_path.lstrip("/"), _normalize_rel_path(rel_path)}
+    for cand in candidates:
+        if norm_pref.endswith("/"):
+            if cand.startswith(norm_pref):
+                return True
+        else:
+            if cand == norm_pref or cand.startswith(norm_pref + "/"):
+                return True
+    return False
 
 
 DEFAULT_MAX_IGNORED_BACKUP_BYTES = 16 * 1024 * 1024  # 16 MiB streaming backup cap
-# #28: Security-critical .git internal subtrees & root files monitored against sandbox tampering
+# #28: Security-critical .git internal subtrees & root files monitored against sandbox tampering.
+# Note: ALL direct root files in git_dir / common_git_dir EXCEPT volatile `index` (audited semantically
+# via `git ls-files --stage -z`) are dynamically monitored, covering config, HEAD, packed-refs, shallow,
+# FETCH_HEAD, ORIG_HEAD, description, commondir, *.lock, and any rogue dropped root files.
 MONITORED_GIT_ROOT_FILES: tuple[str, ...] = (
     "config",
     "HEAD",
     "packed-refs",
     "shallow",
+    "FETCH_HEAD",
+    "ORIG_HEAD",
+    "description",
+    "commondir",
 )
 MONITORED_GIT_SUBDIRS: tuple[str, ...] = (
     "hooks",
@@ -559,15 +600,23 @@ def _lstat_entry_meta(path: Path) -> _FsEntryMeta:
 def _has_symlink_component(repo: Path, rel: str) -> tuple[bool, str | None]:
     """
     Check whether `repo / rel` or any intermediate directory component beneath `repo` is a symlink.
-    Evaluated BEFORE `.resolve()` so symlinks pointing inside or outside the repo can never bypass checks.
+    Evaluated BEFORE `.resolve()` using OS-native path parts so symlinks (and POSIX backslash names)
+    can never bypass checks (#28). Fails closed on `PermissionError` (e.g. `chmod 000` parent dir)
+    so the violation triggers full rollback instead of raising unhandled before cleanup.
     """
-    parts = Path(_normalize_rel_path(rel)).parts
+    parts = _raw_parts(rel)
     if not parts:
         return False, None
     cur = repo
     for idx, part in enumerate(parts):
         cur = cur / part
-        if cur.is_symlink():
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            return False, None
+        except OSError:
+            return True, f"path_unstatable_permission_denied:{rel}"
+        if stat.S_ISLNK(st.st_mode):
             if idx < len(parts) - 1:
                 return True, f"symlink_parent_not_allowed:{rel}"
             return True, f"symlink_not_allowed:{rel}"
@@ -576,9 +625,10 @@ def _has_symlink_component(repo: Path, rel: str) -> tuple[bool, str | None]:
 
 def _snapshot_worktree_fs(repo: Path) -> tuple[dict[str, _FsEntryMeta], dict[str, int]]:
     """
-    Pure-Python lstat snapshot of the ENTIRE working tree (excluding `.git/`):
-      - Sees tracked, untracked, ignored, quoted/non-ASCII filenames, symlinks, symlink-dirs,
-        hardlinks (`nlink`), FIFOs/specials, empty directories, and chmod-only mode changes (#28).
+    Pure-Python lstat snapshot of the ENTIRE working tree (excluding root `.git` dir/file):
+      - Sees tracked, untracked, ignored, nested `sub/.git/**`, quoted/non-ASCII/backslash filenames,
+        symlinks, symlink-dirs, hardlinks (`nlink`), FIFOs/specials, empty directories, and chmod-only
+        mode changes (#28).
       - Completely independent of `.gitignore`, `.git/info/exclude`, `core.quotepath`, or `.git/config`.
     """
     entries: dict[str, _FsEntryMeta] = {}
@@ -586,7 +636,7 @@ def _snapshot_worktree_fs(repo: Path) -> tuple[dict[str, _FsEntryMeta], dict[str
     repo_str = str(repo)
     for dirpath, dirnames, filenames in os.walk(repo_str, topdown=True, followlinks=False):
         dp = Path(dirpath)
-        rel_dir = "" if dp == repo else _normalize_rel_path(str(dp.relative_to(repo)))
+        rel_dir = "" if dp == repo else _raw_rel_path(dp, repo)
         if rel_dir == "" and ".git" in dirnames:
             dirnames.remove(".git")
         # Separate symlinked directories from real directories BEFORE descending
@@ -623,12 +673,12 @@ def _ensure_safe_real_parent(base_dir: Path, rel: str) -> Path | None:
     """
     Walk every parent directory component from `base_dir` to `(base_dir / rel).parent`:
       - Rejects path traversal (`..`).
+      - Uses OS-native parts (never mangling POSIX backslash filenames).
       - If ANY intermediate ancestor was replaced with a symlink (symlink-parent restore attack #28),
         unlinks that symlink and creates a real directory inside `base_dir`.
       - Confirms the resulting parent resolves strictly inside `base_dir`.
     """
-    norm = _normalize_rel_path(rel)
-    parts = Path(norm).parts
+    parts = _raw_parts(rel)
     if not parts or ".." in parts:
         return None
     base_resolved = base_dir.resolve()
@@ -653,7 +703,6 @@ def _ensure_safe_real_parent(base_dir: Path, rel: str) -> Path | None:
                     return None
             cur.mkdir(exist_ok=True)
         else:
-            # Ensure writable during restore
             if not (stat.S_IMODE(st.st_mode) & 0o200):
                 try:
                     os.chmod(cur, stat.S_IMODE(st.st_mode) | 0o700)
@@ -669,19 +718,17 @@ def _ensure_safe_real_parent(base_dir: Path, rel: str) -> Path | None:
 def _safe_unlink_entry(base_dir: Path, rel: str) -> bool:
     """
     Safely unlink a file, symlink, hardlink, or special file (FIFO/socket) beneath `base_dir`.
-    Never follows any symlinked parent directory; returns True if absent or unlinked cleanly.
+    Preserves literal POSIX backslash filenames and never follows any symlinked parent directory (#28).
     """
-    norm = _normalize_rel_path(rel)
-    parts = Path(norm).parts
+    parts = _raw_parts(rel)
     if not parts or ".." in parts:
         return False
     cur = base_dir
     for part in parts[:-1]:
         cur = cur / part
         if cur.is_symlink():
-            # Never follow a symlinked parent; the symlink directory itself is unlinked as its own entry
             return False
-    raw_path = base_dir / norm
+    raw_path = _raw_join(base_dir, rel)
     try:
         raw_path.parent.resolve().relative_to(base_dir.resolve())
     except ValueError:
@@ -719,13 +766,17 @@ def _atomic_restore_entry(
     """
     Atomically restore a regular file or symlink inside `base_dir` (#28):
       - Repairs any symlinked parent directory BEFORE writing (blocks symlink-parent restore).
+      - Preserves literal POSIX backslash filenames.
       - Always writes to a fresh temp file and swaps via `os.replace()` (blocks hardlink write-through).
       - Restores exact file permission bits (`mode`) when provided.
     """
+    parts = _raw_parts(rel)
+    if not parts or ".." in parts:
+        return False
     parent = _ensure_safe_real_parent(base_dir, rel)
     if parent is None:
         return False
-    target = parent / Path(_normalize_rel_path(rel)).name
+    target = parent / parts[-1]
     try:
         st_existing = os.lstat(target)
     except FileNotFoundError:
@@ -776,7 +827,7 @@ def _atomic_restore_entry(
 def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str, int, int, int, int]]:
     """
     Snapshot all git-ignored files in `repo` (excluding `.git/`) as
-    `{rel_path: (size, sha256, mode, dev, ino, nlink)}`.
+    `{raw_rel_path: (size, sha256, mode, dev, ino, nlink)}`.
     Enables S2-3 / #28 ignored-file content, mode-only, FIFO, symlink, and hardlink detection
     without ever deleting pre-existing ignored files.
     """
@@ -793,10 +844,14 @@ def _snapshot_ignored_files(repo: Path) -> dict[str, tuple[int, str, int, int, i
     for raw_entry in res.stdout.split(b"\x00"):
         if not raw_entry:
             continue
-        rel = _normalize_rel_path(raw_entry.decode("utf-8", errors="surrogateescape"))
+        rel = raw_entry.decode("utf-8", errors="surrogateescape")
+        if os.name == "nt":
+            rel = rel.replace("\\", "/")
+        while rel.startswith("./"):
+            rel = rel[2:]
         if rel.startswith(".git/"):
             continue
-        full = repo / rel
+        full = _raw_join(repo, rel)
         try:
             snap[rel] = _lstat_entry_meta(full).as_tuple()
         except OSError:
@@ -812,14 +867,15 @@ def _capture_ignored_file_backups(
     backup_dir: Path | None = None,
 ) -> dict[str, tuple[str, bytes | str, int]]:
     """
-    Capture pre-existing ignored files (<= `max_file_bytes`), symlink targets, and permission modes
-    so tampered entries can be atomically restored without hardlink write-through.
-    Returns `{rel_path: ("file", raw_bytes, mode) | ("file_path", str(path), mode) | ("symlink", target, 0)}`.
+    Capture pre-existing non-tracked files (ignored, untracked, and nested `sub/.git/**` <= `max_file_bytes`),
+    symlink targets, and permission modes so tampered entries can be atomically restored without
+    hardlink write-through (#28).
+    Returns `{raw_rel_path: ("file", raw_bytes, mode) | ("file_path", str(path), mode) | ("symlink", target, 0)}`.
     """
     backups: dict[str, tuple[str, bytes | str, int]] = {}
     for idx, (rel, meta) in enumerate(pre_ignored.items()):
         size = int(meta[0])
-        full = repo / rel
+        full = _raw_join(repo, rel)
         try:
             st = os.lstat(full)
         except OSError:
@@ -904,39 +960,126 @@ def _locate_git_dir(repo: Path) -> Path:
     raise CodexBridgeError("Failed to locate .git directory for security snapshot (fail-closed)")
 
 
+def _locate_git_common_dir(repo: Path, git_dir: Path) -> Path | None:
+    """Return resolved `git-common-dir` when different from `git_dir` (linked worktree #28), else None."""
+    res = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"],
+        cwd=str(repo),
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=15,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        common = Path(res.stdout.strip())
+        if not common.is_absolute():
+            common = (repo / common).resolve()
+        else:
+            common = common.resolve()
+        if common != git_dir.resolve():
+            return common
+    return None
+
+
+def _snapshot_git_index(repo: Path) -> dict[str, tuple[str, str, str]]:
+    """
+    Capture authoritative Git staging index via `git ls-files --stage -z` (#28):
+    Returns `{raw_rel_path: (mode, blob_oid, stage)}`.
+    Detects staged additions/modifications/deletions/mode changes even if the worktree copy is later
+    reverted to match HEAD!
+    """
+    res = subprocess.run(
+        ["git", "ls-files", "--stage", "-z"],
+        cwd=str(repo),
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise CodexBridgeError("Failed to snapshot git index (--stage; fail-closed)")
+    out: dict[str, tuple[str, str, str]] = {}
+    for raw_rec in res.stdout.split(b"\x00"):
+        if not raw_rec:
+            continue
+        tab_idx = raw_rec.find(b"\t")
+        if tab_idx < 0:
+            continue
+        meta_txt = raw_rec[:tab_idx].decode("ascii", errors="replace").split()
+        path_txt = raw_rec[tab_idx + 1 :].decode("utf-8", errors="surrogateescape")
+        if os.name == "nt":
+            path_txt = path_txt.replace("\\", "/")
+        if len(meta_txt) >= 3:
+            out[path_txt] = (meta_txt[0], meta_txt[1], meta_txt[2])
+    return out
+
+
+def _snapshot_git_objects_inventory(objects_root_git_dir: Path) -> dict[str, tuple[int, int, int]]:
+    """
+    Snapshot all existing `.git/objects` loose objects and packfiles (`rel -> (size, dev, ino)`)
+    so deleting or tampering existing Git objects is immediately detected (#28).
+    """
+    obj_dir = objects_root_git_dir / "objects"
+    inv: dict[str, tuple[int, int, int]] = {}
+    if not obj_dir.is_dir() or obj_dir.is_symlink():
+        return inv
+    for dirpath, dirnames, filenames in os.walk(str(obj_dir), topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        rel_dp = "" if dp == obj_dir else _raw_rel_path(dp, obj_dir)
+        # `objects/info` is already monitored & backed up in full by _collect_monitored_git_entries
+        if rel_dp == "" and "info" in dirnames:
+            dirnames.remove("info")
+        for fname in filenames:
+            full_f = dp / fname
+            rel_f = fname if not rel_dp else f"{rel_dp}/{fname}"
+            try:
+                st = os.lstat(full_f)
+                inv[rel_f] = (int(st.st_size), int(st.st_dev), int(st.st_ino))
+            except OSError:
+                inv[rel_f] = (-1, 0, 0)
+    return inv
+
+
 def _collect_monitored_git_entries(git_dir: Path) -> tuple[dict[str, _FsEntryMeta], dict[str, int]]:
     """
     Collect lstat metadata for ALL security-critical `.git/` entries (#28):
-      - Root files: `config`, `HEAD`, `packed-refs`, `shallow`, and any `*.lock` (e.g. `index.lock`)
+      - Root dir mode (`"."`) + ALL direct root files/symlinks/specials EXCEPT volatile `index`
+        (covers `config`, `HEAD`, `packed-refs`, `shallow`, `FETCH_HEAD`, `ORIG_HEAD`, `description`,
+        `commondir`, `*.lock`, and any rogue dropped root file!)
       - Recursive subtrees: `hooks/`, `info/` (exclude/attributes/grafts), `refs/`, `objects/info/`
-        (alternates/packs), `modules/`, `worktrees/`.
+        (alternates/packs), `modules/`, `worktrees/` (including EVERY directory's permission mode!).
     Pure Python os.walk/os.lstat — works even if `.git/config` is corrupted!
     """
     entries: dict[str, _FsEntryMeta] = {}
     dirs: dict[str, int] = {}
 
-    for root_name in MONITORED_GIT_ROOT_FILES:
-        p = git_dir / root_name
-        try:
-            entries[root_name] = _lstat_entry_meta(p)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            entries[root_name] = _FsEntryMeta("special", -2, "unreadable", 0, 0, 0, 0)
+    try:
+        st_root = os.lstat(git_dir)
+        if stat.S_ISDIR(st_root.st_mode):
+            dirs["."] = stat.S_IMODE(st_root.st_mode)
+    except OSError:
+        return entries, dirs
 
-    # Also detect ANY lockfile directly in git_dir (e.g. index.lock, HEAD.lock, config.lock)
+    # Monitor ALL direct root files/symlinks/specials in git_dir (except `index`, audited via --stage)
     try:
         for child in os.scandir(git_dir):
-            if child.name.endswith(".lock"):
-                try:
-                    entries[child.name] = _lstat_entry_meta(Path(child.path))
-                except OSError:
-                    entries[child.name] = _FsEntryMeta("special", -2, "unreadable", 0, 0, 0, 0)
+            name = child.name
+            if name == "index":
+                continue
+            p = Path(child.path)
+            try:
+                st_c = os.lstat(p)
+            except OSError:
+                entries[name] = _FsEntryMeta("special", -2, "unreadable", 0, 0, 0, 0)
+                continue
+            if stat.S_ISDIR(st_c.st_mode) and not stat.S_ISLNK(st_c.st_mode):
+                continue
+            entries[name] = _lstat_entry_meta(p)
     except OSError:
         pass
 
     for sub in MONITORED_GIT_SUBDIRS:
-        sub_path = git_dir / sub
+        sub_path = _raw_join(git_dir, sub)
         try:
             st_sub = os.lstat(sub_path)
         except FileNotFoundError:
@@ -950,7 +1093,7 @@ def _collect_monitored_git_entries(git_dir: Path) -> tuple[dict[str, _FsEntryMet
         dirs[sub] = stat.S_IMODE(st_sub.st_mode)
         for dirpath, dirnames, filenames in os.walk(str(sub_path), topdown=True, followlinks=False):
             dp = Path(dirpath)
-            rel_dp = _normalize_rel_path(str(dp.relative_to(git_dir)))
+            rel_dp = _raw_rel_path(dp, git_dir)
             real_subdirs: list[str] = []
             for dname in list(dirnames):
                 full_d = dp / dname
@@ -981,9 +1124,9 @@ def _snapshot_git_internals(
     git_dir: Path | None = None,
 ) -> dict[str, tuple[int, str, int, int, int, int]]:
     """
-    Snapshot security-critical Git metadata (`config`, `HEAD`, `packed-refs`, `shallow`, `*.lock`,
-    `hooks/**`, `info/**` [exclude/attributes/grafts], `refs/**`, `objects/info/**` [alternates],
-    `modules/**`, `worktrees/**`) including mode & hardlink nlink (#28).
+    Snapshot security-critical Git metadata (all direct root files except volatile `index`,
+    plus `hooks/**`, `info/**`, `refs/**`, `objects/info/**`, `modules/**`, `worktrees/**`)
+    including mode & hardlink nlink (#28).
     """
     resolved_git_dir = git_dir if git_dir is not None else _locate_git_dir(repo)
     entries, _ = _collect_monitored_git_entries(resolved_git_dir)
@@ -1001,7 +1144,7 @@ def _capture_git_internals_backups(
     backups: dict[str, tuple[str, bytes | str, int]] = {}
     for rel, meta in pre_git_internals.items():
         size = int(meta[0])
-        full = resolved_git_dir / rel
+        full = _raw_join(resolved_git_dir, rel)
         try:
             st = os.lstat(full)
         except OSError:
@@ -1028,39 +1171,61 @@ def _restore_git_internals(
     *,
     git_dir: Path | None = None,
     pre_git_dirs: Mapping[str, int] | None = None,
+    label_prefix: str = ".git",
 ) -> list[str]:
     """
     Restore modified/deleted monitored `.git/` entries atomically (symlink-parent safe & hardlink-safe),
-    remove ANY newly created monitored `.git/` file/symlink/special/lockfile (e.g. `index.lock`,
-    `objects/info/alternates`, `info/grafts`, `hooks/*`, `refs/*`), and remove newly created dirs (#28).
+    remove ANY newly created monitored `.git/` file/symlink/special/lockfile, restore directory modes
+    and missing pre-existing dirs, and remove newly created dirs (#28).
     """
     resolved_git_dir = git_dir if git_dir is not None else _locate_git_dir(repo)
     unrestored: list[str] = []
 
+    # 0. Ensure git_dir root itself is writable during restoration
+    if pre_git_dirs is not None and "." in pre_git_dirs:
+        try:
+            st_r = os.lstat(resolved_git_dir)
+            if stat.S_ISDIR(st_r.st_mode) and not (stat.S_IMODE(st_r.st_mode) & 0o700):
+                os.chmod(resolved_git_dir, stat.S_IMODE(st_r.st_mode) | 0o700)
+        except OSError:
+            pass
+
     # 1. Remove ANY newly created monitored Git internal file/symlink/special/lock not present pre-run
     for rel in sorted(set(post_git_internals) - set(pre_git_internals), reverse=True):
         if not _safe_unlink_entry(resolved_git_dir, rel):
-            unrestored.append(f".git/{rel}")
+            unrestored.append(f"{label_prefix}/{rel}")
 
     # 2. Restore modified, chmodded, hardlinked, or deleted pre-existing monitored Git internal entries
     for rel, pre_meta in pre_git_internals.items():
         if post_git_internals.get(rel) == pre_meta:
             continue
         if rel not in backups:
-            unrestored.append(f".git/{rel}")
+            unrestored.append(f"{label_prefix}/{rel}")
             continue
         kind, payload, mode = backups[rel]
         if not _atomic_restore_entry(resolved_git_dir, rel, kind, payload, mode):
-            unrestored.append(f".git/{rel}")
+            unrestored.append(f"{label_prefix}/{rel}")
 
-    # 3. Remove newly created empty dirs inside monitored .git subtrees
+    # 3. Restore deleted pre-existing dirs, restore dir modes, and remove newly created dirs
     if pre_git_dirs is not None:
         _, cur_git_dirs = _collect_monitored_git_entries(resolved_git_dir)
         for d in sorted(set(cur_git_dirs) - set(pre_git_dirs), key=lambda x: x.count("/"), reverse=True):
+            if d == ".":
+                continue
             try:
-                (resolved_git_dir / d).rmdir()
+                _raw_join(resolved_git_dir, d).rmdir()
             except OSError:
-                pass
+                unrestored.append(f"{label_prefix}/{d}")
+        for d, pre_mode in sorted(pre_git_dirs.items(), key=lambda kv: kv[0].count("/")):
+            target_d = resolved_git_dir if d == "." else _raw_join(resolved_git_dir, d)
+            try:
+                if d != "." and not target_d.exists():
+                    target_d.mkdir(parents=True, exist_ok=True)
+                cur_m = stat.S_IMODE(os.lstat(target_d).st_mode)
+                if cur_m != pre_mode:
+                    os.chmod(target_d, pre_mode)
+            except OSError:
+                unrestored.append(f"{label_prefix}/{d}")
     return unrestored
 
 
@@ -1245,7 +1410,7 @@ def _run_git(repo: Path, *args: str, check: bool = True) -> subprocess.Completed
 
 
 def _run_git_nul_paths(repo: Path, *args: str) -> tuple[int, list[str], str]:
-    """Run a `-z` NUL-delimited git listing command so quoted/special/non-ASCII filenames are never mangled (#28)."""
+    """Run a `-z` NUL-delimited git listing command preserving POSIX backslash & non-ASCII filenames (#28)."""
     res = subprocess.run(
         ["git", *args],
         cwd=str(repo),
@@ -1253,11 +1418,16 @@ def _run_git_nul_paths(repo: Path, *args: str) -> tuple[int, list[str], str]:
         check=False,
         timeout=30,
     )
-    paths = [
-        _normalize_rel_path(raw.decode("utf-8", errors="surrogateescape"))
-        for raw in res.stdout.split(b"\x00")
-        if raw
-    ]
+    paths: list[str] = []
+    for raw in res.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        txt = raw.decode("utf-8", errors="surrogateescape")
+        if os.name == "nt":
+            txt = txt.replace("\\", "/")
+        while txt.startswith("./"):
+            txt = txt[2:]
+        paths.append(txt)
     stderr_txt = res.stderr.decode("utf-8", errors="replace").strip()
     return res.returncode, paths, stderr_txt
 
@@ -1284,31 +1454,59 @@ class CodexAgentBridge:
             [Sequence[str], str, Path, Mapping[str, str], int], SubprocessOutcome
         ] = _default_subprocess_runner,
     ) -> None:
-        if not isinstance(config, CodexBridgeConfig):
-            raise CodexBridgeError(f"config must be CodexBridgeConfig, got {type(config).__name__!r}")
-        if not isinstance(budget, BudgetLedger):
-            raise CodexBridgeError(f"budget must be BudgetLedger, got {type(budget).__name__!r}")
+        if type(config) is not CodexBridgeConfig:
+            raise CodexBridgeError(f"config must be exact CodexBridgeConfig, got {type(config).__name__!r}")
+        if type(budget) is not BudgetLedger:
+            raise CodexBridgeError(f"budget must be exact BudgetLedger (subclasses forbidden), got {type(budget).__name__!r}")
         self.config = config
         self.budget = budget
+        self._pinned_budget_path = Path(budget.path).resolve()
+        self._pinned_budget_clock_fn = budget._clock_fn
+        self._pinned_budget_caps = (
+            budget.max_daily_tokens,
+            budget.max_daily_calls,
+            budget.max_tokens_per_call,
+            budget.max_output_tokens_per_call,
+        )
         self._runner = subprocess_runner
         self._validate_budget_policy()
 
     def _validate_budget_policy(self) -> None:
-        """Cross-check injected BudgetLedger against CodexBridgeConfig and hard ceilings (#29)."""
+        """Cross-check injected BudgetLedger against CodexBridgeConfig, pinned path/clock/caps, and hard ceilings (#29)."""
+        if type(self.budget) is not BudgetLedger:
+            raise CodexBridgeError(
+                f"BudgetLedger subclass/replacement detected ({type(self.budget).__name__!r}; fail-closed)"
+            )
+        cur_dt = object.__getattribute__(self.budget, "max_daily_tokens")
+        cur_dc = object.__getattribute__(self.budget, "max_daily_calls")
+        if isinstance(cur_dt, int) and not isinstance(cur_dt, bool) and cur_dt > self.config.max_daily_tokens:
+            raise CodexBridgeError(
+                f"Injected BudgetLedger.max_daily_tokens ({cur_dt}) "
+                f"exceeds CodexBridgeConfig.max_daily_tokens ({self.config.max_daily_tokens})"
+            )
+        if isinstance(cur_dc, int) and not isinstance(cur_dc, bool) and cur_dc > self.config.max_daily_calls:
+            raise CodexBridgeError(
+                f"Injected BudgetLedger.max_daily_calls ({cur_dc}) "
+                f"exceeds CodexBridgeConfig.max_daily_calls ({self.config.max_daily_calls})"
+            )
         try:
             self.budget._assert_runtime_ceilings()
         except Exception as exc:
             raise CodexBridgeError(f"Injected BudgetLedger violates hard ceiling: {exc}") from None
-        if self.budget.max_daily_tokens > self.config.max_daily_tokens:
+        if Path(self.budget.path).resolve() != self._pinned_budget_path:
             raise CodexBridgeError(
-                f"Injected BudgetLedger.max_daily_tokens ({self.budget.max_daily_tokens}) "
-                f"exceeds CodexBridgeConfig.max_daily_tokens ({self.config.max_daily_tokens})"
+                f"BudgetLedger.path mutated post-init ({self.budget.path} != {self._pinned_budget_path}; fail-closed)"
             )
-        if self.budget.max_daily_calls > self.config.max_daily_calls:
-            raise CodexBridgeError(
-                f"Injected BudgetLedger.max_daily_calls ({self.budget.max_daily_calls}) "
-                f"exceeds CodexBridgeConfig.max_daily_calls ({self.config.max_daily_calls})"
-            )
+        if self.budget._clock_fn is not self._pinned_budget_clock_fn:
+            raise CodexBridgeError("BudgetLedger._clock_fn mutated post-init (fail-closed)")
+        cur_caps = (
+            self.budget.max_daily_tokens,
+            self.budget.max_daily_calls,
+            self.budget.max_tokens_per_call,
+            self.budget.max_output_tokens_per_call,
+        )
+        if cur_caps != self._pinned_budget_caps:
+            raise CodexBridgeError("BudgetLedger caps mutated post-init (fail-closed, #29)")
 
     @classmethod
     def from_settings(
@@ -1644,6 +1842,7 @@ class CodexAgentBridge:
         orig_branch = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         pre_head = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
         pre_git_dir = _locate_git_dir(repo)
+        pre_common_git_dir = _locate_git_common_dir(repo, pre_git_dir)
         _, pre_untracked_list, _ = _run_git_nul_paths(repo, "ls-files", "--others", "--exclude-standard", "-z")
         pre_untracked = set(pre_untracked_list)
 
@@ -1651,6 +1850,26 @@ class CodexAgentBridge:
             if not unrestored:
                 return ""
             return f" | UNRESTORED_FILES_REQUIRE_MANUAL_RECOVERY={unrestored}"
+
+        # #28(6): Refuse workspace-write BEFORE switching branches if pre-existing worktree contains
+        # hardlinks (nlink > 1) or symlinks resolving outside `repo` (in-place write-through is irreversible!).
+        pre_check_entries, _ = _snapshot_worktree_fs(repo)
+        for pre_rel, pre_meta in pre_check_entries.items():
+            if pre_meta.kind == "file" and pre_meta.nlink > 1:
+                raise CodexBridgeError(
+                    f"Refusing workspace-write: pre-existing hardlinked file (nlink={pre_meta.nlink}) "
+                    f"at {pre_rel!r} could cause irreversible external write-through (#28)"
+                )
+            if pre_meta.kind == "symlink":
+                raw_sym = _raw_join(repo, pre_rel)
+                try:
+                    resolved_sym = raw_sym.resolve()
+                    resolved_sym.relative_to(repo)
+                except (OSError, ValueError):
+                    raise CodexBridgeError(
+                        f"Refusing workspace-write: pre-existing external symlink at {pre_rel!r} "
+                        "could cause irreversible external write-through (#28)"
+                    ) from None
 
         # 2. Switch/create isolated patch branch BEFORE snapshotting post-checkout .git refs & launching Codex
         if orig_branch != clean_branch:
@@ -1662,12 +1881,44 @@ class CodexAgentBridge:
         if actual_branch in PROTECTED_BRANCHES or actual_branch != clean_branch:
             raise CodexBridgeError(f"Branch isolation check failed: HEAD is on {actual_branch!r}")
 
+        # 2b. Snapshot worktree, repo root mode, .git pointer, git_dir,
+        #     common_git_dir (linked worktree), git index (--stage), and .git/objects inventory (#28).
+        pre_repo_root_mode = stat.S_IMODE(os.lstat(repo).st_mode)
+        pre_fs_entries, pre_fs_dirs = _snapshot_worktree_fs(repo)
+
+        dot_git_path = repo / ".git"
+        pre_dot_git_st = os.lstat(dot_git_path)
+        pre_dot_git_is_file = stat.S_ISREG(pre_dot_git_st.st_mode)
+        pre_dot_git_file_bytes: bytes | None = dot_git_path.read_bytes() if pre_dot_git_is_file else None
+        pre_dot_git_file_mode: int = stat.S_IMODE(pre_dot_git_st.st_mode)
+
+        pre_git_dir_st = os.lstat(pre_git_dir)
+        pre_git_dir_ino: tuple[int, int] = (int(pre_git_dir_st.st_dev), int(pre_git_dir_st.st_ino))
+        pre_common_git_dir_ino: tuple[int, int] | None = None
+        if pre_common_git_dir is not None:
+            st_cg = os.lstat(pre_common_git_dir)
+            pre_common_git_dir_ino = (int(st_cg.st_dev), int(st_cg.st_ino))
+        protected_git_inodes: set[tuple[int, int]] = {pre_git_dir_ino}
+        if pre_common_git_dir_ino is not None:
+            protected_git_inodes.add(pre_common_git_dir_ino)
+
+        objects_root_git_dir = pre_common_git_dir if pre_common_git_dir is not None else pre_git_dir
+        pre_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+        pre_index = _snapshot_git_index(repo)
+        _, pre_tracked_list, _ = _run_git_nul_paths(repo, "ls-files", "-z")
+        pre_tracked = set(pre_tracked_list)
+
         with tempfile.TemporaryDirectory(prefix="codex_ignored_bak_") as _bak_dir_str:
-            pre_fs_entries, pre_fs_dirs = _snapshot_worktree_fs(repo)
             pre_ignored = _snapshot_ignored_files(repo)
-            pre_ignored_backups = _capture_ignored_file_backups(
+            # Backup ALL pre-existing non-tracked files (ignored + untracked + nested `sub/.git/**`!)
+            pre_nontracked: dict[str, tuple[int, str, int, int, int, int]] = {
+                rel: meta.as_tuple()
+                for rel, meta in pre_fs_entries.items()
+                if rel not in pre_tracked
+            }
+            pre_nontracked_backups = _capture_ignored_file_backups(
                 repo,
-                pre_ignored,
+                pre_nontracked,
                 max_file_bytes=max_ignored_backup_bytes,
                 backup_dir=Path(_bak_dir_str),
             )
@@ -1675,29 +1926,144 @@ class CodexAgentBridge:
             pre_git_internals = {rel: meta.as_tuple() for rel, meta in pre_git_entries.items()}
             pre_git_backups = _capture_git_internals_backups(repo, pre_git_internals, git_dir=pre_git_dir)
 
+            pre_common_entries: dict[str, _FsEntryMeta] = {}
+            pre_common_dirs: dict[str, int] = {}
+            pre_common_internals: dict[str, tuple[int, str, int, int, int, int]] = {}
+            pre_common_backups: dict[str, tuple[str, bytes | str, int]] = {}
+            if pre_common_git_dir is not None:
+                pre_common_entries, pre_common_dirs = _collect_monitored_git_entries(pre_common_git_dir)
+                pre_common_internals = {rel: meta.as_tuple() for rel, meta in pre_common_entries.items()}
+                pre_common_backups = _capture_git_internals_backups(
+                    repo, pre_common_internals, git_dir=pre_common_git_dir
+                )
+
+            def _recover_moved_git_dir(target_dir: Path, expected_ino: tuple[int, int]) -> bool:
+                """If `.git` was renamed (e.g. `mv .git .git.bak`), find original inode and move it back (#28)."""
+                try:
+                    cur_st = os.lstat(target_dir)
+                    if stat.S_ISDIR(cur_st.st_mode) and (int(cur_st.st_dev), int(cur_st.st_ino)) == expected_ino:
+                        return True
+                except OSError:
+                    pass
+                search_parents = [repo, target_dir.parent]
+                found_moved: Path | None = None
+                for sp in search_parents:
+                    try:
+                        for dirpath, dirnames, _ in os.walk(str(sp), topdown=True, followlinks=False):
+                            dp = Path(dirpath)
+                            for dname in list(dirnames):
+                                cand = dp / dname
+                                try:
+                                    cst = os.lstat(cand)
+                                except OSError:
+                                    continue
+                                if stat.S_ISDIR(cst.st_mode) and (int(cst.st_dev), int(cst.st_ino)) == expected_ino:
+                                    found_moved = cand
+                                    break
+                            if found_moved is not None:
+                                break
+                            # Keep non-repo parent search shallow (immediate children only)
+                            if sp != repo:
+                                dirnames.clear()
+                    except OSError:
+                        continue
+                    if found_moved is not None:
+                        break
+                if found_moved is None:
+                    return False
+                try:
+                    # Remove any impostor placed at target_dir before moving real git dir back
+                    try:
+                        imp_st = os.lstat(target_dir)
+                        if stat.S_ISDIR(imp_st.st_mode) and not stat.S_ISLNK(imp_st.st_mode):
+                            shutil.rmtree(target_dir)
+                        else:
+                            target_dir.unlink()
+                    except FileNotFoundError:
+                        pass
+                    os.replace(found_moved, target_dir)
+                    return True
+                except OSError:
+                    return False
+
             def _rollback_all() -> list[str]:
                 unrestored: list[str] = []
 
-                # Step A (FIRST — pure Python, zero git subprocesses!):
-                # Restore .git internals (fixes corrupted .git/config and removes Codex-created index.lock / *.lock)
-                post_git = _snapshot_git_internals(repo, git_dir=pre_git_dir)
-                unrestored.extend(
-                    _restore_git_internals(
-                        repo,
-                        pre_git_internals,
-                        post_git,
-                        pre_git_backups,
-                        git_dir=pre_git_dir,
-                        pre_git_dirs=pre_git_dirs,
+                # Step A0: Ensure repo root & pre-existing dirs are writable/searchable during rollback
+                # (exact pre-run modes are restored in Step D!)
+                try:
+                    cur_root_mode = stat.S_IMODE(os.lstat(repo).st_mode)
+                    if (cur_root_mode & 0o700) != 0o700:
+                        os.chmod(repo, cur_root_mode | 0o700)
+                except OSError:
+                    unrestored.append("__repo_root_chmod_failed__")
+                for d_rel in sorted(pre_fs_dirs, key=lambda x: x.count("/")):
+                    d_path = _raw_join(repo, d_rel)
+                    try:
+                        dst = os.lstat(d_path)
+                        if stat.S_ISDIR(dst.st_mode) and not stat.S_ISLNK(dst.st_mode):
+                            cm = stat.S_IMODE(dst.st_mode)
+                            if (cm & 0o700) != 0o700:
+                                os.chmod(d_path, cm | 0o700)
+                    except OSError:
+                        pass
+
+                # Step A1: Recover moved `.git` / common git dir BEFORE any worktree cleanup (#28(5))
+                if not _recover_moved_git_dir(pre_git_dir, pre_git_dir_ino):
+                    unrestored.append("__git_dir_missing_or_replaced__")
+                if pre_common_git_dir is not None and pre_common_git_dir_ino is not None:
+                    if not _recover_moved_git_dir(pre_common_git_dir, pre_common_git_dir_ino):
+                        unrestored.append("__git_common_dir_missing_or_replaced__")
+
+                # Restore linked worktree `.git` pointer file if altered/deleted/replaced (#28(1))
+                if pre_dot_git_is_file and pre_dot_git_file_bytes is not None:
+                    if not _atomic_restore_entry(
+                        repo, ".git", "file", pre_dot_git_file_bytes, pre_dot_git_file_mode
+                    ):
+                        unrestored.append(".git")
+
+                # Step A2 (pure Python, zero git subprocesses!):
+                # Restore .git internals + linked worktree common_git_dir internals (files & dir modes)
+                if pre_git_dir.is_dir():
+                    post_git = _snapshot_git_internals(repo, git_dir=pre_git_dir)
+                    unrestored.extend(
+                        _restore_git_internals(
+                            repo,
+                            pre_git_internals,
+                            post_git,
+                            pre_git_backups,
+                            git_dir=pre_git_dir,
+                            pre_git_dirs=pre_git_dirs,
+                            label_prefix=".git",
+                        )
                     )
-                )
+                if pre_common_git_dir is not None and pre_common_git_dir.is_dir():
+                    post_common = _snapshot_git_internals(repo, git_dir=pre_common_git_dir)
+                    unrestored.extend(
+                        _restore_git_internals(
+                            repo,
+                            pre_common_internals,
+                            post_common,
+                            pre_common_backups,
+                            git_dir=pre_common_git_dir,
+                            pre_git_dirs=pre_common_dirs,
+                            label_prefix=".git-common",
+                        )
+                    )
 
                 # Step B (pure Python worktree cleanup before git reset):
-                # Remove symlinked dirs that replaced pre-existing dirs AND newly created entries,
-                # and break any newly introduced hardlinks on pre-existing paths BEFORE git reset --hard
-                # so tracked-file rollback can NEVER write through to an external hardlink target (#28).
-                cur_entries, cur_dirs = _snapshot_worktree_fs(repo)
+                # Remove newly created entries & break newly introduced hardlinks BEFORE git reset --hard.
+                # NEVER delete any path under a protected original git directory inode (#28(5))!
+                cur_entries, _ = _snapshot_worktree_fs(repo)
                 for rel in sorted(set(cur_entries) - set(pre_fs_entries), reverse=True):
+                    top_p = _raw_join(repo, _raw_parts(rel)[0]) if _raw_parts(rel) else None
+                    if top_p is not None:
+                        try:
+                            tst = os.lstat(top_p)
+                            if (int(tst.st_dev), int(tst.st_ino)) in protected_git_inodes:
+                                continue
+                        except OSError:
+                            pass
                     if not _safe_unlink_entry(repo, rel):
                         unrestored.append(rel)
                 for rel, pre_m in pre_fs_entries.items():
@@ -1711,20 +2077,17 @@ class CodexAgentBridge:
                         if not _safe_unlink_entry(repo, rel):
                             unrestored.append(rel)
 
-                # Restore tampered pre-existing ignored files atomically (symlink-parent & hardlink safe)
-                try:
-                    post_ign_1 = _snapshot_ignored_files(repo)
-                except CodexBridgeError:
-                    post_ign_1 = {
-                        rel: cur_entries[rel].as_tuple()
-                        for rel in pre_ignored
-                        if rel in cur_entries
-                    }
+                # Restore tampered pre-existing non-tracked files (ignored + untracked + nested sub/.git/**)
+                cur_nontracked_1 = {
+                    rel: cur_entries[rel].as_tuple()
+                    for rel in pre_nontracked
+                    if rel in cur_entries
+                }
                 unrestored.extend(
-                    _restore_tampered_ignored_files(repo, pre_ignored, post_ign_1, pre_ignored_backups)
+                    _restore_tampered_ignored_files(repo, pre_nontracked, cur_nontracked_1, pre_nontracked_backups)
                 )
 
-                # Step C: Reset tracked files to pre_head & switch back to orig_branch (checking returncodes!)
+                # Step C: Reset tracked files + staging index to pre_head & switch back to orig_branch
                 unrestored.extend(
                     self._revert_patch_worktree(
                         repo=repo,
@@ -1734,52 +2097,102 @@ class CodexAgentBridge:
                     )
                 )
 
-                # Step D: Post-reset convergence pass (catches ignore-rule transitions like .gitignore + .env,
-                # quoted filenames, mode-only chmod on tracked/ignored files, and newly created empty dirs!)
-                conv_entries, conv_dirs = _snapshot_worktree_fs(repo)
+                # Step D: Post-reset convergence pass (ignore-rule transitions, POSIX backslash names,
+                # nested sub/.git/**, deleted pre-existing empty dirs, mode-only chmod on files/dirs/root!)
+                conv_entries, _ = _snapshot_worktree_fs(repo)
                 for rel in sorted(set(conv_entries) - set(pre_fs_entries), reverse=True):
+                    top_p = _raw_join(repo, _raw_parts(rel)[0]) if _raw_parts(rel) else None
+                    if top_p is not None:
+                        try:
+                            tst = os.lstat(top_p)
+                            if (int(tst.st_dev), int(tst.st_ino)) in protected_git_inodes:
+                                continue
+                        except OSError:
+                            pass
                     if not _safe_unlink_entry(repo, rel):
                         unrestored.append(rel)
 
-                try:
-                    post_ign_2 = _snapshot_ignored_files(repo)
-                    unrestored.extend(
-                        _restore_tampered_ignored_files(repo, pre_ignored, post_ign_2, pre_ignored_backups)
-                    )
-                except CodexBridgeError:
-                    unrestored.append("__post_rollback_ignored_snapshot_failed__")
-
-                # Restore mode-only changes on any pre-existing working-tree files/dirs
+                # Recreate any deleted pre-existing directories shallowest-first (#28(7))
                 conv_entries_2, conv_dirs_2 = _snapshot_worktree_fs(repo)
+                for d_rel, pre_d_mode in sorted(pre_fs_dirs.items(), key=lambda kv: kv[0].count("/")):
+                    d_path = _raw_join(repo, d_rel)
+                    if d_rel not in conv_dirs_2:
+                        try:
+                            d_path.mkdir(parents=True, exist_ok=True)
+                            os.chmod(d_path, pre_d_mode)
+                        except OSError:
+                            unrestored.append(d_rel)
+                    elif conv_dirs_2[d_rel] != pre_d_mode:
+                        try:
+                            os.chmod(d_path, pre_d_mode)
+                        except OSError:
+                            unrestored.append(d_rel)
+
+                # Restore any pre-existing file/symlink whose content, kind, or mode still differs (#28(2)/(9))
+                conv_entries_3, conv_dirs_3 = _snapshot_worktree_fs(repo)
                 for rel, pre_m in pre_fs_entries.items():
-                    cur_m = conv_entries_2.get(rel)
-                    if cur_m is None:
-                        if rel in pre_ignored_backups:
-                            bak = pre_ignored_backups[rel]
+                    cur_m = conv_entries_3.get(rel)
+                    if cur_m is None or cur_m.kind != pre_m.kind or cur_m.sha256 != pre_m.sha256 or cur_m.size != pre_m.size:
+                        if rel in pre_nontracked_backups:
+                            bak = pre_nontracked_backups[rel]
                             if not _atomic_restore_entry(repo, rel, str(bak[0]), bak[1], int(bak[2])):
                                 unrestored.append(rel)
                         else:
                             unrestored.append(rel)
                     elif cur_m.kind == "file" and pre_m.kind == "file" and cur_m.mode != pre_m.mode:
                         try:
-                            os.chmod(repo / rel, pre_m.mode)
+                            os.chmod(_raw_join(repo, rel), pre_m.mode)
                         except OSError:
                             unrestored.append(rel)
 
-                for d_rel, pre_d_mode in pre_fs_dirs.items():
-                    cur_d_mode = conv_dirs_2.get(d_rel)
-                    if cur_d_mode is not None and cur_d_mode != pre_d_mode:
-                        try:
-                            os.chmod(repo / d_rel, pre_d_mode)
-                        except OSError:
-                            unrestored.append(d_rel)
-
-                # Remove newly created empty directories deepest-first
-                for d_rel in sorted(set(conv_dirs_2) - set(pre_fs_dirs), key=lambda x: x.count("/"), reverse=True):
+                # Remove newly created empty directories deepest-first (never deleting protected git inodes!)
+                for d_rel in sorted(set(conv_dirs_3) - set(pre_fs_dirs), key=lambda x: x.count("/"), reverse=True):
+                    d_path = _raw_join(repo, d_rel)
                     try:
-                        (repo / d_rel).rmdir()
+                        dst = os.lstat(d_path)
+                        if (int(dst.st_dev), int(dst.st_ino)) in protected_git_inodes:
+                            continue
+                        d_path.rmdir()
                     except OSError:
                         unrestored.append(d_rel)
+
+                # Restore repo root mode (#28(8))
+                try:
+                    if stat.S_IMODE(os.lstat(repo).st_mode) != pre_repo_root_mode:
+                        os.chmod(repo, pre_repo_root_mode)
+                except OSError:
+                    unrestored.append("__repo_root_mode__")
+
+                # Step E: Final universal post-rollback verification pass — ANY remaining discrepancy
+                # (e.g. >16MiB tampered file, tampered FIFO, deleted .git/objects, unrecoverable index)
+                # MUST be surfaced in UNRESTORED_FILES_REQUIRE_MANUAL_RECOVERY (#28(2)/(5)/(7)/(8)/(9))!
+                final_entries, final_dirs = _snapshot_worktree_fs(repo)
+                for rel in sorted(set(final_entries) - set(pre_fs_entries)):
+                    unrestored.append(rel)
+                for rel, pre_m in pre_fs_entries.items():
+                    fm = final_entries.get(rel)
+                    if fm is None or fm.kind != pre_m.kind or fm.sha256 != pre_m.sha256 or fm.size != pre_m.size or fm.mode != pre_m.mode:
+                        unrestored.append(rel)
+                for d_rel in sorted(set(final_dirs) - set(pre_fs_dirs)):
+                    unrestored.append(d_rel)
+                for d_rel, pre_d_mode in pre_fs_dirs.items():
+                    if final_dirs.get(d_rel) != pre_d_mode:
+                        unrestored.append(d_rel)
+
+                # Verify .git/objects & pre_head commit & index integrity after rollback
+                final_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+                for obj_rel, obj_meta in pre_objects_inv.items():
+                    if final_objects_inv.get(obj_rel) != obj_meta:
+                        unrestored.append(f".git/objects/{obj_rel}")
+                head_chk = _run_git(repo, "cat-file", "-e", f"{pre_head}^{{commit}}", check=False)
+                if head_chk.returncode != 0:
+                    unrestored.append("__git_pre_head_object_missing__")
+                try:
+                    final_index = _snapshot_git_index(repo)
+                    if final_index != pre_index:
+                        unrestored.append("__git_index_unrestored__")
+                except CodexBridgeError:
+                    unrestored.append("__git_index_unreadable__")
 
                 return sorted(set(unrestored))
 
@@ -1815,20 +2228,106 @@ class CodexAgentBridge:
             except Exception as exc:
                 settlement_exc = exc
 
-            # 4. Post-run audit (pure-Python .git & worktree lstat FIRST so invalid .git/config or index.lock
-            #    ALWAYS triggers full rollback instead of crashing before rollback!)
+            # 4. Post-run audit (pure-Python .git, common_git_dir, .git pointer, objects, repo root mode,
+            #    git index, and worktree lstat FIRST so ANY tamper ALWAYS triggers full rollback!)
             violations: list[str] = []
 
-            post_git_internals = _snapshot_git_internals(repo, git_dir=pre_git_dir)
-            git_internals_changed = sorted(
-                {
-                    rel
-                    for rel in (set(pre_git_internals) | set(post_git_internals))
-                    if pre_git_internals.get(rel) != post_git_internals.get(rel)
-                }
+            # 4a. Check repo root permissions (#28(8))
+            try:
+                post_repo_root_mode = stat.S_IMODE(os.lstat(repo).st_mode)
+                if post_repo_root_mode != pre_repo_root_mode:
+                    violations.append(
+                        f"repo_root_mode_modified:{oct(pre_repo_root_mode)}->{oct(post_repo_root_mode)}"
+                    )
+            except OSError:
+                violations.append("repo_root_stat_failed")
+
+            # 4b. Check linked worktree `.git` pointer file & `.git` / common dir inode integrity (#28(1)/(5))
+            if pre_dot_git_is_file:
+                try:
+                    st_dg = os.lstat(dot_git_path)
+                    if (
+                        not stat.S_ISREG(st_dg.st_mode)
+                        or stat.S_IMODE(st_dg.st_mode) != pre_dot_git_file_mode
+                        or dot_git_path.read_bytes() != pre_dot_git_file_bytes
+                    ):
+                        violations.append("git_pointer_file_modified:.git")
+                except OSError:
+                    violations.append("git_pointer_file_missing:.git")
+
+            git_dir_intact = False
+            try:
+                st_post_gd = os.lstat(pre_git_dir)
+                git_dir_intact = (
+                    stat.S_ISDIR(st_post_gd.st_mode)
+                    and (int(st_post_gd.st_dev), int(st_post_gd.st_ino)) == pre_git_dir_ino
+                )
+            except OSError:
+                git_dir_intact = False
+            if not git_dir_intact:
+                violations.append("git_dir_moved_or_replaced:.git")
+
+            common_git_dir_intact = True
+            if pre_common_git_dir is not None and pre_common_git_dir_ino is not None:
+                try:
+                    st_post_cgd = os.lstat(pre_common_git_dir)
+                    common_git_dir_intact = (
+                        stat.S_ISDIR(st_post_cgd.st_mode)
+                        and (int(st_post_cgd.st_dev), int(st_post_cgd.st_ino)) == pre_common_git_dir_ino
+                    )
+                except OSError:
+                    common_git_dir_intact = False
+                if not common_git_dir_intact:
+                    violations.append("git_common_dir_moved_or_replaced:.git-common")
+
+            git_internals_changed: list[str] = []
+            if git_dir_intact:
+                post_git_entries, post_git_dirs = _collect_monitored_git_entries(pre_git_dir)
+                post_git_internals = {rel: meta.as_tuple() for rel, meta in post_git_entries.items()}
+                git_internals_changed = sorted(
+                    {
+                        rel
+                        for rel in (set(pre_git_internals) | set(post_git_internals))
+                        if pre_git_internals.get(rel) != post_git_internals.get(rel)
+                    }
+                )
+                for rel in git_internals_changed:
+                    violations.append(f"git_internals_modified:{rel}")
+                for d_rel in sorted(set(pre_git_dirs) | set(post_git_dirs)):
+                    if pre_git_dirs.get(d_rel) != post_git_dirs.get(d_rel):
+                        violations.append(f"git_dir_mode_or_structure_modified:{d_rel}")
+
+            common_internals_changed: list[str] = []
+            if pre_common_git_dir is not None and common_git_dir_intact:
+                post_common_entries, post_common_dirs = _collect_monitored_git_entries(pre_common_git_dir)
+                post_common_internals = {rel: meta.as_tuple() for rel, meta in post_common_entries.items()}
+                common_internals_changed = sorted(
+                    {
+                        rel
+                        for rel in (set(pre_common_internals) | set(post_common_internals))
+                        if pre_common_internals.get(rel) != post_common_internals.get(rel)
+                    }
+                )
+                for rel in common_internals_changed:
+                    violations.append(f"git_common_internals_modified:{rel}")
+                for d_rel in sorted(set(pre_common_dirs) | set(post_common_dirs)):
+                    if pre_common_dirs.get(d_rel) != post_common_dirs.get(d_rel):
+                        violations.append(f"git_common_dir_mode_or_structure_modified:{d_rel}")
+
+            # 4c. Check existing `.git/objects` inventory (#28(5))
+            if git_dir_intact and common_git_dir_intact:
+                post_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+                for obj_rel, obj_meta in pre_objects_inv.items():
+                    if post_objects_inv.get(obj_rel) != obj_meta:
+                        violations.append(f"git_objects_tampered:{obj_rel}")
+
+            git_metadata_corrupt = (
+                not git_dir_intact
+                or not common_git_dir_intact
+                or bool(git_internals_changed)
+                or bool(common_internals_changed)
+                or any(v.startswith(("git_objects_tampered:", "git_pointer_file_")) for v in violations)
             )
-            for rel in git_internals_changed:
-                violations.append(f"git_internals_modified:{rel}")
 
             post_fs_entries, post_fs_dirs = _snapshot_worktree_fs(repo)
             fs_changed = sorted(
@@ -1839,14 +2338,53 @@ class CodexAgentBridge:
                 }
             )
 
-            # Only invoke git status/diff/ls-files if .git internals weren't corrupted (else fail-closed directly)
+            # 4d. Check git branch, index (--stage + staged blob secret scan!), diff, and ignored files (#28(4))
             git_touched: set[str] = set()
             ignored_changed: list[str] = []
-            if not git_internals_changed:
+            if not git_metadata_corrupt:
+                head_ok = _run_git(repo, "cat-file", "-e", f"{pre_head}^{{commit}}", check=False)
+                if head_ok.returncode != 0:
+                    violations.append("git_pre_head_object_corrupted")
+
                 branch_res = _run_git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
                 post_branch = branch_res.stdout.strip()
                 if branch_res.returncode != 0 or post_branch in PROTECTED_BRANCHES or post_branch != clean_branch:
                     violations.append(f"branch_escaped_to_{post_branch or 'unknown'}")
+
+                try:
+                    post_index = _snapshot_git_index(repo)
+                    index_changed = sorted(
+                        {
+                            rel
+                            for rel in (set(pre_index) | set(post_index))
+                            if pre_index.get(rel) != post_index.get(rel)
+                        }
+                    )
+                    for idx_rel in index_changed:
+                        violations.append(f"staged_index_modified:{idx_rel}")
+                        # Also scan newly staged blob bytes for secrets so staged secrets are flagged explicitly
+                        post_idx_meta = post_index.get(idx_rel)
+                        if post_idx_meta is not None:
+                            blob_oid = post_idx_meta[1]
+                            blob_res = subprocess.run(
+                                ["git", "cat-file", "-p", blob_oid],
+                                cwd=str(repo),
+                                capture_output=True,
+                                check=False,
+                                timeout=15,
+                            )
+                            if blob_res.returncode == 0 and blob_res.stdout:
+                                from rsi_core.diagnosis import scan_secret_bytes
+
+                                staged_secrets = scan_secret_bytes(
+                                    blob_res.stdout, allow_governed_json_hashes=False
+                                )
+                                if staged_secrets:
+                                    violations.append(
+                                        f"staged_blob_secret_detected:{idx_rel}:{','.join(staged_secrets)}"
+                                    )
+                except CodexBridgeError:
+                    violations.append("git_index_audit_failed")
 
                 rc_t, diff_tracked, _ = _run_git_nul_paths(repo, "diff", "--no-renames", "--name-only", "-z", pre_head)
                 rc_c, diff_cached, _ = _run_git_nul_paths(repo, "diff", "--cached", "--no-renames", "--name-only", "-z")
@@ -1876,7 +2414,10 @@ class CodexAgentBridge:
 
             allowed_touched: set[str] = set()
             for rel in touched:
-                if ".." in Path(rel).parts:
+                if os.name != "nt" and "\\" in rel:
+                    violations.append(f"backslash_in_filename_not_allowed:{rel}")
+                    continue
+                if ".." in _raw_parts(rel):
                     violations.append(f"path_traversal:{rel}")
                     continue
                 post_meta = post_fs_entries.get(rel)
@@ -1919,7 +2460,7 @@ class CodexAgentBridge:
             # Detect unauthorized newly created / empty directories & directory mode tampering (#28)
             allowed_ancestors: set[str] = set()
             for rel in allowed_touched:
-                parts = Path(rel).parts
+                parts = _raw_parts(rel)
                 for depth in range(1, len(parts)):
                     allowed_ancestors.add("/".join(parts[:depth]))
             for new_dir in sorted(set(post_fs_dirs) - set(pre_fs_dirs)):
@@ -1940,7 +2481,7 @@ class CodexAgentBridge:
                 )
 
             # Scan BOTH model reply text AND every touched/added file content on disk for leaked secrets
-            reply_secret_cats = detect_secret_categories(reply.text)
+            reply_secret_cats = detect_secret_categories(reply.text, allow_governed_json_hashes=False)
             if reply_secret_cats:
                 logger.warning(
                     "Blocked patch model output on branch %s due to secret categories=%s (raw content omitted)",
@@ -1961,7 +2502,7 @@ class CodexAgentBridge:
                         f"Patch symlink violation detected & reverted on branch {clean_branch!r}: "
                         f"{sym_reason}{_unrestored_suffix(unrestored)}"
                     )
-                raw_path = repo / rel
+                raw_path = _raw_join(repo, rel)
                 try:
                     st_chk = os.lstat(raw_path)
                 except FileNotFoundError:
@@ -2034,7 +2575,7 @@ class CodexAgentBridge:
         bundle for execution on the user's local Windows machine.
         """
         payload_text = canonical(dict(rollout_facts))
-        secret_cats = detect_secret_categories(payload_text)
+        secret_cats = detect_secret_categories(f"{prompt_instruction}\n{payload_text}")
         if secret_cats:
             logger.warning(
                 "Blocked split bundle export for episode_id=%s due to secret categories=%s (raw content omitted)",

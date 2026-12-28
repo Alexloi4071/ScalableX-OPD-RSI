@@ -22,6 +22,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import threading
 import time
 import uuid
@@ -320,8 +321,19 @@ _SENSITIVE_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
 )
 
-# S2-5 + Batch 2b (#31): Common secret format patterns (default-on, independent of os.environ).
+# S2-5 + Batch 2b/2c (#31): Common secret format patterns (default-on, independent of os.environ).
 # Returns category names ONLY — never returns or logs matched secret substrings.
+_SECRET_KEY_STEM = (
+    r"(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"
+    r"signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|"
+    r"private[_-]?key|password|passwd|passphrase|credential|secret|token)"
+    r"(?:[_-]?(?:v?\d+))?(?![A-Za-z0-9_])"
+)
+_HEX_KEY_STEM = (
+    r"(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"
+    r"signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)"
+    r"(?:[_-]?(?:v?\d+))?(?![A-Za-z0-9_])"
+)
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
     ("openai_api_key", re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
@@ -335,22 +347,37 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "credential_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|passphrase|credential|secret|token)(?![A-Za-z0-9_])["']?\s*[:=]\s*(?:["'](?P<qval>[^"'\r\n]{12,})["']|(?P<uval>[^\s"'`,;{}()\[\]]{12,}))"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*"""
+            + _SECRET_KEY_STEM
+            + r"""["']?\s*[:=]\s*(?:"""
+            + r'''"""(?P<tdqval>(?:(?!"{3})[\s\S]){12,1024})"""|'''
+            + r"""'''(?P<tsqval>(?:(?!'{3})[\s\S]){12,1024})'''|"""
+            + r'''"(?P<dqval>[^"]{12,1024})"|'''
+            + r"""'(?P<sqval>[^']{12,1024})'|"""
+            + r"""\(\s*["']?(?P<pval>[^\s"'()\r\n]{12,})["']?\s*\)|"""
+            + r"""\[\s*["']?(?P<bval>[^\s"'\[\]\r\n]{12,})["']?\s*\]|"""
+            + r"""\{\s*["']?(?P<cval>[^\s"'{}\r\n]{12,})["']?\s*\}|"""
+            + r"""(?P<uval>[^\s"'(){}\[\]\r\n]{12,})"""
+            + r""")"""
         ),
     ),
     (
         "hex_secret_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?(?P<hval>[0-9a-fA-F]{32,128})["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*"""
+            + _HEX_KEY_STEM
+            + r"""["']?\s*[:=]\s*["'(\[\{]?\s*(?P<hval>[0-9a-fA-F]{32,})\s*["')\]\}]?"""
         ),
     ),
 )
 
 _HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
 _BINANCE_API_CREDENTIAL_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{64}(?![A-Za-z0-9])")
-# #31: Catch bare hex secrets across 48..128 hex chars (covers 63, 64, 65, 96, 128-hex; excludes 40-char git SHAs)
-_BARE_HEX_SECRET_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{48,128}(?![0-9a-fA-F])")
-# #31: Strict allowlist of EXACT governed JSON telemetry hash fields ONLY (NEVER bare sha256= / hash= / digest=!)
+# #31: Catch bare hex secrets >= 48 chars with NO upper bound (48, 63, 64, 65, 96, 128, 129, 256+ hex;
+# excludes 40-char git commit SHAs).
+_BARE_HEX_SECRET_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{48,}(?![0-9a-fA-F])")
+# #31: Strict opt-in-only allowlist of EXACT governed JSON telemetry hash fields (OFF by default on ALL
+# prompt, reply, payload, bundle, and patch paths!).
 _STRICT_GOVERNED_JSON_HASH_PREFIX_RE = re.compile(
     r'"(?:prompt_sha256|schema_sha256|input_sha256|payload_sha256|bundle_sha256|'
     r'uncompressed_csv_sha256|paired_tasks_sha256|row_integrity_sha256|'
@@ -386,22 +413,36 @@ def _shannon_entropy(token: str) -> float:
 def scan_secret_patterns(
     text: str,
     *,
-    allow_governed_json_hashes: bool = True,
+    allow_governed_json_hashes: bool = False,
 ) -> list[str]:
     """
-    Scan text for common secret formats, generic secret=/token=/mysecret= assignments (including
-    special-character & low-entropy values), bare 48-128 hex secrets, and high-entropy credentials.
+    Scan text for common secret formats, generic secret/token/mysecret/secret2 assignments
+    (including multiline quoted, bracketed ()/[]/{}, internal `;`/`,`, special-character & low-entropy
+    values), bare >=48-char hex secrets (unbounded length), and high-entropy credentials.
+    Defaults to `allow_governed_json_hashes=False` (ZERO label exemptions on prompt/reply/payload/patch
+    paths; governed JSON hash exemption is strictly explicit opt-in only, #31).
     Iterates ALL matches via `finditer()` so an earlier safe placeholder can NEVER mask a real
-    secret later in the same text (#31).
+    secret later in the same text.
     Returns ONLY pattern category names (NEVER returns the matched secret text).
     """
     categories: list[str] = []
     for name, pattern in _SECRET_PATTERNS:
         for m in pattern.finditer(text):
             if name == "credential_assignment":
-                raw_val = m.group("qval") if m.group("qval") is not None else (m.group("uval") or "")
-                cleaned_val = raw_val.strip().strip("\"'").lower()
-                if cleaned_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+                raw_val = ""
+                is_unquoted = False
+                for gname in ("tdqval", "tsqval", "dqval", "sqval", "pval", "bval", "cval", "uval"):
+                    gv = m.group(gname)
+                    if gv is not None:
+                        raw_val = gv
+                        is_unquoted = gname == "uval"
+                        break
+                cleaned_val = raw_val.strip().strip("\"'")
+                if is_unquoted:
+                    cleaned_val = cleaned_val.rstrip(",;")
+                    if len(cleaned_val) < 12:
+                        continue
+                if cleaned_val.lower() in _SAFE_ASSIGNMENT_PLACEHOLDERS:
                     continue
             elif name == "hex_secret_assignment":
                 cleaned_val = (m.group("hval") or "").strip().lower()
@@ -421,9 +462,8 @@ def scan_secret_patterns(
             categories.append("binance_api_credential")
             break
 
-    # #31: Catch bare 48..128-char hex secrets (including 63/64/65/128-hex and low-entropy hex).
-    # Bare `sha256=` / `hash=` / `digest=` labels are NO LONGER exempted (blocks label-wrapping bypass).
-    # Only exact 64-char lowercase hex on strict governed JSON telemetry keys is exempted when allowed.
+    # #31: Catch bare >=48-char hex secrets (48/63/64/65/128/129/256+ hex, uppercase & low-entropy hex).
+    # `allow_governed_json_hashes` defaults to False (zero label exemptions on prompt/reply/patch paths).
     for match in _BARE_HEX_SECRET_RE.finditer(text):
         tok = match.group(0)
         # Skip only degenerate single-character padding (e.g. "0"*64)
@@ -478,11 +518,13 @@ def detect_secret_categories(
     text: str,
     extra_forbidden: Sequence[str] = (),
     *,
-    allow_governed_json_hashes: bool = True,
+    allow_governed_json_hashes: bool = False,
 ) -> list[str]:
     """
     Unified default-on secret detector combining active env secrets, explicit forbidden terms,
     and pattern-based secret scanning (including NUL-interleaved / UTF-16 decoded text).
+    Defaults to `allow_governed_json_hashes=False` so governed JSON hash keys cannot smuggle
+    64-hex secrets through outbound prompts, payloads, bundles, or inbound model replies (#31).
     Returns ONLY redacted category labels.
     """
     views = [text]
@@ -510,7 +552,7 @@ def scan_secret_bytes(
     """
     Scan raw file bytes across UTF-8, UTF-16LE, UTF-16BE, and NUL-stripped ASCII views (#31)
     so UTF-16 (with or without BOM) can NEVER bypass secret detection.
-    Defaults to `allow_governed_json_hashes=False` for raw file/patch scans (zero label exemptions).
+    Defaults to `allow_governed_json_hashes=False` (zero label exemptions).
     """
     if not raw:
         return []
@@ -694,40 +736,84 @@ def _exclusive_file_lock(path: Path):
                 fh.close()
 
 
+# #29: Module-level hardcoded budget ceilings (immune to instance/subclass shadowing)
+_HARD_MAX_DAILY_TOKENS: int = 300_000
+_HARD_MAX_DAILY_CALLS: int = 10
+_HARD_MAX_TOKENS_PER_CALL: int = 300_000
+
+
+def _atomic_write_json_file(target: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically persist JSON using O_EXCL unique temp file + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(dict(payload), indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _canonical_reservations_snapshot(reservations: Mapping[str, Any]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for res_id in sorted(reservations):
+        rec = reservations[res_id]
+        out[str(res_id)] = {
+            "calls": int(rec["calls"]),
+            "tokens": int(rec["tokens"]),
+            "est_input_tokens": int(rec["est_input_tokens"]),
+        }
+    return out
+
+
 class BudgetLedger:
     """
     Cross-restart persistent daily Codex budget hard breaker backed by storage/budget_summary.json.
 
-    R5 + S2-4 + Batch 2b (#29) Unbypassable Hardening:
-      - Hardcoded ceilings (`HARD_MAX_DAILY_TOKENS=300_000`, `HARD_MAX_DAILY_CALLS=10`) enforced
-        directly in `__init__`, `from_settings`, AND every runtime check (blocks direct constructor
-        `max_daily_tokens=1e9` or post-init attribute mutation).
+    R5 + S2-4 + Batch 2b/2c (#29) Unbypassable Hardening:
+      - FINAL & IMMUTABLE: `__init_subclass__` forbids subclassing, and `__setattr__`/`__delattr__`
+        forbid post-init mutation of caps, `path`, `_clock_fn`, or `HARD_MAX_*` shadowing.
+      - Module-level hardcoded ceilings (`_HARD_MAX_DAILY_TOKENS=300_000`, `_HARD_MAX_DAILY_CALLS=10`,
+        `_HARD_MAX_TOKENS_PER_CALL=300_000`) enforced in `__init__`, `from_settings`, AND every
+        runtime entrypoint (`_assert_runtime_ceilings()` also checks per-call caps, path, and clock).
+      - External-keyed HMAC-SHA256 monotonic anchor stored STRICTLY OUTSIDE the repository workspace
+        (`default_registry_anchors_dir()`) PLUS keyed companion `.anchor` file:
+          * Blocks cross-process deletion of BOTH `budget_summary.json` and `.anchor` in `storage/`.
+          * Anchors BOTH monotonic `(total_calls, total_tokens)` AND the EXACT active `reservations`
+            map (`res_id -> calls, tokens, est_input_tokens`), blocking in-place clearing or shrinking
+            of `reservations`!
       - Authoritative CST date comes from system clock (`clock_fn`), NEVER spoofable by caller `date_cst`.
-      - Per-date totals AND active in-flight reservations are persisted in `days` map under an exclusive
-        cross-thread + cross-process file lock + fsync.
-      - Strict canonical schema verification: ALL top-level counters (`date_cst`, `total_calls`,
-        `total_tokens`, `total_usd`, `unrecorded_retries`, `reserved_calls`, `reserved_tokens`) must be
-        present and match `days[date_cst]`; NO legacy missing-field default-to-allow fallback.
-      - Companion monotonic anchor (`.<name>.anchor` + SHA-256) AND in-process monotonic high-water
-        tracker block whole-file deletion or counter rollback resets fail-closed.
       - `total_usd` is ALWAYS `"unrecorded"`.
     """
 
-    HARD_MAX_DAILY_TOKENS: int = 300_000
-    HARD_MAX_DAILY_CALLS: int = 10
-    HARD_MAX_TOKENS_PER_CALL: int = 300_000
+    HARD_MAX_DAILY_TOKENS: int = _HARD_MAX_DAILY_TOKENS
+    HARD_MAX_DAILY_CALLS: int = _HARD_MAX_DAILY_CALLS
+    HARD_MAX_TOKENS_PER_CALL: int = _HARD_MAX_TOKENS_PER_CALL
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError(
+            f"Subclassing BudgetLedger is forbidden (immutable budget security; attempted {cls.__name__!r}, #29)"
+        )
 
     def __init__(
         self,
         path: Path | str = "storage/budget_summary.json",
-        max_daily_tokens: int = 300_000,
-        max_daily_calls: int = 10,
+        max_daily_tokens: int = _HARD_MAX_DAILY_TOKENS,
+        max_daily_calls: int = _HARD_MAX_DAILY_CALLS,
         *,
         max_tokens_per_call: int = 60_000,
         max_output_tokens_per_call: int = 8_000,
         failed_call_token_penalty: int = 2_000,
         max_settlement_multiplier: float = 2.0,
         clock_fn: Callable[[], str] | None = None,
+        hmac_key: bytes | str | None = None,
     ) -> None:
         for fname, val in (
             ("max_daily_tokens", max_daily_tokens),
@@ -738,17 +824,17 @@ class BudgetLedger:
         ):
             if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
                 raise ValueError(f"{fname} must be a positive integer, got {val!r}")
-        if max_daily_tokens > self.HARD_MAX_DAILY_TOKENS:
+        if max_daily_tokens > _HARD_MAX_DAILY_TOKENS:
             raise ValueError(
-                f"max_daily_tokens ({max_daily_tokens}) exceeds hardcoded ceiling ({self.HARD_MAX_DAILY_TOKENS})"
+                f"max_daily_tokens ({max_daily_tokens}) exceeds hardcoded ceiling ({_HARD_MAX_DAILY_TOKENS})"
             )
-        if max_daily_calls > self.HARD_MAX_DAILY_CALLS:
+        if max_daily_calls > _HARD_MAX_DAILY_CALLS:
             raise ValueError(
-                f"max_daily_calls ({max_daily_calls}) exceeds hardcoded ceiling ({self.HARD_MAX_DAILY_CALLS})"
+                f"max_daily_calls ({max_daily_calls}) exceeds hardcoded ceiling ({_HARD_MAX_DAILY_CALLS})"
             )
-        if max_tokens_per_call > self.HARD_MAX_TOKENS_PER_CALL:
+        if max_tokens_per_call > _HARD_MAX_TOKENS_PER_CALL:
             raise ValueError(
-                f"max_tokens_per_call ({max_tokens_per_call}) exceeds hardcoded ceiling ({self.HARD_MAX_TOKENS_PER_CALL})"
+                f"max_tokens_per_call ({max_tokens_per_call}) exceeds hardcoded ceiling ({_HARD_MAX_TOKENS_PER_CALL})"
             )
         if max_output_tokens_per_call >= max_tokens_per_call:
             raise ValueError(
@@ -761,56 +847,125 @@ class BudgetLedger:
             or float(max_settlement_multiplier) < 1.0
         ):
             raise ValueError(f"max_settlement_multiplier must be finite and >= 1.0, got {max_settlement_multiplier!r}")
-        self.path = Path(path)
-        self.max_daily_tokens = int(max_daily_tokens)
-        self.max_daily_calls = int(max_daily_calls)
-        self.max_tokens_per_call = int(max_tokens_per_call)
-        self.max_output_tokens_per_call = int(max_output_tokens_per_call)
-        self.failed_call_token_penalty = max(1, int(failed_call_token_penalty))
-        self.max_settlement_multiplier = float(max_settlement_multiplier)
-        self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
+        resolved_path = Path(path)
+        resolved_clock: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
+        object.__setattr__(self, "path", resolved_path)
+        object.__setattr__(self, "_init_path", resolved_path.resolve())
+        object.__setattr__(self, "max_daily_tokens", int(max_daily_tokens))
+        object.__setattr__(self, "max_daily_calls", int(max_daily_calls))
+        object.__setattr__(self, "max_tokens_per_call", int(max_tokens_per_call))
+        object.__setattr__(self, "max_output_tokens_per_call", int(max_output_tokens_per_call))
+        object.__setattr__(self, "failed_call_token_penalty", max(1, int(failed_call_token_penalty)))
+        object.__setattr__(self, "max_settlement_multiplier", float(max_settlement_multiplier))
+        object.__setattr__(
+            self,
+            "_init_caps",
+            (
+                int(max_daily_tokens),
+                int(max_daily_calls),
+                int(max_tokens_per_call),
+                int(max_output_tokens_per_call),
+                max(1, int(failed_call_token_penalty)),
+                float(max_settlement_multiplier),
+            ),
+        )
+        object.__setattr__(self, "_clock_fn", resolved_clock)
+        object.__setattr__(self, "_init_clock_fn", resolved_clock)
+        object.__setattr__(self, "_hmac_key", hmac_key)
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(f"BudgetLedger is immutable; cannot mutate attribute {name!r} (#29)")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"BudgetLedger is immutable; cannot delete attribute {name!r} (#29)")
 
     @property
     def _anchor_path(self) -> Path:
         return self.path.with_name(f".{self.path.name}.anchor")
 
+    @property
+    def _external_anchor_path(self) -> Path:
+        from rsi_core.judge import default_registry_anchors_dir
+
+        path_key = hashlib.sha256(str(self._init_path).encode("utf-8")).hexdigest()[:24]
+        return default_registry_anchors_dir() / f"budget_anchor_{path_key}.json"
+
     def _assert_runtime_ceilings(self) -> None:
-        """Fail-closed defense against post-init attribute mutation of budget caps (#29)."""
-        if (
-            isinstance(self.max_daily_tokens, bool)
-            or not isinstance(self.max_daily_tokens, int)
-            or self.max_daily_tokens <= 0
-            or self.max_daily_tokens > self.HARD_MAX_DAILY_TOKENS
-        ):
+        """
+        Fail-closed defense against `object.__setattr__` mutation of daily caps, per-call caps,
+        HARD_MAX_* shadowing, path swap, or clock swap (#29).
+        """
+        # Always compare against module-level constants (ignores any instance-shadowed HARD_MAX_*)
+        max_dt = object.__getattribute__(self, "max_daily_tokens")
+        max_dc = object.__getattribute__(self, "max_daily_calls")
+        max_tpc = object.__getattribute__(self, "max_tokens_per_call")
+        max_out = object.__getattribute__(self, "max_output_tokens_per_call")
+        fail_pen = object.__getattribute__(self, "failed_call_token_penalty")
+        max_mult = object.__getattribute__(self, "max_settlement_multiplier")
+        init_caps = object.__getattribute__(self, "_init_caps")
+        cur_path = object.__getattribute__(self, "path")
+        init_path = object.__getattribute__(self, "_init_path")
+        cur_clock = object.__getattribute__(self, "_clock_fn")
+        init_clock = object.__getattribute__(self, "_init_clock_fn")
+
+        if isinstance(max_dt, bool) or not isinstance(max_dt, int) or max_dt <= 0 or max_dt > _HARD_MAX_DAILY_TOKENS:
             raise BudgetExceededError(
-                f"BudgetLedger.max_daily_tokens={self.max_daily_tokens!r} violates hard ceiling "
-                f"1..{self.HARD_MAX_DAILY_TOKENS} (fail-closed)"
+                f"BudgetLedger.max_daily_tokens={max_dt!r} violates hard ceiling "
+                f"1..{_HARD_MAX_DAILY_TOKENS} (fail-closed)"
+            )
+        if isinstance(max_dc, bool) or not isinstance(max_dc, int) or max_dc <= 0 or max_dc > _HARD_MAX_DAILY_CALLS:
+            raise BudgetExceededError(
+                f"BudgetLedger.max_daily_calls={max_dc!r} violates hard ceiling "
+                f"1..{_HARD_MAX_DAILY_CALLS} (fail-closed)"
+            )
+        if isinstance(max_tpc, bool) or not isinstance(max_tpc, int) or max_tpc <= 0 or max_tpc > _HARD_MAX_TOKENS_PER_CALL:
+            raise BudgetExceededError(
+                f"BudgetLedger.max_tokens_per_call={max_tpc!r} violates hard ceiling "
+                f"1..{_HARD_MAX_TOKENS_PER_CALL} (fail-closed)"
+            )
+        if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out <= 0 or max_out >= max_tpc:
+            raise BudgetExceededError(
+                f"BudgetLedger.max_output_tokens_per_call={max_out!r} violates bounds 1..{max_tpc - 1} (fail-closed)"
+            )
+        if isinstance(fail_pen, bool) or not isinstance(fail_pen, int) or fail_pen <= 0:
+            raise BudgetExceededError(
+                f"BudgetLedger.failed_call_token_penalty={fail_pen!r} must be positive int (fail-closed)"
             )
         if (
-            isinstance(self.max_daily_calls, bool)
-            or not isinstance(self.max_daily_calls, int)
-            or self.max_daily_calls <= 0
-            or self.max_daily_calls > self.HARD_MAX_DAILY_CALLS
+            isinstance(max_mult, bool)
+            or not isinstance(max_mult, (int, float))
+            or not math.isfinite(float(max_mult))
+            or float(max_mult) < 1.0
         ):
             raise BudgetExceededError(
-                f"BudgetLedger.max_daily_calls={self.max_daily_calls!r} violates hard ceiling "
-                f"1..{self.HARD_MAX_DAILY_CALLS} (fail-closed)"
+                f"BudgetLedger.max_settlement_multiplier={max_mult!r} must be finite >= 1.0 (fail-closed)"
             )
+        if (max_dt, max_dc, max_tpc, max_out, fail_pen, float(max_mult)) != init_caps:
+            raise BudgetExceededError(
+                "BudgetLedger caps mutated post-init (fail-closed, #29)"
+            )
+        if not isinstance(cur_path, Path) or cur_path.resolve() != init_path:
+            raise BudgetExceededError(
+                f"BudgetLedger.path mutated post-init ({cur_path!r} != {init_path!r}; fail-closed)"
+            )
+        if cur_clock is not init_clock:
+            raise BudgetExceededError("BudgetLedger._clock_fn mutated post-init (fail-closed)")
 
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "BudgetLedger":
         raw = yaml.safe_load(Path(settings_path).read_text(encoding="utf-8"))
         paths = raw.get("paths", {})
         cb = raw.get("codex_bridge", {})
-        raw_tokens = cb.get("max_daily_tokens", cls.HARD_MAX_DAILY_TOKENS)
-        raw_calls = cb.get("max_daily_calls", cls.HARD_MAX_DAILY_CALLS)
-        if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens > cls.HARD_MAX_DAILY_TOKENS:
+        raw_tokens = cb.get("max_daily_tokens", _HARD_MAX_DAILY_TOKENS)
+        raw_calls = cb.get("max_daily_calls", _HARD_MAX_DAILY_CALLS)
+        if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens > _HARD_MAX_DAILY_TOKENS:
             raise ValueError(
-                f"codex_bridge.max_daily_tokens ({raw_tokens}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_TOKENS})"
+                f"codex_bridge.max_daily_tokens ({raw_tokens}) exceeds hardcoded ceiling ({_HARD_MAX_DAILY_TOKENS})"
             )
-        if isinstance(raw_calls, bool) or not isinstance(raw_calls, int) or raw_calls > cls.HARD_MAX_DAILY_CALLS:
+        if isinstance(raw_calls, bool) or not isinstance(raw_calls, int) or raw_calls > _HARD_MAX_DAILY_CALLS:
             raise ValueError(
-                f"codex_bridge.max_daily_calls ({raw_calls}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_CALLS})"
+                f"codex_bridge.max_daily_calls ({raw_calls}) exceeds hardcoded ceiling ({_HARD_MAX_DAILY_CALLS})"
             )
         return cls(
             path=paths.get("budget_summary_file", "storage/budget_summary.json"),
@@ -826,82 +981,182 @@ class BudgetLedger:
         return self._clock_fn()
 
     @staticmethod
-    def _compute_anchor_sha256(days_high_water: Mapping[str, Mapping[str, int]]) -> str:
-        body = json.dumps(dict(days_high_water), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+    def _compute_anchor_hmac(
+        days_anchored: Mapping[str, Mapping[str, Any]],
+        *,
+        ledger_resolved_path: str,
+        hmac_key: bytes,
+    ) -> str:
+        import hmac as _hmac
 
-    def _read_anchor_unlocked(self) -> dict[str, dict[str, int]] | None:
-        if not self._anchor_path.exists():
+        body = json.dumps(
+            {"ledger_path": ledger_resolved_path, "days": dict(days_anchored)},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        return _hmac.new(hmac_key, b"budget_anchor|" + body, hashlib.sha256).hexdigest()
+
+    def _read_single_anchor_unlocked(self, anchor_path: Path, *, label: str) -> dict[str, dict[str, Any]] | None:
+        import hmac as _hmac
+        from rsi_core.judge import resolve_registry_hmac_key
+
+        if not anchor_path.exists():
             return None
         try:
-            raw = self._anchor_path.read_text(encoding="utf-8").strip()
+            auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
+        except ValueError as exc:
+            raise BudgetExceededError(
+                f"Invalid external HMAC key verifying {label} at {anchor_path}: {exc} (fail-closed)"
+            ) from None
+        if auth_key is None:
+            raise BudgetExceededError(
+                f"External HMAC key missing while verifying {label} at {anchor_path} (fail-closed, #29)"
+            )
+        try:
+            raw = anchor_path.read_text(encoding="utf-8").strip()
             obj = json.loads(raw)
         except Exception as exc:
             raise BudgetExceededError(
-                f"Corrupt budget monotonic anchor at {self._anchor_path}: {exc} (fail-closed)"
+                f"Corrupt {label} at {anchor_path}: {exc} (fail-closed)"
             ) from None
         if not isinstance(obj, dict) or not isinstance(obj.get("days"), dict):
             raise BudgetExceededError(
-                f"Corrupt budget monotonic anchor at {self._anchor_path}: missing 'days' (fail-closed)"
+                f"Corrupt {label} at {anchor_path}: missing 'days' (fail-closed)"
             )
-        stored_sha = obj.get("sha256")
+        stored_hmac = obj.get("anchor_hmac")
+        if not isinstance(stored_hmac, str) or len(stored_hmac.strip()) != 64:
+            raise BudgetExceededError(
+                f"Corrupt {label} at {anchor_path}: missing or malformed anchor_hmac (fail-closed, #29)"
+            )
         days_hw = obj["days"]
-        parsed: dict[str, dict[str, int]] = {}
+        parsed: dict[str, dict[str, Any]] = {}
         for day_key, rec in days_hw.items():
             if not isinstance(day_key, str) or not isinstance(rec, dict):
-                raise BudgetExceededError(f"Corrupt budget anchor entry {day_key!r} (fail-closed)")
+                raise BudgetExceededError(f"Corrupt {label} entry {day_key!r} (fail-closed)")
+            raw_res = rec.get("reservations")
+            if not isinstance(raw_res, dict):
+                raise BudgetExceededError(f"Corrupt {label}[{day_key}]: missing 'reservations' map (fail-closed)")
+            parsed_res: dict[str, dict[str, int]] = {}
+            for rid, rrec in raw_res.items():
+                if not isinstance(rid, str) or not isinstance(rrec, dict):
+                    raise BudgetExceededError(f"Corrupt {label}[{day_key}].reservations[{rid!r}] (fail-closed)")
+                c_val = self._require_present_non_neg_int(rrec, "calls", f"{label}[{day_key}].reservations[{rid}]")
+                t_val = self._require_present_non_neg_int(rrec, "tokens", f"{label}[{day_key}].reservations[{rid}]")
+                e_val = self._require_present_non_neg_int(
+                    rrec, "est_input_tokens", f"{label}[{day_key}].reservations[{rid}]"
+                )
+                if c_val < 1 or t_val < 1 or e_val < 1:
+                    raise BudgetExceededError(
+                        f"Corrupt {label}[{day_key}].reservations[{rid!r}]: fields must be >= 1 (fail-closed)"
+                    )
+                parsed_res[rid] = {"calls": c_val, "tokens": t_val, "est_input_tokens": e_val}
             parsed[day_key] = {
-                "total_calls": self._require_present_non_neg_int(rec, "total_calls", f"anchor[{day_key}]"),
-                "total_tokens": self._require_present_non_neg_int(rec, "total_tokens", f"anchor[{day_key}]"),
+                "total_calls": self._require_present_non_neg_int(rec, "total_calls", f"{label}[{day_key}]"),
+                "total_tokens": self._require_present_non_neg_int(rec, "total_tokens", f"{label}[{day_key}]"),
+                "reservations": parsed_res,
             }
-        expected_sha = self._compute_anchor_sha256(parsed)
-        if not isinstance(stored_sha, str) or stored_sha != expected_sha:
+        expected_hmac = self._compute_anchor_hmac(
+            parsed,
+            ledger_resolved_path=str(self._init_path),
+            hmac_key=auth_key,
+        )
+        if not _hmac.compare_digest(stored_hmac.strip(), expected_hmac):
             raise BudgetExceededError(
-                f"Corrupt budget monotonic anchor at {self._anchor_path}: sha256 mismatch (fail-closed)"
+                f"Corrupt {label} at {anchor_path}: anchor_hmac mismatch (forged anchor blocked, fail-closed, #29)"
             )
         return parsed
 
+    def _read_anchors_unlocked(self) -> tuple[dict[str, dict[str, Any]] | None, dict[str, dict[str, Any]] | None]:
+        comp = self._read_single_anchor_unlocked(self._anchor_path, label="companion budget anchor")
+        ext = self._read_single_anchor_unlocked(self._external_anchor_path, label="external budget anchor")
+        return comp, ext
+
     def _write_anchor_unlocked(self, days_map: Mapping[str, Mapping[str, Any]]) -> None:
-        prev_anchor = self._read_anchor_unlocked() or {}
-        merged: dict[str, dict[str, int]] = {
-            k: {"total_calls": v["total_calls"], "total_tokens": v["total_tokens"]}
-            for k, v in prev_anchor.items()
+        from rsi_core.judge import require_registry_hmac_key
+
+        try:
+            auth_key = require_registry_hmac_key(hmac_key=self._hmac_key)
+        except ValueError as exc:
+            raise BudgetExceededError(f"Cannot persist keyed budget anchor without external HMAC key: {exc}") from None
+
+        comp_prev, ext_prev = self._read_anchors_unlocked()
+        if comp_prev is None and ext_prev is not None:
+            raise BudgetExceededError(
+                f"Companion budget anchor {self._anchor_path} deleted while external HMAC anchor exists (fail-closed, #29)"
+            )
+        if comp_prev is not None and ext_prev is not None and comp_prev != ext_prev:
+            raise BudgetExceededError(
+                f"Budget anchor divergence between companion {self._anchor_path} and external anchor "
+                f"{self._external_anchor_path} (fail-closed, #29)"
+            )
+        base_prev = ext_prev if ext_prev is not None else (comp_prev or {})
+
+        merged: dict[str, dict[str, Any]] = {
+            k: {
+                "total_calls": int(v["total_calls"]),
+                "total_tokens": int(v["total_tokens"]),
+                "reservations": dict(v.get("reservations", {})),
+            }
+            for k, v in base_prev.items()
         }
         for day_key, entry in days_map.items():
             tc = int(entry["total_calls"])
             tt = int(entry["total_tokens"])
-            prev = merged.get(day_key, {"total_calls": 0, "total_tokens": 0})
-            new_c = max(prev["total_calls"], tc)
-            new_t = max(prev["total_tokens"], tt)
-            merged[day_key] = {"total_calls": new_c, "total_tokens": new_t}
+            prev = merged.get(day_key, {"total_calls": 0, "total_tokens": 0, "reservations": {}})
+            new_c = max(int(prev["total_calls"]), tc)
+            new_t = max(int(prev["total_tokens"]), tt)
+            canon_res = _canonical_reservations_snapshot(entry.get("reservations", {}))
+            merged[day_key] = {
+                "total_calls": new_c,
+                "total_tokens": new_t,
+                "reservations": canon_res,
+            }
             _record_high_water(self.path, day_key, new_c, new_t)
         if len(merged) > 60:
             for old_key in sorted(merged)[:-60]:
                 merged.pop(old_key, None)
+        anchor_hmac = self._compute_anchor_hmac(
+            merged,
+            ledger_resolved_path=str(self._init_path),
+            hmac_key=auth_key,
+        )
         payload = {
+            "ledger_path": str(self._init_path),
             "days": merged,
-            "sha256": self._compute_anchor_sha256(merged),
+            "anchor_hmac": anchor_hmac,
         }
-        tmp = self._anchor_path.with_name(f".{self._anchor_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._anchor_path)
+        # Persist external HMAC anchor FIRST (outside workspace), then companion anchor
+        _atomic_write_json_file(self._external_anchor_path, payload)
+        _atomic_write_json_file(self._anchor_path, payload)
 
     def _verify_against_monotonic_anchors_unlocked(self, days: Mapping[str, Any]) -> None:
-        anchor_days = self._read_anchor_unlocked() or {}
+        comp_anchor, ext_anchor = self._read_anchors_unlocked()
+        if comp_anchor is None and ext_anchor is not None:
+            raise BudgetExceededError(
+                f"Companion budget anchor {self._anchor_path} was deleted while external HMAC anchor exists "
+                "(tamper/reset blocked; fail-closed, #29)"
+            )
+        if comp_anchor is not None and ext_anchor is not None and comp_anchor != ext_anchor:
+            raise BudgetExceededError(
+                f"Budget anchor divergence between companion {self._anchor_path} and external anchor "
+                f"{self._external_anchor_path} (fail-closed, #29)"
+            )
+        auth_anchor = ext_anchor if ext_anchor is not None else (comp_anchor or {})
         mem_hw = _get_high_water(self.path)
-        all_anchored_days = set(anchor_days) | set(mem_hw)
+        all_anchored_days = set(auth_anchor) | set(mem_hw)
         for day_key in all_anchored_days:
             a_c, a_t = 0, 0
-            if day_key in anchor_days:
-                a_c = max(a_c, anchor_days[day_key]["total_calls"])
-                a_t = max(a_t, anchor_days[day_key]["total_tokens"])
+            a_res: dict[str, dict[str, int]] | None = None
+            if day_key in auth_anchor:
+                a_c = max(a_c, int(auth_anchor[day_key]["total_calls"]))
+                a_t = max(a_t, int(auth_anchor[day_key]["total_tokens"]))
+                a_res = auth_anchor[day_key]["reservations"]
             if day_key in mem_hw:
                 a_c = max(a_c, mem_hw[day_key][0])
                 a_t = max(a_t, mem_hw[day_key][1])
-            if a_c == 0 and a_t == 0:
+            if a_c == 0 and a_t == 0 and not a_res:
                 continue
             if day_key not in days or not isinstance(days[day_key], dict):
                 raise BudgetExceededError(
@@ -916,14 +1171,23 @@ class BudgetLedger:
                     f"Budget ledger rollback/reset detected at {self.path} for {day_key!r}: "
                     f"persisted=({cur_c},{cur_t}) < anchored=({a_c},{a_t}) (fail-closed)"
                 )
+            # #29(2): Verify active reservations map matches the HMAC-signed anchor 1-for-1!
+            if a_res is not None:
+                cur_res_canon = _canonical_reservations_snapshot(cur_entry.get("reservations", {}))
+                if cur_res_canon != a_res:
+                    raise BudgetExceededError(
+                        f"Budget ledger reservation tamper detected at {self.path} for {day_key!r}: "
+                        "persisted reservations do not match HMAC-signed anchor (fail-closed, #29)"
+                    )
 
     def _read_raw_unlocked(self) -> dict[str, Any]:
         self._assert_runtime_ceilings()
         if not self.path.exists():
-            # #29: Block whole-file deletion reset when monotonic anchor or in-process watermark exists!
-            anchor_days = self._read_anchor_unlocked()
+            # #29(1): Block whole-file deletion reset across restarts via external HMAC anchor,
+            # companion anchor, OR in-process high-water mark!
+            comp_anchor, ext_anchor = self._read_anchors_unlocked()
             mem_hw = _get_high_water(self.path)
-            if anchor_days is not None or bool(mem_hw):
+            if comp_anchor is not None or ext_anchor is not None or bool(mem_hw):
                 raise BudgetExceededError(
                     f"Budget ledger at {self.path} was deleted while monotonic usage anchor exists "
                     "(tamper/reset blocked; fail-closed)"
@@ -995,7 +1259,7 @@ class BudgetLedger:
                 f"!= days[{top_key}] reservations=({expected_res_calls},{expected_res_tokens}) (fail-closed)"
             )
 
-        # Cross-check against monotonic anchor & in-process high-water mark
+        # Cross-check against external HMAC anchor, companion anchor & in-process high-water mark
         self._verify_against_monotonic_anchors_unlocked(days)
         for day_key, entry_val in days.items():
             _record_high_water(self.path, day_key, int(entry_val["total_calls"]), int(entry_val["total_tokens"]))
@@ -1127,13 +1391,9 @@ class BudgetLedger:
             **active_state.to_dict(),
             "days": days,
         }
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
+        # Write keyed anchors FIRST (so failure to sign external anchor never commits an unanchored ledger write!)
         self._write_anchor_unlocked(days)
+        _atomic_write_json_file(self.path, payload)
 
     def load(self, date_cst: str | None = None) -> BudgetState:
         self._assert_runtime_ceilings()
@@ -1150,17 +1410,26 @@ class BudgetLedger:
     ) -> tuple[int, int, int]:
         """
         Estimate conservative single-call token footprint = prompt input estimate + output token cap.
-        Raises BudgetExceededError if the combined estimate exceeds `max_tokens_per_call`.
+        Enforces runtime ceilings & raises BudgetExceededError if the combined estimate exceeds `max_tokens_per_call`.
         """
+        self._assert_runtime_ceilings()
         est_input = max(1, (len(prompt_text) + 2) // 3)
-        est_output = self.max_output_tokens_per_call if max_output_tokens is None else int(max_output_tokens)
-        if est_output <= 0:
-            raise ValueError("max_output_tokens must be a positive integer")
+        if max_output_tokens is not None:
+            if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or max_output_tokens <= 0:
+                raise ValueError("max_output_tokens must be a positive integer")
+            est_output = int(max_output_tokens)
+        else:
+            est_output = self.max_output_tokens_per_call
+        if est_output >= self.max_tokens_per_call:
+            raise BudgetExceededError(
+                f"max_output_tokens ({est_output}) must be < max_tokens_per_call ({self.max_tokens_per_call})"
+            )
         est_total = est_input + est_output
-        if est_total > self.max_tokens_per_call:
+        eff_per_call_cap = min(self.max_tokens_per_call, _HARD_MAX_TOKENS_PER_CALL)
+        if est_total > eff_per_call_cap:
             raise BudgetExceededError(
                 f"Single-call estimate ({est_input} input + {est_output} output cap = {est_total} tokens) "
-                f"exceeds max_tokens_per_call ({self.max_tokens_per_call})"
+                f"exceeds max_tokens_per_call ({eff_per_call_cap})"
             )
         return est_input, est_output, est_total
 
@@ -1266,6 +1535,7 @@ class BudgetLedger:
         If `actual_tokens` exceeds the reserved ceiling, the billed overage is STILL persisted to
         lock out further spend before raising `BudgetExceededError`.
         """
+        self._assert_runtime_ceilings()
         if isinstance(actual_tokens, bool) or not isinstance(actual_tokens, int) or actual_tokens < 0:
             raise ValueError(f"actual_tokens must be a non-negative integer, got {actual_tokens!r}")
         day = reservation.date_cst
@@ -1310,6 +1580,7 @@ class BudgetLedger:
         Atomically settle a failed/timed-out/malformed reserved call ONCE using the authoritative
         persisted `est_input_tokens` and failure penalty (never trusting forged `reservation.est_input_tokens`).
         """
+        self._assert_runtime_ceilings()
         day = reservation.date_cst
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
@@ -1338,6 +1609,7 @@ class BudgetLedger:
         Authenticates `reservation` against the authoritative persisted disk entry (#29); rejects
         unknown IDs or forged calls/tokens/est_input_tokens fail-closed.
         """
+        self._assert_runtime_ceilings()
         day = reservation.date_cst
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
@@ -1368,6 +1640,7 @@ class BudgetLedger:
         date_cst: str | None = None,
     ) -> BudgetState:
         """Direct billing helper (used by legacy/admin callers; all model calls use reserve_call/settle_reservation)."""
+        self._assert_runtime_ceilings()
         if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0:
             raise ValueError(f"tokens must be a non-negative integer, got {tokens!r}")
         if isinstance(calls, bool) or not isinstance(calls, int) or calls < 0:
@@ -1390,6 +1663,7 @@ class BudgetLedger:
 
     def record_failed_call(self, *, prompt_text: str = "", date_cst: str | None = None) -> BudgetState:
         """Bill failed / timed-out / malformed calls immediately so failures can NEVER bypass budget."""
+        self._assert_runtime_ceilings()
         est = max(self.failed_call_token_penalty, (len(prompt_text) + 2) // 3)
         return self.record_usage(tokens=est, calls=1, is_retry=True, date_cst=date_cst)
 

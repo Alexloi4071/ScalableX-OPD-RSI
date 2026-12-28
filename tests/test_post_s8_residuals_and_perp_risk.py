@@ -509,7 +509,8 @@ def test_s2_4_and_s2_5_budget_settlement_ceiling_corrupt_ledger_and_secret_patte
     assert "jwt_token" in detect_secret_categories(f"auth={jwt_sample}")
     assert "binance_api_credential" in detect_secret_categories(f'key="{binance_64}"')
     assert "bare_hex_secret" in detect_secret_categories(f"bundle sha256={sha256_hex}")
-    assert detect_secret_categories(json.dumps({"bundle_sha256": sha256_hex})) == []
+    assert "bare_hex_secret" in detect_secret_categories(json.dumps({"bundle_sha256": sha256_hex}))
+    assert detect_secret_categories(json.dumps({"bundle_sha256": sha256_hex}), allow_governed_json_hashes=True) == []
 
 
 def test_perp_force_order_um_st_filter_and_adl_mark_last_tail_risk() -> None:

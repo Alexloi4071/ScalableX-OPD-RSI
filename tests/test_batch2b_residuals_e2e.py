@@ -278,13 +278,15 @@ def test_b2b_28_git_internals_refs_alternates_grafts_and_head_detected_and_rever
 
     # Entrypoint proof through propose_patch_on_branch
     orig_head_ref = (git_dir / "HEAD").read_text(encoding="utf-8")
+    evil_head_ref = "ref: refs/heads/evil-tampered-head\n"
+    assert evil_head_ref != orig_head_ref
 
     def tamper_runner(cmd, prompt, cwd, env, timeout_sec):
         gd = Path(cwd) / ".git"
         p = gd / git_rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
-        (gd / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (gd / "HEAD").write_text(evil_head_ref, encoding="utf-8")
         return SubprocessOutcome(returncode=0, stdout=_ok_ndjson(), stderr="")
 
     bridge = _make_bridge(tmp_path, tamper_runner)
@@ -537,16 +539,21 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
     with pytest.raises(ValueError):
         BudgetLedger(path=tmp_path / "b4.json", max_daily_calls=True)  # type: ignore[arg-type]
 
-    # Post-init attribute mutation MUST fail closed on load/can_call/reserve_call
+    # Post-init attribute mutation MUST be blocked directly (__setattr__ -> AttributeError)
+    # AND defense-in-depth runtime check MUST fail closed even via object.__setattr__
     mut_ledger = BudgetLedger(
         path=tmp_path / "mut.json",
         max_daily_tokens=50_000,
         max_daily_calls=5,
         clock_fn=lambda: "2026-12-28",
     )
-    mut_ledger.max_daily_calls = 999
+    with pytest.raises(AttributeError, match="immutable"):
+        mut_ledger.max_daily_calls = 999  # type: ignore[misc]
+    object.__setattr__(mut_ledger, "max_daily_calls", 999)
     with pytest.raises(BudgetExceededError, match="violates hard ceiling"):
         mut_ledger.load()
+    with pytest.raises(BudgetExceededError, match="violates hard ceiling"):
+        mut_ledger.can_call()
     with pytest.raises(BudgetExceededError, match="violates hard ceiling"):
         mut_ledger.reserve_call(prompt_text="hi")
 
@@ -569,7 +576,7 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
     with pytest.raises(CodexBridgeError, match="exceeds CodexBridgeConfig"):
         CodexAgentBridge(config=tight_cfg, budget=loose_ledger)
 
-    # Post-init mutation of bridge.budget above tight_cfg MUST fail closed on read-only wrapper too
+    # Post-init mutation of bridge.budget above tight_cfg (even via object.__setattr__) MUST fail closed
     ok_ledger = BudgetLedger(
         path=tmp_path / "ok29.json",
         max_daily_tokens=50_000,
@@ -584,7 +591,9 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
         return SubprocessOutcome(returncode=0, stdout=_ok_ndjson(), stderr="")
 
     bridge = CodexAgentBridge(config=tight_cfg, budget=ok_ledger, subprocess_runner=should_not_run)
-    bridge.budget.max_daily_calls = 10  # within global 10, but exceeds tight_cfg.max_daily_calls=3
+    with pytest.raises(AttributeError, match="immutable"):
+        bridge.budget.max_daily_calls = 10  # type: ignore[misc]
+    object.__setattr__(bridge.budget, "max_daily_calls", 10)
     with pytest.raises(CodexBridgeError, match="exceeds CodexBridgeConfig"):
         bridge.generate_daily_report_summary(daily_metrics_payload={"date": "2026-12-28"}, date_cst="2026-12-28")
     assert called is False
@@ -751,11 +760,16 @@ def test_b2b_31_sha256_label_bypass_63_65_128_hex_and_low_entropy_hex_caught(tmp
     for sample in (hex48, hex63, hex65, hex128, low_entropy_hex64):
         assert "bare_hex_secret" in detect_secret_categories(f'VAL = "{sample}"'), f"Missed hex len={len(sample)}"
 
-    # (c) 40-char git SHA and exact governed JSON telemetry fields pass in text scanning
+    # (c) 40-char git SHA passes; governed JSON telemetry fields are BLOCKED by default (#31(4))
+    #     and allowed ONLY under explicit `allow_governed_json_hashes=True` opt-in
     assert detect_secret_categories(f"git_commit={git_sha40}") == []
+    assert "bare_hex_secret" in detect_secret_categories(
+        json.dumps({"harness_hash": hex64, "decision_digest": hex64, "bundle_sha256": hex64})
+    )
     assert (
         detect_secret_categories(
-            json.dumps({"harness_hash": hex64, "decision_digest": hex64, "bundle_sha256": hex64})
+            json.dumps({"harness_hash": hex64, "decision_digest": hex64, "bundle_sha256": hex64}),
+            allow_governed_json_hashes=True,
         )
         == []
     )
