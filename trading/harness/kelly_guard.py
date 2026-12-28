@@ -276,7 +276,9 @@ def audit_rollouts_from_db(
     from trading.harness.rollout_logger import (
         compute_rollout_anchor_hmac,
         compute_rollout_row_hmac,
-        rollout_external_anchor_path,
+        get_rollout_high_water,
+        read_and_verify_rollout_external_anchor,
+        record_rollout_high_water,
     )
 
     p_db = Path(db_path)
@@ -285,43 +287,13 @@ def audit_rollouts_from_db(
     except ValueError:
         return False, "invalid_external_hmac_key", 0.0, [], [], 0
 
-    ext_anchor_path = rollout_external_anchor_path(p_db)
-    ext_anchor: dict[str, Any] | None = None
-    if ext_anchor_path.exists():
-        if auth_key is None:
-            return False, "unverifiable_external_rollout_anchor_missing_key", 0.0, [], [], 0
-        try:
-            loaded_ext = json.loads(ext_anchor_path.read_text(encoding="utf-8"))
-        except Exception:
-            return False, "corrupt_external_rollout_anchor", 0.0, [], [], 0
-        if not isinstance(loaded_ext, dict):
-            return False, "corrupt_external_rollout_anchor", 0.0, [], [], 0
-        try:
-            ext_rc = int(loaded_ext["row_count"])
-            ext_seq = int(loaded_ext["last_row_seq"])
-            ext_tail = str(loaded_ext["tail_row_hmac"]).strip()
-            ext_pnl = float(loaded_ext["cumulative_net_pnl_usdt"])
-            ext_hmac = str(loaded_ext["anchor_hmac"]).strip()
-        except (KeyError, TypeError, ValueError):
-            return False, "corrupt_external_rollout_anchor_fields", 0.0, [], [], 0
-        expected_ext_hmac = compute_rollout_anchor_hmac(
-            row_count=ext_rc,
-            last_row_seq=ext_seq,
-            tail_row_hmac=ext_tail,
-            cumulative_net_pnl_usdt=ext_pnl,
-            hmac_key=auth_key,
-        )
-        if len(ext_hmac) != 64 or not _hmac.compare_digest(ext_hmac, expected_ext_hmac):
-            return False, "external_rollout_anchor_hmac_mismatch", 0.0, [], [], 0
-        ext_anchor = {
-            "row_count": ext_rc,
-            "last_row_seq": ext_seq,
-            "tail_row_hmac": ext_tail,
-            "cumulative_net_pnl_usdt": ext_pnl,
-        }
+    ext_anchor, ext_err = read_and_verify_rollout_external_anchor(p_db, hmac_key=auth_key)
+    if ext_err is not None:
+        return False, ext_err, 0.0, [], [], 0
+    mem_hw = get_rollout_high_water(p_db)
 
     if not p_db.exists():
-        if ext_anchor is not None and ext_anchor["row_count"] > 0:
+        if (ext_anchor is not None and ext_anchor["row_count"] > 0) or (mem_hw is not None and mem_hw[0] > 0):
             return False, "rollout_db_deleted_while_anchor_exists", 0.0, [], [], 0
         return True, "no_db", limits.initial_equity_usdt, [], [], 0
 
@@ -341,28 +313,56 @@ def audit_rollouts_from_db(
             else None
         )
         if has_rollouts is None:
-            if (ext_anchor is not None and ext_anchor["row_count"] > 0) or (
-                db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0
+            if (
+                (ext_anchor is not None and ext_anchor["row_count"] > 0)
+                or (db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0)
+                or (mem_hw is not None and mem_hw[0] > 0)
             ):
                 return False, "rollouts_table_dropped_while_anchor_exists", 0.0, [], [], 0
             return True, "no_rollouts_table", limits.initial_equity_usdt, [], [], 0
 
         conn.row_factory = sqlite3.Row
         cols = {r[1] for r in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
-        order_sql = "ORDER BY row_seq ASC, exit_ts_utc ASC" if "row_seq" in cols else "ORDER BY exit_ts_utc ASC"
-        all_rows = conn.execute(f"SELECT * FROM rollouts {order_sql}").fetchall()
+        cnt_row = conn.execute("SELECT COUNT(*) FROM rollouts").fetchone()
+        raw_row_count = int(cnt_row[0] or 0) if cnt_row is not None else 0
 
-    if not all_rows:
-        if (ext_anchor is not None and ext_anchor["row_count"] > 0) or (
-            db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0
-        ):
-            return False, "rollout_rows_deleted_against_anchor", 0.0, [], [], 0
-        return True, "empty", limits.initial_equity_usdt, [], [], 0
+        if raw_row_count == 0:
+            if (
+                (ext_anchor is not None and ext_anchor["row_count"] > 0)
+                or (db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0)
+                or (mem_hw is not None and mem_hw[0] > 0)
+            ):
+                return False, "rollout_rows_deleted_against_anchor", 0.0, [], [], 0
+            return True, "empty", limits.initial_equity_usdt, [], [], 0
 
-    # #38: Unconditionally require ALL integrity columns in ALL modes (blocks DROP COLUMN row_hmac in non-live!)
-    missing_cols = sorted(REQUIRED_ROLLOUT_INTEGRITY_COLUMNS - cols)
-    if missing_cols:
-        return False, f"missing_required_integrity_columns:{','.join(missing_cols)}", 0.0, [], [], len(all_rows)
+        # #38(3): Check required integrity columns BEFORE running ORDER BY exit_ts_utc / row_seq
+        # so DROP COLUMN exit_ts_utc returns a fail-closed tuple instead of crashing with OperationalError!
+        missing_cols = sorted(REQUIRED_ROLLOUT_INTEGRITY_COLUMNS - cols)
+        if missing_cols:
+            return (
+                False,
+                f"missing_required_integrity_columns:{','.join(missing_cols)}",
+                0.0,
+                [],
+                [],
+                raw_row_count,
+            )
+
+        all_rows = conn.execute("SELECT * FROM rollouts ORDER BY row_seq ASC, exit_ts_utc ASC").fetchall()
+        row1_closing_in_positions = False
+        if len(all_rows) == 1:
+            has_positions = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='positions'"
+            ).fetchone()
+            if has_positions is not None:
+                pos_row = conn.execute(
+                    "SELECT state FROM positions WHERE rollout_id = ?",
+                    (str(all_rows[0]["rollout_id"]),),
+                ).fetchone()
+                row1_closing_in_positions = (
+                    pos_row is not None and str(pos_row[0]).upper().strip() == "CLOSING"
+                )
+
     if auth_key is None:
         return False, "unverifiable_rollout_row_hmac_missing_key", 0.0, [], [], len(all_rows)
     if db_anchor_row is None:
@@ -376,6 +376,7 @@ def audit_rollouts_from_db(
     expected_seq = 1
     expected_prev_hmac = "GENESIS"
     last_verified_hmac = "GENESIS"
+    verified_by_seq: dict[int, tuple[str, float]] = {}
 
     for r in all_rows:
         raw_pnl = r["net_pnl_usdt"]
@@ -481,10 +482,11 @@ def audit_rollouts_from_db(
         if not _hmac.compare_digest(stored_hmac, expected_hmac):
             return False, "tampered_rollout_row_hmac_mismatch", 0.0, [], [], len(all_rows)
 
+        all_total_net_pnl += auth_net
+        verified_by_seq[row_seq_val] = (stored_hmac, round(all_total_net_pnl, 8))
         expected_seq += 1
         expected_prev_hmac = stored_hmac
         last_verified_hmac = stored_hmac
-        all_total_net_pnl += auth_net
 
         if (not require_live_execution_mode) or (exec_mode_norm in LIVE_EXECUTION_MODES):
             scoped_count += 1
@@ -517,21 +519,53 @@ def audit_rollouts_from_db(
     ):
         return False, "rollout_chain_anchor_mismatch_deleted_rows", 0.0, [], [], len(all_rows)
 
-    # #38: Verify external monotonic anchor outside workspace (blocks deleting/rewriting SQLite anchor + tail!)
-    if ext_anchor is not None:
-        if (
-            ext_anchor["row_count"] > len(all_rows)
-            or ext_anchor["last_row_seq"] > expected_seq - 1
-            or (
-                ext_anchor["row_count"] == len(all_rows)
-                and (
-                    not _hmac.compare_digest(ext_anchor["tail_row_hmac"], last_verified_hmac)
-                    or abs(ext_anchor["cumulative_net_pnl_usdt"] - all_total_net_pnl) > 1e-3
-                )
-            )
-        ):
+    # #38(2): External monotonic anchor outside workspace MUST exist & match exact tail or exact prefix!
+    # Razor-narrow crash-recovery exception: ONLY when row 1 committed to SQLite (with valid
+    # external-keyed HMAC on both row 1 and rollout_chain_anchor) and crashed BEFORE the very first
+    # external anchor os.replace completed — proven by:
+    #   len(all_rows) == 1 AND mem_hw is None AND positions(rollout_id).state == 'CLOSING'.
+    # Once log_rollout_idempotent() recovers row 1, it materializes the external anchor before any
+    # second rollout can be appended.
+    if ext_anchor is None:
+        if not (len(all_rows) == 1 and mem_hw is None and row1_closing_in_positions):
+            return False, "missing_external_rollout_anchor", 0.0, [], [], len(all_rows)
+    else:
+        ext_rc = int(ext_anchor["row_count"])
+        ext_seq = int(ext_anchor["last_row_seq"])
+        ext_tail = str(ext_anchor["tail_row_hmac"])
+        ext_pnl = float(ext_anchor["cumulative_net_pnl_usdt"])
+        if ext_rc > len(all_rows) or ext_seq > expected_seq - 1:
             return False, "external_rollout_anchor_mismatch_deleted_rows", 0.0, [], [], len(all_rows)
+        if ext_rc == len(all_rows):
+            if not _hmac.compare_digest(ext_tail, last_verified_hmac) or abs(ext_pnl - all_total_net_pnl) > 1e-3:
+                return False, "external_rollout_anchor_mismatch_deleted_rows", 0.0, [], [], len(all_rows)
+        elif ext_rc > 0:
+            # Stale/fork external anchor check: anchor MUST be an exact verified prefix of the current chain!
+            prefix_rec = verified_by_seq.get(ext_seq)
+            if (
+                prefix_rec is None
+                or not _hmac.compare_digest(ext_tail, prefix_rec[0])
+                or abs(ext_pnl - prefix_rec[1]) > 1e-3
+            ):
+                return False, "external_rollout_anchor_stale_or_fork_mismatch", 0.0, [], [], len(all_rows)
 
+    # In-process monotonic high-water verification (blocks full DB + dual-anchor wipe/rollback in-process)
+    if mem_hw is not None and mem_hw[0] > 0:
+        hw_rc, hw_seq, hw_tail, hw_pnl = mem_hw
+        if hw_rc > len(all_rows) or hw_seq > expected_seq - 1:
+            return False, "rollout_high_water_rollback_detected", 0.0, [], [], len(all_rows)
+        hw_prefix = verified_by_seq.get(hw_seq)
+        if hw_prefix is None or not _hmac.compare_digest(hw_tail, hw_prefix[0]) or abs(hw_pnl - hw_prefix[1]) > 1e-3:
+            return False, "rollout_high_water_fork_detected", 0.0, [], [], len(all_rows)
+
+    if ext_anchor is not None:
+        record_rollout_high_water(
+            p_db,
+            row_count=len(all_rows),
+            last_row_seq=expected_seq - 1,
+            tail_row_hmac=last_verified_hmac,
+            cumulative_net_pnl_usdt=all_total_net_pnl,
+        )
     recomputed_equity = round(max(0.0, limits.initial_equity_usdt + scoped_total_net_pnl), 6)
     return True, "ok", recomputed_equity, win_rets, loss_rets, scoped_count
 

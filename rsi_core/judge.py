@@ -61,9 +61,113 @@ BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"
 REGISTRY_HMAC_KEY_ENV = "RSI_REGISTRY_HMAC_KEY"
 REGISTRY_HMAC_KEY_PATH_ENV = "RSI_REGISTRY_HMAC_KEY_PATH"
 REGISTRY_ANCHORS_DIR_ENV = "RSI_REGISTRY_ANCHORS_DIR"
+MIN_HMAC_KEY_BYTES = 16
 _REPO_ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _DEFAULT_REGISTRY_SENTINEL: Any = object()
-DEFAULT_REGISTRY_PATH = "rsi_core/registry.json"
+# #12(2): Authoritative repo-anchored absolute path (immune to os.chdir / fake cwd!)
+DEFAULT_REGISTRY_PATH = os.path.join(_REPO_ROOT, "rsi_core", "registry.json")
+
+
+def atomic_write_exclusive_file(
+    target: "Path",
+    data: bytes,
+    *,
+    mode: int | None = None,
+) -> None:
+    """
+    Atomically persist bytes using `tempfile.mkstemp` (`O_CREAT | O_EXCL` with unpredictable suffix,
+    blocking pre-planted tmp symlink overwrite attacks #13(2)) + `os.fsync` + optional `os.chmod` + `os.replace`.
+    """
+    import tempfile as _tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = _tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp = target.parent / os.path.basename(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None and os.name == "posix":
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _is_path_inside_workspace(target: "Path") -> bool:
+    """
+    Return True if `target` lies inside the repository workspace root under ANY of:
+      - lexical `abspath`
+      - resolved `realpath`
+      - `normcase` & case-folded (`.casefold()`) comparison (blocks case-insensitive FS bypasses #13(5))
+      - filesystem `(st_dev, st_ino)` ancestor equality (`os.path.samefile`) against `_REPO_ROOT`
+    """
+    from pathlib import Path
+
+    repo_root_abs = os.path.abspath(_REPO_ROOT)
+    repo_root_real = os.path.realpath(_REPO_ROOT)
+    repo_variants = (
+        repo_root_abs,
+        repo_root_real,
+        os.path.normcase(repo_root_abs),
+        os.path.normcase(repo_root_real),
+        repo_root_abs.casefold(),
+        repo_root_real.casefold(),
+    )
+    t_abs = os.path.abspath(str(target))
+    t_real = os.path.realpath(str(target))
+    target_variants = (
+        t_abs,
+        t_real,
+        os.path.normcase(t_abs),
+        os.path.normcase(t_real),
+        t_abs.casefold(),
+        t_real.casefold(),
+    )
+    for cand, root in zip(target_variants, repo_variants):
+        try:
+            if os.path.commonpath([cand, root]) == root:
+                return True
+        except ValueError:
+            pass
+
+    # Filesystem-authoritative inode check across all existing ancestors (handles case-insensitive mounts/bind mounts)
+    try:
+        repo_st = os.stat(repo_root_real)
+        repo_dev_ino = (repo_st.st_dev, repo_st.st_ino)
+        cur = Path(t_abs)
+        for anc in (cur, *cur.parents):
+            try:
+                ast = os.stat(anc)
+                if (ast.st_dev, ast.st_ino) == repo_dev_ino:
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def _assert_no_symlink_components(target: "Path") -> None:
+    """Reject if `target` itself or any existing ancestor component is a symlink."""
+    import stat as _stat
+    from pathlib import Path
+
+    abs_p = Path(os.path.abspath(str(target)))
+    cur = Path(abs_p.anchor) if abs_p.anchor else Path(".")
+    for part in abs_p.parts[1:] if abs_p.anchor else abs_p.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        if _stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink component in external HMAC/anchor path: {cur} (#13)")
 
 
 def _external_config_root() -> "Path":
@@ -71,19 +175,31 @@ def _external_config_root() -> "Path":
 
     if os.name == "nt":
         base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
-        return base / "nautilus-binance-rsi"
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg) if xdg else (Path.home() / ".config")
-    return base / "nautilus-binance-rsi"
+        root = base / "nautilus-binance-rsi"
+    else:
+        xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(xdg) if xdg else (Path.home() / ".config")
+        root = base / "nautilus-binance-rsi"
+    # #13(4): Reject XDG_CONFIG_HOME / LOCALAPPDATA pointing inside repository workspace or via symlink
+    if _is_path_inside_workspace(root):
+        raise ValueError(
+            f"External config root {root} (from XDG_CONFIG_HOME/LOCALAPPDATA) must NOT reside inside "
+            "repository workspace (#13)"
+        )
+    _assert_no_symlink_components(root)
+    return root
 
 
 def default_registry_hmac_key_path() -> "Path":
     """Return the default external HMAC keyfile path STRICTLY outside the repository workspace (#13)."""
-    return _external_config_root() / "registry_hmac.key"
+    kp = _external_config_root() / "registry_hmac.key"
+    if _is_path_inside_workspace(kp):
+        raise ValueError(f"External HMAC keyfile {kp} must NOT reside inside repository workspace (#13)")
+    return kp
 
 
 def default_registry_anchors_dir() -> "Path":
-    """Return the default external monotonic anchor directory outside the repository workspace (#12/#38)."""
+    """Return the default external monotonic anchor directory strictly outside the repository workspace (#12/#13/#38)."""
     from pathlib import Path
 
     env_dir = os.environ.get(REGISTRY_ANCHORS_DIR_ENV, "").strip()
@@ -93,8 +209,15 @@ def default_registry_anchors_dir() -> "Path":
             raise ValueError(
                 f"External anchor directory {p} must NOT reside inside repository workspace (#13/#38)"
             )
+        _assert_no_symlink_components(p)
         return p
-    return _external_config_root() / "anchors"
+    root_anchors = _external_config_root() / "anchors"
+    if _is_path_inside_workspace(root_anchors):
+        raise ValueError(
+            f"External anchor directory {root_anchors} must NOT reside inside repository workspace (#13/#38)"
+        )
+    _assert_no_symlink_components(root_anchors)
+    return root_anchors
 
 
 DEFAULT_REGISTRY_HMAC_KEY_PATH = str(default_registry_hmac_key_path())
@@ -116,41 +239,6 @@ REQUIRED_GATE_NAMES: tuple[str, ...] = (
 _JUDGE_SEAL_KEY: bytes = os.urandom(32)
 
 
-def _is_path_inside_workspace(target: "Path") -> bool:
-    """Return True if either the lexical or resolved path lies inside the repository workspace root."""
-    repo_root_abs = os.path.abspath(_REPO_ROOT)
-    repo_root_real = os.path.realpath(_REPO_ROOT)
-    for candidate in (os.path.abspath(str(target)), os.path.realpath(str(target))):
-        try:
-            if os.path.commonpath([candidate, repo_root_abs]) == repo_root_abs:
-                return True
-        except ValueError:
-            pass
-        try:
-            if os.path.commonpath([candidate, repo_root_real]) == repo_root_real:
-                return True
-        except ValueError:
-            pass
-    return False
-
-
-def _assert_no_symlink_components(target: "Path") -> None:
-    """Reject if `target` itself or any existing ancestor component is a symlink."""
-    import stat as _stat
-    from pathlib import Path
-
-    abs_p = Path(os.path.abspath(str(target)))
-    cur = Path(abs_p.anchor) if abs_p.anchor else Path(".")
-    for part in abs_p.parts[1:] if abs_p.anchor else abs_p.parts:
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            continue
-        if _stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"Refusing symlink component in external HMAC key path: {cur} (#13)")
-
-
 def _validate_and_read_external_keyfile(kp: "Path") -> bytes:
     """
     Validate an external HMAC keyfile strictly BEFORE reading (#13):
@@ -158,7 +246,7 @@ def _validate_and_read_external_keyfile(kp: "Path") -> bytes:
       2. Neither the keyfile nor any ancestor directory may be a symlink.
       3. MUST be a regular file (never FIFO/device/dir).
       4. On POSIX, MUST be owned by current user with zero group/other permissions (`mode & 0o077 == 0`, e.g. 0600).
-      5. Key material MUST be >= 16 non-whitespace bytes.
+      5. Key material MUST be >= MIN_HMAC_KEY_BYTES (16) non-whitespace bytes.
     """
     import stat as _stat
 
@@ -185,8 +273,8 @@ def _validate_and_read_external_keyfile(kp: "Path") -> bytes:
                 f"External HMAC keyfile {kp} owned by uid={st.st_uid} != current uid={os.getuid()} (#13)"
             )
     raw = kp.read_bytes().strip()
-    if len(raw) < 16:
-        raise ValueError(f"External HMAC keyfile {kp} is too short (<16 bytes; #13)")
+    if len(raw) < MIN_HMAC_KEY_BYTES:
+        raise ValueError(f"External HMAC keyfile {kp} is too short (<{MIN_HMAC_KEY_BYTES} bytes; #13)")
     return hashlib.sha256(raw).digest()
 
 
@@ -197,7 +285,8 @@ def provision_registry_hmac_key(
 ) -> "Path":
     """
     Explicit operator provisioning utility to generate a mode-0600 external HMAC keyfile
-    STRICTLY outside the repository workspace (#13). Never invoked silently by read/write APIs.
+    STRICTLY outside the repository workspace using `O_EXCL` atomic temp files (#13).
+    Never invoked silently by read/write APIs.
     """
     from pathlib import Path
 
@@ -207,7 +296,7 @@ def provision_registry_hmac_key(
             f"Refusing to provision HMAC keyfile inside repository workspace: {kp} (#13)"
         )
     _assert_no_symlink_components(kp)
-    if kp.exists() and not overwrite:
+    if (kp.exists() or kp.is_symlink()) and not overwrite:
         raise FileExistsError(f"External HMAC keyfile already exists at {kp} (pass overwrite=True to rotate)")
     kp.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
@@ -216,22 +305,7 @@ def provision_registry_hmac_key(
         except OSError:
             pass
     generated_hex = os.urandom(32).hex().encode("ascii")
-    tmp = kp.with_name(f".{kp.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(generated_hex + b"\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        if os.name == "posix":
-            os.chmod(tmp, 0o600)
-        os.replace(tmp, kp)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_exclusive_file(kp, generated_hex + b"\n", mode=0o600)
     return kp
 
 
@@ -249,9 +323,10 @@ def resolve_registry_hmac_key(
       1. NEVER silently auto-generates a keyfile (`create_if_missing=True` is unconditionally forbidden).
       2. NEVER loads a keyfile located inside the repository workspace (blocks planted `storage/.registry_hmac.key`).
       3. Rejects symlinks, symlink parents, non-regular files, and loose permissions (`mode & 0o077 != 0`).
-      4. Priority: explicit `hmac_key` -> env `RSI_REGISTRY_HMAC_KEY` -> explicit `key_path` /
+      4. Enforces `MIN_HMAC_KEY_BYTES` (16 bytes) across ALL key sources (explicit bytes/str, env, keyfile).
+      5. Priority: explicit `hmac_key` -> env `RSI_REGISTRY_HMAC_KEY` -> explicit `key_path` /
          env `RSI_REGISTRY_HMAC_KEY_PATH` -> external default `~/.config/nautilus-binance-rsi/registry_hmac.key`.
-      5. Returns `None` when no key is provisioned (verification fails closed; write paths MUST call
+      6. Returns `None` when no key is provisioned (verification fails closed; write paths MUST call
          `require_registry_hmac_key()`).
     """
     from pathlib import Path
@@ -264,16 +339,25 @@ def resolve_registry_hmac_key(
 
     if hmac_key is not None:
         if isinstance(hmac_key, bytes):
-            if not hmac_key:
-                raise ValueError("hmac_key bytes must be non-empty")
+            if len(hmac_key) < MIN_HMAC_KEY_BYTES:
+                raise ValueError(
+                    f"hmac_key bytes must be at least {MIN_HMAC_KEY_BYTES} bytes, got {len(hmac_key)} (#13)"
+                )
             return hmac_key
         raw_str = str(hmac_key).strip()
-        if not raw_str:
-            raise ValueError("hmac_key string must be non-empty")
+        if len(raw_str.encode("utf-8")) < MIN_HMAC_KEY_BYTES:
+            raise ValueError(
+                f"hmac_key string must be at least {MIN_HMAC_KEY_BYTES} bytes, got {len(raw_str.encode('utf-8'))} (#13)"
+            )
         return hashlib.sha256(raw_str.encode("utf-8")).digest()
 
     env_val = os.environ.get(REGISTRY_HMAC_KEY_ENV, "").strip()
     if env_val:
+        if len(env_val.encode("utf-8")) < MIN_HMAC_KEY_BYTES:
+            raise ValueError(
+                f"{REGISTRY_HMAC_KEY_ENV} must be at least {MIN_HMAC_KEY_BYTES} bytes, "
+                f"got {len(env_val.encode('utf-8'))} (#13)"
+            )
         return hashlib.sha256(env_val.encode("utf-8")).digest()
 
     env_path = os.environ.get(REGISTRY_HMAC_KEY_PATH_ENV, "").strip()
@@ -917,6 +1001,17 @@ def judge_paired_rollouts(
             raise ValueError(
                 f"Registry at {rp} has 0 recorded trials (fail-closed; refusing silent fallback to n_trials=1)"
             )
+        # #12(1): Cross-check canonical repo registry so pointing to a copied/trimmed registry
+        # at a new path can NEVER weaken eff_trials below the authoritative repo registry floor!
+        default_rp = Path(DEFAULT_REGISTRY_PATH)
+        if default_rp.exists() and default_rp.is_file() and rp.resolve() != default_rp.resolve():
+            default_trials = Registry(default_rp).total_trials()
+            if reg_trials < default_trials:
+                raise ValueError(
+                    f"Registry at {rp} (total_trials={reg_trials}) cannot weaken authoritative "
+                    f"default registry at {default_rp} (total_trials={default_trials}; #12)"
+                )
+            reg_trials = max(reg_trials, default_trials)
         if n_trials is not None and int(n_trials) < reg_trials:
             raise ValueError(
                 f"Caller n_trials={n_trials} cannot weaken authoritative registry total_trials={reg_trials}"

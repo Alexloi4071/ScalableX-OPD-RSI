@@ -894,7 +894,10 @@ class StrategyExecutionCoordinator:
             opened = pos.opened_ts_utc or pos.updated_ts_utc
             effective_meta: dict[str, Any] | None = dict(metadata) if metadata is not None else None
             if (
-                (effective_meta is None or "expected_funding_at_entry" not in effective_meta)
+                (
+                    effective_meta is None
+                    or not isinstance(effective_meta.get("expected_funding_at_entry"), Mapping)
+                )
                 and pos.expected_funding_json
             ):
                 try:

@@ -136,6 +136,39 @@ def compute_rollout_anchor_hmac(
     return hmac.new(hmac_key, b"rollout_anchor|" + payload, hashlib.sha256).hexdigest()
 
 
+import threading
+
+_ROLLOUT_HIGH_WATER_LOCK = threading.Lock()
+# #38: In-process monotonic high-water mark per resolved DB path -> (row_count, last_row_seq, tail_row_hmac, cum_pnl)
+_ROLLOUT_HIGH_WATER: dict[str, tuple[int, int, str, float]] = {}
+
+
+def record_rollout_high_water(
+    db_path: Path | str,
+    *,
+    row_count: int,
+    last_row_seq: int,
+    tail_row_hmac: str,
+    cumulative_net_pnl_usdt: float,
+) -> None:
+    key = str(Path(db_path).resolve())
+    with _ROLLOUT_HIGH_WATER_LOCK:
+        prev = _ROLLOUT_HIGH_WATER.get(key)
+        if prev is None or int(row_count) >= prev[0]:
+            _ROLLOUT_HIGH_WATER[key] = (
+                int(row_count),
+                int(last_row_seq),
+                str(tail_row_hmac).strip(),
+                round(float(cumulative_net_pnl_usdt), 8),
+            )
+
+
+def get_rollout_high_water(db_path: Path | str) -> tuple[int, int, str, float] | None:
+    key = str(Path(db_path).resolve())
+    with _ROLLOUT_HIGH_WATER_LOCK:
+        return _ROLLOUT_HIGH_WATER.get(key)
+
+
 def rollout_external_anchor_path(db_path: Path | str) -> Path:
     """Return the external monotonic rollout anchor path outside the repository workspace (#38)."""
     import hashlib
@@ -143,6 +176,56 @@ def rollout_external_anchor_path(db_path: Path | str) -> Path:
 
     key = hashlib.sha256(str(Path(db_path).resolve()).encode("utf-8")).hexdigest()[:24]
     return default_registry_anchors_dir() / f"rollout_anchor_{key}.json"
+
+
+def read_and_verify_rollout_external_anchor(
+    db_path: Path | str,
+    *,
+    hmac_key: bytes | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """
+    Read and HMAC-verify the external monotonic rollout anchor outside the workspace (#38).
+    Returns `(anchor_dict_or_None, error_reason_or_None)`.
+    """
+    import hmac as _hmac
+
+    ap = rollout_external_anchor_path(db_path)
+    if not ap.exists():
+        return None, None
+    if hmac_key is None:
+        return None, "unverifiable_external_rollout_anchor_missing_key"
+    try:
+        loaded = json.loads(ap.read_text(encoding="utf-8"))
+    except Exception:
+        return None, "corrupt_external_rollout_anchor"
+    if not isinstance(loaded, dict):
+        return None, "corrupt_external_rollout_anchor"
+    try:
+        ext_rc = int(loaded["row_count"])
+        ext_seq = int(loaded["last_row_seq"])
+        ext_tail = str(loaded["tail_row_hmac"]).strip()
+        ext_pnl = float(loaded["cumulative_net_pnl_usdt"])
+        ext_hmac = str(loaded["anchor_hmac"]).strip()
+    except (KeyError, TypeError, ValueError):
+        return None, "corrupt_external_rollout_anchor_fields"
+    expected_hmac = compute_rollout_anchor_hmac(
+        row_count=ext_rc,
+        last_row_seq=ext_seq,
+        tail_row_hmac=ext_tail,
+        cumulative_net_pnl_usdt=ext_pnl,
+        hmac_key=hmac_key,
+    )
+    if len(ext_hmac) != 64 or not _hmac.compare_digest(ext_hmac, expected_hmac):
+        return None, "external_rollout_anchor_hmac_mismatch"
+    return (
+        {
+            "row_count": ext_rc,
+            "last_row_seq": ext_seq,
+            "tail_row_hmac": ext_tail,
+            "cumulative_net_pnl_usdt": ext_pnl,
+        },
+        None,
+    )
 
 
 def write_rollout_external_anchor(
@@ -154,9 +237,10 @@ def write_rollout_external_anchor(
     cumulative_net_pnl_usdt: float,
     hmac_key: bytes,
 ) -> Path:
-    """Atomically persist the external-keyed monotonic rollout tail anchor outside workspace (#38)."""
+    """Atomically persist the external-keyed monotonic rollout tail anchor outside workspace using O_EXCL (#13/#38)."""
+    from rsi_core.judge import atomic_write_exclusive_file
+
     ap = rollout_external_anchor_path(db_path)
-    ap.parent.mkdir(parents=True, exist_ok=True)
     anchor_hmac = compute_rollout_anchor_hmac(
         row_count=row_count,
         last_row_seq=last_row_seq,
@@ -172,12 +256,15 @@ def write_rollout_external_anchor(
         "cumulative_net_pnl_usdt": round(float(cumulative_net_pnl_usdt), 8),
         "anchor_hmac": anchor_hmac,
     }
-    tmp = ap.with_name(f".{ap.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, ap)
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    atomic_write_exclusive_file(ap, raw, mode=0o600)
+    record_rollout_high_water(
+        db_path,
+        row_count=row_count,
+        last_row_seq=last_row_seq,
+        tail_row_hmac=tail_row_hmac,
+        cumulative_net_pnl_usdt=cumulative_net_pnl_usdt,
+    )
     return ap
 
 
@@ -464,6 +551,7 @@ class RolloutLogger:
         risk_limits_hash: str | None = None,
         execution_mode: Any = "sandbox",
         funding_rates_by_ts_ms: Mapping[int, float] | None = None,
+        funding_rates_by_ts_ms_source: str | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         fallback_funding_rate: float | None = None,
         fallback_funding_source: str | None = None,
@@ -571,6 +659,7 @@ class RolloutLogger:
                 entry_ts_ms=entry_ms,
                 exit_ts_ms=exit_ms,
                 rates_by_ts_ms=funding_rates_by_ts_ms,
+                rates_by_ts_ms_source=funding_rates_by_ts_ms_source,
                 fallback_rate=fallback_funding_rate,
                 fallback_rate_source=fallback_funding_source,
                 qty=qty,
@@ -647,20 +736,25 @@ class RolloutLogger:
             metadata=meta_out,
         )
 
-        # Stage JSON temp file BEFORE DB insert, then append-only INSERT into SQLite, then atomic rename
+        # Stage JSON temp file with O_EXCL BEFORE DB insert, then append-only INSERT into SQLite, then atomic rename
+        import hmac as _hmac
+        import tempfile as _tempfile
+
         day_dir = (self.rollouts_dir / record.trade_date_cst).resolve()
         day_dir.mkdir(parents=True, exist_ok=True)
         final_json = (day_dir / f"{record.rollout_id}.json").resolve()
         if day_dir not in final_json.parents:
             raise ValueError(f"rollout_id path traversal blocked: {record.rollout_id!r}")
-        tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
-        with open(tmp_json, "w", encoding="utf-8") as fh:
+        fd_j, tmp_json_str = _tempfile.mkstemp(prefix=f".{record.rollout_id}.", suffix=".json.tmp", dir=str(day_dir))
+        tmp_json = Path(tmp_json_str)
+        with os.fdopen(fd_j, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(asdict(record), indent=2, ensure_ascii=False))
             fh.flush()
             os.fsync(fh.fileno())
 
         try:
             from rsi_core.judge import require_registry_hmac_key
+            from trading.harness.kelly_guard import REQUIRED_ROLLOUT_INTEGRITY_COLUMNS
 
             hmac_key = require_registry_hmac_key()
             return_pct = (record.net_pnl_usdt / record.notional_usdt) if record.notional_usdt > 0.0 else 0.0
@@ -673,26 +767,185 @@ class RolloutLogger:
                 _ensure_rollout_columns(conn)
                 conn.execute(ROLLOUT_ANCHOR_TABLE_SQL)
 
+                # #38(1) PRIORITY: Verify DB anchor HMAC + FULL existing row chain + external monotonic anchor
+                # INSIDE BEGIN IMMEDIATE BEFORE appending! Prevents laundering a deleted losing tail row +
+                # unsigned DB anchor edit on the next legitimate append!
+                ext_anchor, ext_err = read_and_verify_rollout_external_anchor(self.db_path, hmac_key=hmac_key)
+                if ext_err is not None:
+                    raise ValueError(
+                        f"Refusing rollout append: external rollout anchor invalid ({ext_err}; fail-closed, #38)"
+                    )
+                mem_hw = get_rollout_high_water(self.db_path)
+
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
+                missing_cols = sorted(REQUIRED_ROLLOUT_INTEGRITY_COLUMNS - cols)
+                if missing_cols:
+                    raise ValueError(
+                        f"Refusing rollout append: missing integrity columns {missing_cols} (tamper detected, #38)"
+                    )
+
                 anchor_row = conn.execute(
                     "SELECT row_count, last_row_seq, tail_row_hmac, cumulative_net_pnl_usdt, anchor_hmac "
                     "FROM rollout_chain_anchor WHERE id = 1"
                 ).fetchone()
-                if anchor_row is not None:
-                    prev_count = int(anchor_row[0])
-                    prev_seq = int(anchor_row[1])
-                    prev_hmac = str(anchor_row[2]).strip()
-                    prev_cum_pnl = float(anchor_row[3])
-                else:
-                    existing_cnt_row = conn.execute("SELECT COUNT(*) FROM rollouts").fetchone()
-                    existing_cnt = int(existing_cnt_row[0] or 0) if existing_cnt_row is not None else 0
-                    if existing_cnt > 0:
+                existing_cnt_row = conn.execute("SELECT COUNT(*) FROM rollouts").fetchone()
+                existing_cnt = int(existing_cnt_row[0] or 0) if existing_cnt_row is not None else 0
+
+                if existing_cnt == 0:
+                    if (
+                        (anchor_row is not None and int(anchor_row[0] or 0) > 0)
+                        or (ext_anchor is not None and int(ext_anchor["row_count"]) > 0)
+                        or (mem_hw is not None and mem_hw[0] > 0)
+                    ):
                         raise ValueError(
-                            "rollout_chain_anchor missing while rollouts table is non-empty (tamper detected, #38)"
+                            "Refusing rollout append: rollouts table was wiped while monotonic anchor exists "
+                            "(laundering blocked, fail-closed, #38)"
                         )
                     prev_count = 0
                     prev_seq = 0
                     prev_hmac = "GENESIS"
                     prev_cum_pnl = 0.0
+                else:
+                    if anchor_row is None:
+                        raise ValueError(
+                            "Refusing rollout append: rollout_chain_anchor missing while rollouts table is non-empty "
+                            "(tamper detected, #38)"
+                        )
+                    prev_count = int(anchor_row[0])
+                    prev_seq = int(anchor_row[1])
+                    prev_hmac = str(anchor_row[2]).strip()
+                    prev_cum_pnl = float(anchor_row[3])
+                    db_anchor_hmac = str(anchor_row[4]).strip()
+                    expected_db_anchor_hmac = compute_rollout_anchor_hmac(
+                        row_count=prev_count,
+                        last_row_seq=prev_seq,
+                        tail_row_hmac=prev_hmac,
+                        cumulative_net_pnl_usdt=prev_cum_pnl,
+                        hmac_key=hmac_key,
+                    )
+                    if len(db_anchor_hmac) != 64 or not _hmac.compare_digest(db_anchor_hmac, expected_db_anchor_hmac):
+                        raise ValueError(
+                            "Refusing rollout append: rollout_chain_anchor HMAC mismatch "
+                            "(unsigned DB anchor edit / laundering blocked, #38)"
+                        )
+                    if ext_anchor is None:
+                        raise ValueError(
+                            "Refusing rollout append: external rollout anchor missing while rollouts exist "
+                            "(tamper detected, #38)"
+                        )
+
+                    conn.row_factory = sqlite3.Row
+                    existing_rows = conn.execute(
+                        "SELECT * FROM rollouts ORDER BY row_seq ASC, exit_ts_utc ASC"
+                    ).fetchall()
+                    conn.row_factory = None
+
+                    exp_seq = 1
+                    exp_prev = "GENESIS"
+                    verified_cum = 0.0
+                    verified_by_seq: dict[int, tuple[str, float]] = {}
+                    for er in existing_rows:
+                        r_seq = int(er["row_seq"] or 0)
+                        r_prev = str(er["prev_row_hmac"] or "").strip()
+                        r_hmac = str(er["row_hmac"] or "").strip()
+                        if r_seq != exp_seq or r_prev != exp_prev or len(r_hmac) != 64:
+                            raise ValueError(
+                                "Refusing rollout append: existing rollout chain continuity broken "
+                                "(deleted/tampered rows detected, #38)"
+                            )
+                        ep = float(er["entry_price"])
+                        xp = float(er["exit_price"])
+                        q = float(er["qty"])
+                        r_side = str(er["side"] or "BUY").upper().strip()
+                        r_notional = float(er["notional_usdt"]) if er["notional_usdt"] is not None else (ep * q)
+                        r_gross = float(er["gross_pnl_usdt"])
+                        r_fee = float(er["fee_usdt"])
+                        r_fund = float(er["funding_usdt"])
+                        r_net = float(er["net_pnl_usdt"])
+                        r_ret = (
+                            float(er["return_pct"])
+                            if er["return_pct"] is not None
+                            else ((r_net / r_notional) if r_notional > 0.0 else 0.0)
+                        )
+                        recomputed_r_hmac = compute_rollout_row_hmac(
+                            rollout_id=str(er["rollout_id"]),
+                            trade_date_cst=str(er["trade_date_cst"] or "").strip(),
+                            trade_date_utc=str(er["trade_date_utc"] or "").strip(),
+                            entry_ts_utc=str(er["entry_ts_utc"] or "").strip(),
+                            exit_ts_utc=str(er["exit_ts_utc"] or "").strip(),
+                            bucket_window_id=str(er["bucket_window_id"] or "").strip(),
+                            row_seq=r_seq,
+                            prev_row_hmac=r_prev,
+                            symbol=str(er["symbol"]),
+                            side=r_side,
+                            entry_price=ep,
+                            exit_price=xp,
+                            qty=q,
+                            notional_usdt=r_notional,
+                            gross_pnl_usdt=r_gross,
+                            fee_usdt=r_fee,
+                            funding_usdt=r_fund,
+                            net_pnl_usdt=r_net,
+                            return_pct=r_ret,
+                            execution_mode=str(er["execution_mode"] or "sandbox").lower().strip(),
+                            hmac_key=hmac_key,
+                        )
+                        if not _hmac.compare_digest(r_hmac, recomputed_r_hmac):
+                            raise ValueError(
+                                f"Refusing rollout append: existing row {er['rollout_id']!r} HMAC mismatch (#38)"
+                            )
+                        verified_cum += r_net
+                        verified_by_seq[r_seq] = (r_hmac, round(verified_cum, 8))
+                        exp_prev = r_hmac
+                        exp_seq += 1
+
+                    if (
+                        prev_count != len(existing_rows)
+                        or prev_seq != exp_seq - 1
+                        or not _hmac.compare_digest(prev_hmac, exp_prev)
+                        or abs(prev_cum_pnl - verified_cum) > 1e-3
+                    ):
+                        raise ValueError(
+                            "Refusing rollout append: DB anchor diverges from verified rollout rows "
+                            "(deleted tail row / laundering blocked, #38)"
+                        )
+
+                    ext_rc = int(ext_anchor["row_count"])
+                    ext_seq = int(ext_anchor["last_row_seq"])
+                    ext_tail = str(ext_anchor["tail_row_hmac"])
+                    ext_pnl = float(ext_anchor["cumulative_net_pnl_usdt"])
+                    if ext_rc > len(existing_rows) or ext_seq > exp_seq - 1:
+                        raise ValueError(
+                            "Refusing rollout append: external monotonic anchor ahead of DB rows "
+                            "(deleted rows / laundering blocked, #38)"
+                        )
+                    if ext_rc > 0:
+                        prefix_rec = verified_by_seq.get(ext_seq)
+                        if (
+                            prefix_rec is None
+                            or not _hmac.compare_digest(ext_tail, prefix_rec[0])
+                            or abs(ext_pnl - prefix_rec[1]) > 1e-3
+                        ):
+                            raise ValueError(
+                                "Refusing rollout append: DB chain diverges from external monotonic anchor "
+                                "(history fork / laundering blocked, #38)"
+                            )
+
+                    if mem_hw is not None and mem_hw[0] > 0:
+                        hw_rc, hw_seq, hw_tail, hw_pnl = mem_hw
+                        if hw_rc > len(existing_rows) or hw_seq > exp_seq - 1:
+                            raise ValueError(
+                                "Refusing rollout append: DB rolled back below in-process high-water mark (#38)"
+                            )
+                        hw_prefix = verified_by_seq.get(hw_seq)
+                        if (
+                            hw_prefix is None
+                            or not _hmac.compare_digest(hw_tail, hw_prefix[0])
+                            or abs(hw_pnl - hw_prefix[1]) > 1e-3
+                        ):
+                            raise ValueError(
+                                "Refusing rollout append: DB chain forked from in-process high-water mark (#38)"
+                            )
 
                 new_seq = prev_seq + 1
                 new_count = prev_count + 1
@@ -888,26 +1141,190 @@ class RolloutLogger:
         )
 
     def ensure_rollout_json(self, record: RolloutRecord) -> Path:
-        """Materialize final rollout JSON atomically if a crash occurred between DB commit and os.replace."""
+        """Materialize final rollout JSON atomically (O_EXCL) if a crash occurred between DB commit and os.replace."""
+        from rsi_core.judge import atomic_write_exclusive_file
+
         validate_rollout_id(record.rollout_id)
         day_dir = (self.rollouts_dir / record.trade_date_cst).resolve()
         day_dir.mkdir(parents=True, exist_ok=True)
         final_json = (day_dir / f"{record.rollout_id}.json").resolve()
         if day_dir not in final_json.parents:
             raise ValueError(f"rollout_id path traversal blocked: {record.rollout_id!r}")
-        tmp_json = day_dir / f".{record.rollout_id}.json.tmp"
+        legacy_tmp = day_dir / f".{record.rollout_id}.json.tmp"
         if not final_json.exists():
-            if tmp_json.exists():
-                os.replace(tmp_json, final_json)
-            else:
-                with open(tmp_json, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(asdict(record), indent=2, ensure_ascii=False))
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp_json, final_json)
-        elif tmp_json.exists():
-            tmp_json.unlink(missing_ok=True)
+            atomic_write_exclusive_file(
+                final_json,
+                json.dumps(asdict(record), indent=2, ensure_ascii=False).encode("utf-8"),
+                mode=0o600,
+            )
+        if legacy_tmp.exists():
+            legacy_tmp.unlink(missing_ok=True)
         return final_json
+
+    def ensure_rollout_external_anchor(self) -> Path | None:
+        """
+        Crash-recovery helper for `log_rollout_idempotent()`:
+        If SQLite committed a verified HMAC-signed `rollout_chain_anchor` & chain before a crash
+        interrupted `write_rollout_external_anchor()`'s `os.replace`, verify the entire DB chain
+        and existing external anchor prefix (fail-closed on any tampering/fork/rollback) before
+        materializing or advancing the external monotonic anchor.
+        """
+        import hmac as _hmac
+
+        from rsi_core.judge import require_registry_hmac_key
+
+        hmac_key = require_registry_hmac_key()
+        ext_anchor, ext_err = read_and_verify_rollout_external_anchor(self.db_path, hmac_key=hmac_key)
+        if ext_err is not None:
+            raise ValueError(f"Refusing external rollout anchor recovery: {ext_err} (#38)")
+
+        with self._connect() as conn:
+            has_rollouts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
+            ).fetchone()
+            has_anchor = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollout_chain_anchor'"
+            ).fetchone()
+            if has_rollouts is None or has_anchor is None:
+                return None
+            anchor_row = conn.execute(
+                "SELECT row_count, last_row_seq, tail_row_hmac, cumulative_net_pnl_usdt, anchor_hmac "
+                "FROM rollout_chain_anchor WHERE id = 1"
+            ).fetchone()
+            if anchor_row is None:
+                return None
+            db_rc = int(anchor_row[0])
+            db_seq = int(anchor_row[1])
+            db_tail = str(anchor_row[2]).strip()
+            db_cum_pnl = float(anchor_row[3])
+            db_anchor_hmac = str(anchor_row[4]).strip()
+            expected_db_anchor_hmac = compute_rollout_anchor_hmac(
+                row_count=db_rc,
+                last_row_seq=db_seq,
+                tail_row_hmac=db_tail,
+                cumulative_net_pnl_usdt=db_cum_pnl,
+                hmac_key=hmac_key,
+            )
+            if len(db_anchor_hmac) != 64 or not _hmac.compare_digest(db_anchor_hmac, expected_db_anchor_hmac):
+                raise ValueError(
+                    "Refusing external rollout anchor recovery: DB rollout_chain_anchor HMAC mismatch (#38)"
+                )
+
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM rollouts ORDER BY row_seq ASC, exit_ts_utc ASC").fetchall()
+
+        if len(rows) != db_rc or db_rc <= 0:
+            raise ValueError(
+                "Refusing external rollout anchor recovery: DB anchor row_count diverges from rollouts table (#38)"
+            )
+
+        exp_seq = 1
+        exp_prev = "GENESIS"
+        verified_cum = 0.0
+        verified_by_seq: dict[int, tuple[str, float]] = {}
+        for er in rows:
+            r_seq = int(er["row_seq"] or 0)
+            r_prev = str(er["prev_row_hmac"] or "").strip()
+            r_hmac = str(er["row_hmac"] or "").strip()
+            if r_seq != exp_seq or r_prev != exp_prev or len(r_hmac) != 64:
+                raise ValueError("Refusing external rollout anchor recovery: DB chain continuity broken (#38)")
+            ep = float(er["entry_price"])
+            xp = float(er["exit_price"])
+            q = float(er["qty"])
+            r_side = str(er["side"] or "BUY").upper().strip()
+            r_notional = float(er["notional_usdt"]) if er["notional_usdt"] is not None else (ep * q)
+            r_gross = float(er["gross_pnl_usdt"])
+            r_fee = float(er["fee_usdt"])
+            r_fund = float(er["funding_usdt"])
+            r_net = float(er["net_pnl_usdt"])
+            r_ret = (
+                float(er["return_pct"])
+                if er["return_pct"] is not None
+                else ((r_net / r_notional) if r_notional > 0.0 else 0.0)
+            )
+            recomputed = compute_rollout_row_hmac(
+                rollout_id=str(er["rollout_id"]),
+                trade_date_cst=str(er["trade_date_cst"] or "").strip(),
+                trade_date_utc=str(er["trade_date_utc"] or "").strip(),
+                entry_ts_utc=str(er["entry_ts_utc"] or "").strip(),
+                exit_ts_utc=str(er["exit_ts_utc"] or "").strip(),
+                bucket_window_id=str(er["bucket_window_id"] or "").strip(),
+                row_seq=r_seq,
+                prev_row_hmac=r_prev,
+                symbol=str(er["symbol"]),
+                side=r_side,
+                entry_price=ep,
+                exit_price=xp,
+                qty=q,
+                notional_usdt=r_notional,
+                gross_pnl_usdt=r_gross,
+                fee_usdt=r_fee,
+                funding_usdt=r_fund,
+                net_pnl_usdt=r_net,
+                return_pct=r_ret,
+                execution_mode=str(er["execution_mode"] or "sandbox").lower().strip(),
+                hmac_key=hmac_key,
+            )
+            if not _hmac.compare_digest(r_hmac, recomputed):
+                raise ValueError(
+                    f"Refusing external rollout anchor recovery: row {er['rollout_id']!r} HMAC mismatch (#38)"
+                )
+            verified_cum += r_net
+            verified_by_seq[r_seq] = (r_hmac, round(verified_cum, 8))
+            exp_prev = r_hmac
+            exp_seq += 1
+
+        if db_seq != exp_seq - 1 or not _hmac.compare_digest(db_tail, exp_prev) or abs(db_cum_pnl - verified_cum) > 1e-3:
+            raise ValueError("Refusing external rollout anchor recovery: DB anchor tail mismatch (#38)")
+
+        mem_hw = get_rollout_high_water(self.db_path)
+        if ext_anchor is None:
+            row1_closing = False
+            if db_rc == 1 and mem_hw is None:
+                with self._connect() as conn:
+                    has_pos = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='positions'"
+                    ).fetchone()
+                    if has_pos is not None:
+                        pos_row = conn.execute(
+                            "SELECT state FROM positions WHERE rollout_id = ?",
+                            (str(rows[0]["rollout_id"]),),
+                        ).fetchone()
+                        row1_closing = pos_row is not None and str(pos_row[0]).upper().strip() == "CLOSING"
+            if not (db_rc == 1 and mem_hw is None and row1_closing):
+                raise ValueError(
+                    "Refusing external rollout anchor recovery: external rollout anchor missing (#38)"
+                )
+        else:
+            ext_rc = int(ext_anchor["row_count"])
+            ext_seq = int(ext_anchor["last_row_seq"])
+            ext_tail = str(ext_anchor["tail_row_hmac"])
+            ext_pnl = float(ext_anchor["cumulative_net_pnl_usdt"])
+            if ext_rc > db_rc or ext_seq > db_seq:
+                raise ValueError(
+                    "Refusing external rollout anchor recovery: external anchor ahead of DB (#38)"
+                )
+            if ext_rc > 0:
+                prefix_rec = verified_by_seq.get(ext_seq)
+                if (
+                    prefix_rec is None
+                    or not _hmac.compare_digest(ext_tail, prefix_rec[0])
+                    or abs(ext_pnl - prefix_rec[1]) > 1e-3
+                ):
+                    raise ValueError(
+                        "Refusing external rollout anchor recovery: DB chain forked from external anchor (#38)"
+                    )
+            if ext_rc == db_rc:
+                return rollout_external_anchor_path(self.db_path)
+
+        return write_rollout_external_anchor(
+            self.db_path,
+            row_count=db_rc,
+            last_row_seq=db_seq,
+            tail_row_hmac=db_tail,
+            cumulative_net_pnl_usdt=db_cum_pnl,
+            hmac_key=hmac_key,
+        )
 
     def log_rollout_idempotent(
         self,
@@ -941,8 +1358,8 @@ class RolloutLogger:
           - Returns (record, already_existed).
           - If rollout_id already committed in SQLite (e.g., crash after DB commit before JSON rename
             or before FSM CLOSING->CLOSED), loads the canonical DB record, verifies execution_mode matches
-            (fail-closed on replay mode mismatch), guarantees final JSON exists on disk without modifying DB,
-            and returns (canonical_record, True).
+            (fail-closed on replay mode mismatch), guarantees final JSON and external monotonic anchor
+            exist on disk without modifying DB, and returns (canonical_record, True).
         """
         rollout_id = validate_rollout_id(rollout_id)
         norm_mode = normalize_execution_mode(execution_mode)
@@ -962,6 +1379,7 @@ class RolloutLogger:
                     "qty": existing.qty or float(qty),
                 }
             )
+            self.ensure_rollout_external_anchor()
             self.ensure_rollout_json(enriched)
             return enriched, True
         try:
@@ -1010,6 +1428,7 @@ class RolloutLogger:
                     "qty": existing_race.qty or float(qty),
                 }
             )
+            self.ensure_rollout_external_anchor()
             self.ensure_rollout_json(enriched_race)
             return enriched_race, True
 

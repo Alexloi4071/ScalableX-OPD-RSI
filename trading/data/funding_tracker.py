@@ -183,13 +183,17 @@ def calculate_funding_cashflow_usdt(
     mark_prices_by_ts_ms: Mapping[int, float] | None = None,
     require_settlement_mark_price: bool = False,
     rate_source: str | None = None,
+    rates_by_ts_ms_source: str | None = None,
 ) -> tuple[float, list[dict[str, Any]]]:
     """
     Calculate deterministic funding cashflow (USDT) across all crossed settlement timestamps.
 
-    R7 + S7-1 Fail-Closed Guarantees:
+    R7 + S7-1 + #16a Fail-Closed Guarantees:
       - If any settlement timestamp is crossed without a valid finite rate in `rates_by_ts_ms`
         and without an explicit finite `funding_rate`, raises `MissingFundingDataError` (never 0.0!).
+      - Enforces non-bool, |rate| <= HARD_MAX_FUNDING_RATE_ABS (5%), allowlisted source names,
+        and forbids 0.0 unless explicitly verified (`binance_funding_rate_verified_zero` or
+        `tracked_mark_price_ws`) on BOTH `funding_rate` AND `rates_by_ts_ms` (#16a).
       - When `qty` and `mark_prices_by_ts_ms[ts_ms]` are provided, uses true Binance USDS-M
         settlement-time mark notional (`qty * mark_price_at_settlement`) with
         `mark_price_status="observed"`, `is_estimated=False`.
@@ -211,12 +215,45 @@ def calculate_funding_cashflow_usdt(
     else:
         raise ValueError(f"Unsupported side: {side!r}")
 
-    if not math.isfinite(notional_usdt) or notional_usdt < 0:
+    if isinstance(notional_usdt, bool) or not math.isfinite(notional_usdt) or notional_usdt < 0:
         raise ValueError(f"notional_usdt must be finite and non-negative, got {notional_usdt}")
-    if qty is not None and (not math.isfinite(qty) or qty <= 0.0):
+    if qty is not None and (isinstance(qty, bool) or not math.isfinite(qty) or qty <= 0.0):
         raise ValueError(f"qty must be finite and positive when provided, got {qty}")
-    if funding_rate is not None and not math.isfinite(funding_rate):
-        raise ValueError(f"funding_rate must be finite, got {funding_rate}")
+
+    allowed_direct_sources = ALLOWED_FUNDING_RATE_FALLBACK_SOURCES | {"tracked_mark_price_ws"}
+    norm_rate_source: str | None = None
+    if rate_source is not None:
+        norm_rate_source = str(rate_source).strip()
+        if norm_rate_source not in allowed_direct_sources:
+            raise ValueError(
+                f"Funding rate_source {norm_rate_source!r} is not allowed "
+                f"(allowed={sorted(allowed_direct_sources)}; #16a)"
+            )
+    norm_map_source: str | None = None
+    if rates_by_ts_ms_source is not None:
+        norm_map_source = str(rates_by_ts_ms_source).strip()
+        if norm_map_source not in allowed_direct_sources:
+            raise ValueError(
+                f"Funding rates_by_ts_ms_source {norm_map_source!r} is not allowed "
+                f"(allowed={sorted(allowed_direct_sources)}; #16a)"
+            )
+
+    if funding_rate is not None:
+        if isinstance(funding_rate, bool) or not isinstance(funding_rate, (int, float)):
+            raise ValueError(f"funding_rate must be a finite number, got {funding_rate!r}")
+        fr_f = float(funding_rate)
+        if not math.isfinite(fr_f) or abs(fr_f) > HARD_MAX_FUNDING_RATE_ABS:
+            raise ValueError(
+                f"funding_rate ({fr_f!r}) must be finite with |rate| <= {HARD_MAX_FUNDING_RATE_ABS} (#16a)"
+            )
+        if abs(fr_f) <= 1e-12 and norm_rate_source not in (
+            "binance_funding_rate_verified_zero",
+            "tracked_mark_price_ws",
+        ):
+            raise ValueError(
+                "funding_rate=0.0 is forbidden without rate_source='binance_funding_rate_verified_zero' "
+                "or 'tracked_mark_price_ws' (fail-closed, #16a)"
+            )
 
     settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, interval_hours)
     events: list[dict[str, Any]] = []
@@ -224,13 +261,25 @@ def calculate_funding_cashflow_usdt(
 
     for ts_ms in settlement_times:
         if rates_by_ts_ms and ts_ms in rates_by_ts_ms:
-            rate = float(rates_by_ts_ms[ts_ms])
-            if not math.isfinite(rate):
-                raise MissingFundingDataError(f"Non-finite funding rate at ts_ms={ts_ms}: {rate}")
-            ev_rate_source = "rates_by_ts_ms"
+            raw_r = rates_by_ts_ms[ts_ms]
+            if isinstance(raw_r, bool) or not isinstance(raw_r, (int, float)):
+                raise ValueError(
+                    f"rates_by_ts_ms[{ts_ms}] must be a finite non-bool number, got {raw_r!r} (#16a)"
+                )
+            rate = float(raw_r)
+            if not math.isfinite(rate) or abs(rate) > HARD_MAX_FUNDING_RATE_ABS:
+                raise ValueError(
+                    f"rates_by_ts_ms[{ts_ms}]={rate!r} violates finite |rate| <= {HARD_MAX_FUNDING_RATE_ABS} (#16a)"
+                )
+            if abs(rate) <= 1e-12 and norm_map_source != "binance_funding_rate_verified_zero":
+                raise ValueError(
+                    f"rates_by_ts_ms[{ts_ms}]=0.0 is forbidden without "
+                    "rates_by_ts_ms_source='binance_funding_rate_verified_zero' (fail-closed, #16a)"
+                )
+            ev_rate_source = norm_map_source or "rates_by_ts_ms"
         elif funding_rate is not None:
             rate = float(funding_rate)
-            ev_rate_source = rate_source or "explicit_funding_rate"
+            ev_rate_source = norm_rate_source or "explicit_funding_rate"
         else:
             raise MissingFundingDataError(
                 f"Missing funding rate for crossed settlement ts_ms={ts_ms} (fail-closed; refusing silent 0.0)"
@@ -434,9 +483,14 @@ class FundingTracker:
 
         rate: float | None = None
         if rate_raw is not None and rate_raw != "":
+            if isinstance(rate_raw, bool):
+                raise ValueError(f"Boolean funding rate in markPrice payload for {sym}: {rate_raw!r} (#16a)")
             r_val = float(rate_raw)
-            if not math.isfinite(r_val):
-                raise ValueError(f"Non-finite funding rate in markPrice payload for {sym}: {rate_raw!r}")
+            if not math.isfinite(r_val) or abs(r_val) > HARD_MAX_FUNDING_RATE_ABS:
+                raise ValueError(
+                    f"Out-of-bounds or non-finite funding rate in markPrice payload for {sym}: {rate_raw!r} "
+                    f"(|rate| must be <= {HARD_MAX_FUNDING_RATE_ABS}; #16a)"
+                )
             rate = r_val
         next_ts = int(next_raw) if next_raw is not None else None
         ev_ts = int(ev_ts_raw) if ev_ts_raw is not None and int(ev_ts_raw) > 0 else None
@@ -505,6 +559,7 @@ class FundingTracker:
         fallback_rate: float | None = None,
         *,
         fallback_rate_source: str | None = None,
+        rates_by_ts_ms_source: str | None = None,
         qty: float | None = None,
         mark_prices_by_ts_ms: Mapping[int, float] | None = None,
         require_settlement_mark_price: bool = False,
@@ -513,9 +568,10 @@ class FundingTracker:
         """
         Compute funding cashflow using the symbol's tracked interval (default 8h) and rate.
 
-        S7-1 Fail-Closed Guarantees:
+        S7-1 + #16a Fail-Closed Guarantees:
           - Rejects explicit `fallback_rate` when `fallback_rate_source` is missing/empty.
           - Rejects missing funding rates on crossed settlements (never silently 0.0).
+          - Validates `rates_by_ts_ms` values against bool, 5% ceiling, and verified-zero source rules.
           - Rejects future-rate lookahead backfill (`rate_event_ts_ms > settlement_ts + 60s`).
           - Enforces funding rate freshness (`settlement_ts - rate_event_ts_ms <= max_rate_age_ms`,
             defaulting to `interval_hours * 3_600_000` so one stale rate cannot be reused across
@@ -575,6 +631,7 @@ class FundingTracker:
             mark_prices_by_ts_ms=mark_prices_by_ts_ms,
             require_settlement_mark_price=require_settlement_mark_price,
             rate_source=effective_rate_source,
+            rates_by_ts_ms_source=rates_by_ts_ms_source,
         )
 
     async def refresh_from_rest(
@@ -703,15 +760,30 @@ class FundingTracker:
         """
         Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings with per-symbol timestamps.
         #17 Fail-Closed Guarantees:
+          - Malformed non-Mapping `ratings` immediately clears the entire ADL cache, bumps
+            `adl_snapshot_generation`, and raises ValueError (stale `'low'` NEVER survives!).
           - When `full_snapshot=True` (REST refresh), evicts absent symbols and clears the entire cache on
-            empty response, bumping `adl_snapshot_generation` so downstream simulator caches clear in lockstep.
-          - When ANY invalid rating is encountered, IMMEDIATELY evicts the affected symbol (or clears the
-            entire cache on `full_snapshot=True`) BEFORE raising ValueError so stale `'low'` can NEVER survive!
+            empty response or invalid entry, bumping `adl_snapshot_generation`.
+          - On a mixed non-full batch (`valid` + `invalid`), IMMEDIATELY applies ALL valid ratings (e.g.
+            `'high'` takes effect!) AND evicts every invalid symbol, bumps `adl_snapshot_generation`,
+            and raises ValueError so stale `'low'` NEVER survives on either valid or invalid symbols!
+          - EVERY valid non-full update ALSO bumps `adl_snapshot_generation` so downstream simulator
+            local caches invalidate immediately in lockstep!
         """
         ts_now = updated_at_utc or datetime.now(timezone.utc)
         if ts_now.tzinfo is None:
             ts_now = ts_now.replace(tzinfo=timezone.utc)
         ts_now = ts_now.astimezone(timezone.utc)
+
+        if not isinstance(ratings, Mapping):
+            self._adl_risk_cache.clear()
+            self._adl_risk_updated_by_symbol.clear()
+            self._adl_risk_updated_utc = None
+            self._adl_snapshot_generation += 1
+            raise ValueError(
+                f"Malformed ADL ratings payload type {type(ratings).__name__} "
+                "(stale ADL cache cleared fail-closed, #17)"
+            )
 
         validated: dict[str, str] = {}
         invalid_syms: list[tuple[str, Any]] = []
@@ -731,6 +803,13 @@ class FundingTracker:
                 self._adl_risk_updated_by_symbol.clear()
                 self._adl_risk_updated_utc = None
             else:
+                # #17(2): Apply ALL valid ratings in mixed batch (e.g. 'high' MUST not be discarded!)
+                # AND evict every invalid symbol so stale 'low' cannot survive on any symbol!
+                for ok_sym, ok_rating in validated.items():
+                    self._adl_risk_cache[ok_sym] = ok_rating
+                    self._adl_risk_updated_by_symbol[ok_sym] = ts_now
+                if validated:
+                    self._adl_risk_updated_utc = ts_now
                 for bad_sym, _ in invalid_syms:
                     self._adl_risk_cache.pop(bad_sym, None)
                     self._adl_risk_updated_by_symbol.pop(bad_sym, None)
@@ -760,6 +839,8 @@ class FundingTracker:
             self._adl_risk_cache[sym] = rating
             self._adl_risk_updated_by_symbol[sym] = ts_now
         self._adl_risk_updated_utc = ts_now
+        # #17(1): ALWAYS bump generation on non-full valid updates too so simulator local caches sync!
+        self._adl_snapshot_generation += 1
         return len(validated)
 
     def get_adl_risk_rating(
@@ -801,10 +882,15 @@ class FundingTracker:
     ) -> dict[str, str]:
         """
         Production refresh calling official `GET /fapi/v1/symbolAdlRisk` via `fetch_symbol_adl_risk`.
-        Applies `full_snapshot=True` and fails closed on empty snapshot after clearing stale cache (#17).
+        Applies `full_snapshot=True` and clears stale ADL cache fail-closed on fetch/parse errors or
+        empty/malformed payloads (#17).
         """
         fetch_fn = fetcher or fetch_symbol_adl_risk
-        ratings = await fetch_fn(rest_base_url=rest_base_url, proxy_url=proxy_url, session=session)
+        try:
+            ratings = await fetch_fn(rest_base_url=rest_base_url, proxy_url=proxy_url, session=session)
+        except Exception:
+            self.update_adl_risk_ratings({}, updated_at_utc=now_utc, full_snapshot=True)
+            raise
         if not isinstance(ratings, Mapping):
             self.update_adl_risk_ratings({}, updated_at_utc=now_utc, full_snapshot=True)
             raise RuntimeError(f"Invalid /fapi/v1/symbolAdlRisk payload type: {type(ratings).__name__}")

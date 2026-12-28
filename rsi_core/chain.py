@@ -28,6 +28,8 @@ from typing import Any, Callable, Mapping
 from rsi_core.judge import (
     REQUIRED_GATE_NAMES,
     GateEvaluationOutcome,
+    atomic_write_exclusive_file,
+    default_registry_anchors_dir,
     require_registry_hmac_key,
     resolve_registry_hmac_key,
     serialize_gate_summary,
@@ -45,6 +47,19 @@ def _compute_wal_entry_hmac(entry: Mapping[str, Any], *, hmac_key: bytes) -> str
     core = {k: v for k, v in entry.items() if k != "wal_hmac"}
     raw = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     return hmac.new(hmac_key, b"release_chain_wal|" + raw, hashlib.sha256).hexdigest()
+
+
+def _compute_wal_head_anchor_hmac(payload: Mapping[str, Any], *, hmac_key: bytes) -> str:
+    """Compute external-keyed HMAC-SHA256 over the monotonic external WAL head anchor (#13)."""
+    core = {k: v for k, v in payload.items() if k != "anchor_hmac"}
+    raw = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return hmac.new(hmac_key, b"release_chain_head_anchor|" + raw, hashlib.sha256).hexdigest()
+
+
+def release_chain_external_anchor_path(record_path: Path | str) -> Path:
+    """Return the external HMAC WAL head anchor path STRICTLY outside the repository workspace (#13)."""
+    key = hashlib.sha256(str(Path(record_path).resolve()).encode("utf-8")).hexdigest()[:24]
+    return default_registry_anchors_dir() / f"chain_head_{key}.json"
 
 
 def compute_risk_limits_hash(risk_limits_path: Path | str = "config/risk_limits.yaml") -> str:
@@ -149,6 +164,8 @@ class ReleaseChain:
       - Mandatory disk hash recomputation by default (NO caller-trust bypass)
       - Authentic judge-sealed GateEvaluationOutcome verification on publish()
       - Chained external-keyed HMAC-SHA256 authentication on EVERY `commits.jsonl` WAL line (#13)
+      - External-keyed HMAC monotonic WAL head anchor stored STRICTLY OUTSIDE the workspace (#13),
+        blocking `commits.jsonl` deletion, truncation, rollback, or genesis replacement!
       - Default torn-tail crash recovery (`recover_torn_tail=True`)
       - Atomic rollback with mandatory `restore_hook` AND durable rollback intent journal
         so a crash AFTER `restore_hook` but BEFORE WAL append is detected as a reverse fork
@@ -194,6 +211,8 @@ class ReleaseChain:
         self._recover_torn_tail = bool(recover_torn_tail)
         self._hmac_key: bytes | str | None = hmac_key
         self._last_wal_hmac: str = "GENESIS"
+        self._genesis_wal_hmac: str = ""
+        self._wal_line_count: int = 0
         self._releases: dict[str, TradingReleaseSnapshot] = {}
         self._order: list[str] = []
         self._head: str | None = None
@@ -268,12 +287,75 @@ class ReleaseChain:
                 f"Forged or stale memory_hash: got {memory_hash!r}, recomputed {disk['memory_hash']!r}"
             )
 
-    def _append_wal(self, entry: Mapping[str, Any]) -> None:
-        """Write one immutable chained-HMAC JSON line with strict flush() + os.fsync() before moving head (#13)."""
+    def _read_external_head_anchor(self, auth_key: bytes | None) -> dict[str, Any] | None:
+        ap = release_chain_external_anchor_path(self._record_path)
+        if not ap.exists():
+            return None
+        if auth_key is None:
+            raise ReleaseChainError(
+                f"Cannot verify external WAL head anchor {ap}: external HMAC key missing (fail-closed, #13)"
+            )
+        try:
+            anchor = json.loads(ap.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ReleaseChainError(f"Corrupt external WAL head anchor at {ap}: {exc}") from None
+        if not isinstance(anchor, dict):
+            raise ReleaseChainError(f"Corrupt external WAL head anchor at {ap}")
+        stored_hmac = str(anchor.get("anchor_hmac", "")).strip()
+        expected_hmac = _compute_wal_head_anchor_hmac(anchor, hmac_key=auth_key)
+        if len(stored_hmac) != 64 or not hmac.compare_digest(stored_hmac, expected_hmac):
+            raise ReleaseChainError(f"External WAL head anchor HMAC mismatch at {ap} (fail-closed, #13)")
+        return anchor
+
+    def _write_external_head_anchor(
+        self,
+        *,
+        line_count: int,
+        head_id: str | None,
+        last_wal_hmac: str,
+        genesis_wal_hmac: str,
+        hmac_key: bytes,
+    ) -> None:
+        ap = release_chain_external_anchor_path(self._record_path)
+        payload: dict[str, Any] = {
+            "record_path": str(self._record_path.resolve()),
+            "line_count": int(line_count),
+            "head_id": head_id,
+            "last_wal_hmac": str(last_wal_hmac),
+            "genesis_wal_hmac": str(genesis_wal_hmac),
+        }
+        payload["anchor_hmac"] = _compute_wal_head_anchor_hmac(payload, hmac_key=hmac_key)
+        raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        atomic_write_exclusive_file(ap, raw, mode=0o600)
+
+    def _append_wal(self, entry: Mapping[str, Any], *, next_head_id: str | None = None) -> None:
+        """
+        Write one immutable chained-HMAC JSON line with strict flush() + os.fsync() AND update
+        the external-keyed HMAC WAL head anchor outside the workspace (#13).
+        Verifies the external anchor BEFORE appending so a truncated/wiped WAL can never be re-anchored.
+        """
         try:
             key = require_registry_hmac_key(hmac_key=self._hmac_key)
         except ValueError as exc:
             raise ReleaseChainError(f"Cannot append WAL record without external HMAC key: {exc}") from None
+
+        ext_anchor = self._read_external_head_anchor(key)
+        if ext_anchor is not None:
+            anc_lines = int(ext_anchor.get("line_count", 0))
+            anc_tail = str(ext_anchor.get("last_wal_hmac", ""))
+            anc_gen = str(ext_anchor.get("genesis_wal_hmac", ""))
+            if self._wal_line_count < anc_lines or (
+                self._wal_line_count == anc_lines
+                and (
+                    not hmac.compare_digest(self._last_wal_hmac, anc_tail)
+                    or (anc_gen and not hmac.compare_digest(self._genesis_wal_hmac, anc_gen))
+                )
+            ):
+                raise ReleaseChainError(
+                    f"WAL tamper/truncation detected before append: in-memory lines={self._wal_line_count} "
+                    f"vs external anchor lines={anc_lines} (fail-closed, #13)"
+                )
+
         sealed = dict(entry)
         sealed["wal_prev_hmac"] = self._last_wal_hmac
         wal_hmac = _compute_wal_entry_hmac(sealed, hmac_key=key)
@@ -284,6 +366,21 @@ class ReleaseChain:
             f.flush()
             os.fsync(f.fileno())
         self._last_wal_hmac = wal_hmac
+        self._wal_line_count += 1
+        if self._wal_line_count == 1:
+            self._genesis_wal_hmac = wal_hmac
+        effective_head = next_head_id if next_head_id is not None else self._head
+        if entry.get("action") == "publish":
+            effective_head = str(entry.get("release_id", effective_head or ""))
+        elif entry.get("action") == "rollback":
+            effective_head = str(entry.get("target_release_id", effective_head or ""))
+        self._write_external_head_anchor(
+            line_count=self._wal_line_count,
+            head_id=effective_head,
+            last_wal_hmac=self._last_wal_hmac,
+            genesis_wal_hmac=self._genesis_wal_hmac,
+            hmac_key=key,
+        )
 
     def _write_rollback_intent(self, target: TradingReleaseSnapshot, reason: str) -> None:
         payload = {
@@ -297,12 +394,8 @@ class ReleaseChain:
             "reason": reason,
             "started_at_utc": datetime.now(timezone.utc).isoformat(),
         }
-        tmp = self._intent_path.with_name(f".{self._intent_path.name}.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._intent_path)
+        raw = (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        atomic_write_exclusive_file(self._intent_path, raw)
 
     def _clear_rollback_intent(self) -> None:
         if self._intent_path.exists():
@@ -313,6 +406,8 @@ class ReleaseChain:
         Strict crash/restart WAL recovery replaying commits.jsonl:
           - Verifies external-keyed chained HMAC (`wal_prev_hmac` + `wal_hmac`) on EVERY record (#13).
           - Verifies persisted `gate_summary` HMAC on every non-genesis `publish` record (#13).
+          - Verifies against external HMAC monotonic WAL head anchor outside workspace (#13(1)),
+            blocking `commits.jsonl` deletion, truncation, rollback, or genesis replacement!
           - Rejects duplicate release_id, missing risk_limits_hash, or broken parent_id linkage.
           - Mid-file corrupt JSON always raises ReleaseChainError.
           - When recover_torn_tail=True (default), an incomplete trailing line (JSONDecodeError mid-append)
@@ -320,15 +415,19 @@ class ReleaseChain:
           - Detects lingering `rollback_in_progress` intent file (reverse fork where restore_hook ran
             before crash prior to WAL append) and refuses normal startup until repaired.
         """
+        try:
+            auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
+        except ValueError as exc:
+            raise ReleaseChainError(f"Invalid external HMAC key for WAL verification: {exc}") from None
+
+        ext_anchor = self._read_external_head_anchor(auth_key)
+        wal_hmac_by_line: dict[int, str] = {}
+        valid_lines: list[str] = []
+
         if self._record_path.exists():
             raw_text = self._record_path.read_text(encoding="utf-8")
             raw_lines = raw_text.splitlines()
-            valid_lines: list[str] = []
             torn_tail_detected = False
-            try:
-                auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
-            except ValueError as exc:
-                raise ReleaseChainError(f"Invalid external HMAC key for WAL verification: {exc}") from None
 
             expected_prev_hmac = "GENESIS"
             for idx, raw in enumerate(raw_lines):
@@ -427,17 +526,54 @@ class ReleaseChain:
                 else:
                     raise ReleaseChainError(f"Unknown WAL action {action!r} at line {line_no}")
                 valid_lines.append(stripped)
+                wal_hmac_by_line[len(valid_lines)] = expected_prev_hmac
 
             self._last_wal_hmac = expected_prev_hmac
+            self._wal_line_count = len(valid_lines)
+            self._genesis_wal_hmac = wal_hmac_by_line.get(1, "")
 
             if torn_tail_detected:
-                tmp = self._record_path.with_name(f".{self._record_path.name}.repair.tmp")
-                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-                    if valid_lines:
-                        fh.write("\n".join(valid_lines) + "\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(tmp, self._record_path)
+                repaired = ("\n".join(valid_lines) + "\n") if valid_lines else ""
+                atomic_write_exclusive_file(self._record_path, repaired.encode("utf-8"))
+
+        # #13(1): Verify recovered WAL against external monotonic HMAC head anchor outside workspace!
+        if ext_anchor is not None:
+            anc_lines = int(ext_anchor.get("line_count", 0))
+            anc_tail = str(ext_anchor.get("last_wal_hmac", "")).strip()
+            anc_gen = str(ext_anchor.get("genesis_wal_hmac", "")).strip()
+            anc_head = ext_anchor.get("head_id")
+            if anc_lines > 0 and self._wal_line_count < anc_lines:
+                raise ReleaseChainError(
+                    f"WAL truncation/deletion detected against external HMAC head anchor: "
+                    f"persisted lines={self._wal_line_count} < anchored={anc_lines} (fail-closed, #13)"
+                )
+            if anc_lines > 0 and anc_gen and not hmac.compare_digest(self._genesis_wal_hmac, anc_gen):
+                raise ReleaseChainError(
+                    "WAL genesis replacement detected against external HMAC head anchor (fail-closed, #13)"
+                )
+            if anc_lines > 0:
+                if self._wal_line_count == anc_lines:
+                    if not hmac.compare_digest(self._last_wal_hmac, anc_tail) or self._head != anc_head:
+                        raise ReleaseChainError(
+                            f"WAL tail diverged from external HMAC head anchor "
+                            f"(head={self._head!r} vs anchored={anc_head!r}; fail-closed, #13)"
+                        )
+                else:
+                    # Crash between WAL fsync and external anchor update: anchored line MUST be exact prefix
+                    prefix_hmac = wal_hmac_by_line.get(anc_lines, "")
+                    if not prefix_hmac or not hmac.compare_digest(prefix_hmac, anc_tail):
+                        raise ReleaseChainError(
+                            "WAL history fork detected against external HMAC head anchor (fail-closed, #13)"
+                        )
+        elif self._wal_line_count > 0 and auth_key is not None:
+            # First recovery of a valid pre-existing HMAC-signed WAL without anchor: materialize external anchor
+            self._write_external_head_anchor(
+                line_count=self._wal_line_count,
+                head_id=self._head,
+                last_wal_hmac=self._last_wal_hmac,
+                genesis_wal_hmac=self._genesis_wal_hmac,
+                hmac_key=auth_key,
+            )
 
         if self._intent_path.exists() and not allow_pending_fork:
             try:
