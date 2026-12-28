@@ -149,7 +149,7 @@ def _build_varying_multi_bucket_events(
                     {"price": stop_px, "qty": 500.0, "is_buyer_maker": True},
                 )
             )
-        elif b_idx % 2 == 0:
+        elif b_idx % 3 != 0:
             rebound_px = round(best_bid * 1.06, 4)
             events.append(
                 ReplayEvent(
@@ -160,7 +160,7 @@ def _build_varying_multi_bucket_events(
                 )
             )
         else:
-            moderate_px = round(best_bid * 1.008, 4)
+            moderate_px = round(best_bid * 0.996, 4)
             events.append(
                 ReplayEvent(
                     t + timedelta(minutes=5),
@@ -316,7 +316,7 @@ def test_batch1_e2e_13_registry_consumers_reject_stripped_row_integrity_sha256(t
             "symbol": "WIFUSDT",
             "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
             "bucket_window_id": b,
-            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.40,
+            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.80,
             "strategy_version": "v2.0.0",
             "harness_hash": "h1",
             "memory_hash": "m1",
@@ -424,7 +424,7 @@ def test_batch1_e2e_14_and_38_zero_trade_mode_split_db_recompute_and_rollout_mod
             "symbol": "WIFUSDT",
             "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
             "bucket_window_id": b,
-            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.40,
+            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.80,
             "strategy_version": "v2.0.0",
             "harness_hash": "h1",
             "memory_hash": "m1",

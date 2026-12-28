@@ -342,7 +342,7 @@ def test_batch1b_13_unkeyed_sha256_forgery_rejected_by_registry_kelly_and_job_03
     valid_path = tmp_path / "valid_registry.json"
     reg = Registry(valid_path, clock_fn=lambda: datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
     reg.add("EXP-VALID-01", "c", "m", "p", "g", "w", "2027-01-15", paired_tasks=buckets)
-    cand = _make_rollout_dicts(buckets, [1.10 if i % 2 == 0 else 1.30 for i in range(40)], prefix="VC", sv="v2.0.0")
+    cand = _make_rollout_dicts(buckets, [0.80 if i % 2 == 0 else 1.60 for i in range(40)], prefix="VC", sv="v2.0.0")
     inc = _make_rollout_dicts(buckets, [-0.50 for _ in range(40)], prefix="VI", sv="v1.0.0")
     outcome = judge_paired_rollouts(cand_rollouts=cand, inc_rollouts=inc, locked_bucket_ids=buckets, kind="improve")
     assert outcome.selected is True
@@ -732,7 +732,7 @@ def test_batch1b_38_db_tamper_equity_return_pct_multicolumn_and_stripped_hmac_bl
     buckets = _make_buckets(40)
     reg = Registry(reg_path, clock_fn=lambda: datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
     reg.add("EXP-AUTH", "c", "m", "p", "g", "w", "2027-01-15", paired_tasks=buckets)
-    cand = _make_rollout_dicts(buckets, [1.10 if i % 2 == 0 else 1.30 for i in range(40)], prefix="KC", sv="v2.0.0")
+    cand = _make_rollout_dicts(buckets, [1.10 if i % 2 == 0 else 1.80 for i in range(40)], prefix="KC", sv="v2.0.0")
     inc = _make_rollout_dicts(buckets, [-0.50 for _ in range(40)], prefix="KI", sv="v1.0.0")
     out = judge_paired_rollouts(cand_rollouts=cand, inc_rollouts=inc, locked_bucket_ids=buckets, kind="improve")
     assert out.selected is True

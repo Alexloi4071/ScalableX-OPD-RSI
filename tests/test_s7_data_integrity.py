@@ -142,7 +142,7 @@ def test_s7_1_funding_mark_missing_rate_freshness_override_source_and_default_di
             fallback_rate=0.0001,
         )
 
-    # With explicit source, succeeds and records rate_source in event
+    # With explicit allowlisted source, succeeds and records rate_source in event
     cf_fb, evs_fb = tracker.compute_position_funding(
         symbol="SOLUSDT",
         notional_usdt=20.0,
@@ -150,10 +150,10 @@ def test_s7_1_funding_mark_missing_rate_freshness_override_source_and_default_di
         entry_ts_ms=_utc_ms(2026, 12, 1, 7, 50),
         exit_ts_ms=_utc_ms(2026, 12, 1, 8, 10),
         fallback_rate=0.0001,
-        fallback_rate_source="unit_test_explicit_rate",
+        fallback_rate_source="binance_funding_rate_api",
     )
     assert cf_fb == pytest.approx(-0.002)
-    assert evs_fb[0]["rate_source"] == "unit_test_explicit_rate"
+    assert evs_fb[0]["rate_source"] == "binance_funding_rate_api"
 
 
 # ---------------------------------------------------------------------------

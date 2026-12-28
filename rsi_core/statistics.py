@@ -374,7 +374,10 @@ def compute_deflated_sharpe_ratio(
         z2 = _norm_ppf(1.0 - (1.0 / (n_trials * math.e)))
         expected_max_sr = float(sr_benchmark) + scale * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2)
 
-    var_num = 1.0 - float(skewness) * float(observed_sr) + ((float(kurtosis) - 1.0) / 4.0) * (float(observed_sr) ** 2)
+    # #12: Floor kurtosis at Gaussian baseline (3.0) for SR variance so synthetic 2-point alternating
+    # series (kurtosis=1.0) can NEVER zero out the ((kurt - 1)/4)*sr^2 variance term to inflate z_score!
+    effective_kurtosis = max(3.0, float(kurtosis))
+    var_num = 1.0 - float(skewness) * float(observed_sr) + ((effective_kurtosis - 1.0) / 4.0) * (float(observed_sr) ** 2)
     require(var_num > 0.0, f"Invalid return moments yielding non-positive SR variance numerator: {var_num}")
     sr_std = math.sqrt(var_num / (n_obs - 1))
     z_score = (float(observed_sr) - expected_max_sr) / sr_std

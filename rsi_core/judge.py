@@ -50,15 +50,54 @@ DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
 HARD_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
 # 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
 PROVISIONAL_MIN_DSR = 0.95
-# #12: Degenerate near-constant / epsilon-jitter bucket series guardrails
+# #12: Degenerate near-constant / synthetic-variance bucket series guardrails
 MIN_DSR_SERIES_STD_USDT = 1e-4
-MIN_DSR_COEFFICIENT_OF_VARIATION = 0.01
+MIN_DSR_COEFFICIENT_OF_VARIATION = 0.20  # >=20% CV -> caps per-6h-bucket |SR| <= 5.0 (blocks CV=1.01% SR~96.5 bypass)
+MAX_DSR_OBSERVED_BUCKET_SR = 5.0  # per-6h-bucket SR=5.0 already equals ~191 annualized SR; anything above is synthetic
 # S7-3: Canonical bucket attribution rule aligned with trading/harness/rollout_logger.py (exit_ts_utc UTC 6h window).
 BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"
 
-# #13: External keyed HMAC configuration (outside Git-tracked rsi_core/)
+# #13: External keyed HMAC configuration (STRICTLY OUTSIDE repository workspace!)
 REGISTRY_HMAC_KEY_ENV = "RSI_REGISTRY_HMAC_KEY"
-DEFAULT_REGISTRY_HMAC_KEY_PATH = "storage/.registry_hmac.key"
+REGISTRY_HMAC_KEY_PATH_ENV = "RSI_REGISTRY_HMAC_KEY_PATH"
+REGISTRY_ANCHORS_DIR_ENV = "RSI_REGISTRY_ANCHORS_DIR"
+_REPO_ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_DEFAULT_REGISTRY_SENTINEL: Any = object()
+DEFAULT_REGISTRY_PATH = "rsi_core/registry.json"
+
+
+def _external_config_root() -> "Path":
+    from pathlib import Path
+
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        return base / "nautilus-binance-rsi"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "nautilus-binance-rsi"
+
+
+def default_registry_hmac_key_path() -> "Path":
+    """Return the default external HMAC keyfile path STRICTLY outside the repository workspace (#13)."""
+    return _external_config_root() / "registry_hmac.key"
+
+
+def default_registry_anchors_dir() -> "Path":
+    """Return the default external monotonic anchor directory outside the repository workspace (#12/#38)."""
+    from pathlib import Path
+
+    env_dir = os.environ.get(REGISTRY_ANCHORS_DIR_ENV, "").strip()
+    if env_dir:
+        p = Path(env_dir)
+        if _is_path_inside_workspace(p):
+            raise ValueError(
+                f"External anchor directory {p} must NOT reside inside repository workspace (#13/#38)"
+            )
+        return p
+    return _external_config_root() / "anchors"
+
+
+DEFAULT_REGISTRY_HMAC_KEY_PATH = str(default_registry_hmac_key_path())
 
 REQUIRED_GATE_NAMES: tuple[str, ...] = (
     "selector_passed",
@@ -77,6 +116,125 @@ REQUIRED_GATE_NAMES: tuple[str, ...] = (
 _JUDGE_SEAL_KEY: bytes = os.urandom(32)
 
 
+def _is_path_inside_workspace(target: "Path") -> bool:
+    """Return True if either the lexical or resolved path lies inside the repository workspace root."""
+    repo_root_abs = os.path.abspath(_REPO_ROOT)
+    repo_root_real = os.path.realpath(_REPO_ROOT)
+    for candidate in (os.path.abspath(str(target)), os.path.realpath(str(target))):
+        try:
+            if os.path.commonpath([candidate, repo_root_abs]) == repo_root_abs:
+                return True
+        except ValueError:
+            pass
+        try:
+            if os.path.commonpath([candidate, repo_root_real]) == repo_root_real:
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _assert_no_symlink_components(target: "Path") -> None:
+    """Reject if `target` itself or any existing ancestor component is a symlink."""
+    import stat as _stat
+    from pathlib import Path
+
+    abs_p = Path(os.path.abspath(str(target)))
+    cur = Path(abs_p.anchor) if abs_p.anchor else Path(".")
+    for part in abs_p.parts[1:] if abs_p.anchor else abs_p.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            continue
+        if _stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"Refusing symlink component in external HMAC key path: {cur} (#13)")
+
+
+def _validate_and_read_external_keyfile(kp: "Path") -> bytes:
+    """
+    Validate an external HMAC keyfile strictly BEFORE reading (#13):
+      1. MUST reside strictly outside the repository workspace (blocks planted workspace keyfiles).
+      2. Neither the keyfile nor any ancestor directory may be a symlink.
+      3. MUST be a regular file (never FIFO/device/dir).
+      4. On POSIX, MUST be owned by current user with zero group/other permissions (`mode & 0o077 == 0`, e.g. 0600).
+      5. Key material MUST be >= 16 non-whitespace bytes.
+    """
+    import stat as _stat
+
+    if _is_path_inside_workspace(kp):
+        raise ValueError(
+            f"Refusing HMAC keyfile inside repository workspace: {kp} (#13; key must live outside workspace)"
+        )
+    _assert_no_symlink_components(kp)
+    try:
+        st = os.lstat(kp)
+    except OSError as exc:
+        raise ValueError(f"Failed to stat external HMAC keyfile {kp}: {exc}") from None
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        raise ValueError(f"External HMAC keyfile {kp} must be a regular non-symlink file (#13)")
+    if os.name == "posix":
+        mode = _stat.S_IMODE(st.st_mode)
+        if (mode & 0o077) != 0:
+            raise ValueError(
+                f"Insecure permissions {oct(mode)} on external HMAC keyfile {kp}: "
+                "must have zero group/other access (e.g. 0o600; #13)"
+            )
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise ValueError(
+                f"External HMAC keyfile {kp} owned by uid={st.st_uid} != current uid={os.getuid()} (#13)"
+            )
+    raw = kp.read_bytes().strip()
+    if len(raw) < 16:
+        raise ValueError(f"External HMAC keyfile {kp} is too short (<16 bytes; #13)")
+    return hashlib.sha256(raw).digest()
+
+
+def provision_registry_hmac_key(
+    key_path: str | os.PathLike[str] | None = None,
+    *,
+    overwrite: bool = False,
+) -> "Path":
+    """
+    Explicit operator provisioning utility to generate a mode-0600 external HMAC keyfile
+    STRICTLY outside the repository workspace (#13). Never invoked silently by read/write APIs.
+    """
+    from pathlib import Path
+
+    kp = Path(key_path) if key_path is not None else default_registry_hmac_key_path()
+    if _is_path_inside_workspace(kp):
+        raise ValueError(
+            f"Refusing to provision HMAC keyfile inside repository workspace: {kp} (#13)"
+        )
+    _assert_no_symlink_components(kp)
+    if kp.exists() and not overwrite:
+        raise FileExistsError(f"External HMAC keyfile already exists at {kp} (pass overwrite=True to rotate)")
+    kp.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(kp.parent, 0o700)
+        except OSError:
+            pass
+    generated_hex = os.urandom(32).hex().encode("ascii")
+    tmp = kp.with_name(f".{kp.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(generated_hex + b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name == "posix":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, kp)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return kp
+
+
 def resolve_registry_hmac_key(
     *,
     hmac_key: bytes | str | None = None,
@@ -85,14 +243,24 @@ def resolve_registry_hmac_key(
 ) -> bytes | None:
     """
     Resolve the external HMAC-SHA256 signing key protecting persisted `registry.json` rows,
-    `gate_summary` proofs, and `rollouts` rows (#13 / #38).
-    Priority:
-      1. Explicit `hmac_key` argument.
-      2. Environment variable `RSI_REGISTRY_HMAC_KEY` (stripped from Codex subprocesses by allowlist).
-      3. Mode-0600 keyfile outside Git-tracked `rsi_core/` (`storage/.registry_hmac.key`).
-      4. When `create_if_missing=False` (verification path), returns `None` if no key exists (fail-closed).
+    `gate_summary` proofs, `commits.jsonl` WAL records, and SQLite `rollouts` rows (#13 / #38).
+
+    Security guarantees (#13):
+      1. NEVER silently auto-generates a keyfile (`create_if_missing=True` is unconditionally forbidden).
+      2. NEVER loads a keyfile located inside the repository workspace (blocks planted `storage/.registry_hmac.key`).
+      3. Rejects symlinks, symlink parents, non-regular files, and loose permissions (`mode & 0o077 != 0`).
+      4. Priority: explicit `hmac_key` -> env `RSI_REGISTRY_HMAC_KEY` -> explicit `key_path` /
+         env `RSI_REGISTRY_HMAC_KEY_PATH` -> external default `~/.config/nautilus-binance-rsi/registry_hmac.key`.
+      5. Returns `None` when no key is provisioned (verification fails closed; write paths MUST call
+         `require_registry_hmac_key()`).
     """
     from pathlib import Path
+
+    if create_if_missing:
+        raise ValueError(
+            "Silent HMAC key auto-generation (create_if_missing=True) is unconditionally forbidden (#13); "
+            "provision explicitly via RSI_REGISTRY_HMAC_KEY or provision_registry_hmac_key()."
+        )
 
     if hmac_key is not None:
         if isinstance(hmac_key, bytes):
@@ -108,37 +276,35 @@ def resolve_registry_hmac_key(
     if env_val:
         return hashlib.sha256(env_val.encode("utf-8")).digest()
 
-    kp = Path(key_path) if key_path is not None else Path(DEFAULT_REGISTRY_HMAC_KEY_PATH)
-    if kp.exists() and kp.is_file():
-        raw = kp.read_bytes().strip()
-        if len(raw) >= 16:
-            return hashlib.sha256(raw).digest()
-        return None
+    env_path = os.environ.get(REGISTRY_HMAC_KEY_PATH_ENV, "").strip()
+    explicit_path = key_path if key_path is not None else (env_path if env_path else None)
+    if explicit_path is not None:
+        kp = Path(explicit_path)
+        if not kp.exists() and not kp.is_symlink():
+            if _is_path_inside_workspace(kp):
+                raise ValueError(f"Refusing HMAC keyfile inside repository workspace: {kp} (#13)")
+            return None
+        return _validate_and_read_external_keyfile(kp)
 
-    if not create_if_missing:
-        return None
+    default_kp = default_registry_hmac_key_path()
+    if default_kp.exists() or default_kp.is_symlink():
+        return _validate_and_read_external_keyfile(default_kp)
+    return None
 
-    kp.parent.mkdir(parents=True, exist_ok=True)
-    generated_hex = os.urandom(32).hex().encode("ascii")
-    tmp = kp.with_name(f".{kp.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(generated_hex + b"\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, kp)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return hashlib.sha256(generated_hex).digest()
+
+def require_registry_hmac_key(
+    *,
+    hmac_key: bytes | str | None = None,
+    key_path: str | os.PathLike[str] | None = None,
+) -> bytes:
+    """Resolve external HMAC key or raise fail-closed ValueError (NO silent key auto-generation, #13)."""
+    key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=False)
+    if key is None:
+        raise ValueError(
+            f"External HMAC key not provisioned (#13): set {REGISTRY_HMAC_KEY_ENV} or run "
+            "provision_registry_hmac_key() outside the repository workspace."
+        )
+    return key
 
 
 def compute_gate_decision_hmac(decision_digest: str, *, hmac_key: bytes) -> str:
@@ -298,8 +464,7 @@ def serialize_gate_summary(
     """
     if not verify_gate_outcome_seal(outcome):
         raise ValueError("Cannot serialize forged or unsealed GateEvaluationOutcome")
-    key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=True)
-    assert key is not None
+    key = require_registry_hmac_key(hmac_key=hmac_key, key_path=key_path)
     decision_hmac = compute_gate_decision_hmac(str(outcome.decision_digest), hmac_key=key)
     return {
         "selected": bool(outcome.selected),
@@ -401,7 +566,10 @@ def verify_persisted_gate_summary(
     stored_hmac = str(summary.get("decision_hmac", "")).strip()
     if len(stored_hmac) != 64:
         return False
-    key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=False)
+    try:
+        key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=False)
+    except ValueError:
+        return False
     if key is None:
         return False
     expected_hmac = compute_gate_decision_hmac(digest, hmac_key=key)
@@ -561,6 +729,18 @@ def _compute_bucket_dsr_gate(
             "reason": "degenerate_near_constant_bucket_series",
         }
     obs_sr = mean_x / std
+    if abs(obs_sr) > MAX_DSR_OBSERVED_BUCKET_SR:
+        return False, {
+            "select": False,
+            "n_obs": n_obs,
+            "n_trials": n_trials,
+            "observed_sr": round(obs_sr, 6),
+            "dsr": 0.0,
+            "min_dsr": min_dsr,
+            "std": std,
+            "cv": cv,
+            "reason": f"degenerate_unrealistic_bucket_sr (|sr|={abs(obs_sr):.4f} > {MAX_DSR_OBSERVED_BUCKET_SR})",
+        }
     m3 = sum((d / std) ** 3 for d in diffs) / n_obs
     m4 = max(1.0, sum((d / std) ** 4 for d in diffs) / n_obs)
     res = compute_deflated_sharpe_ratio(
@@ -599,7 +779,7 @@ def judge_paired_rollouts(
     tolerance_usdt: float = 1e-9,
     n_trials: int | None = None,
     min_dsr: float = PROVISIONAL_MIN_DSR,
-    registry_path: str | os.PathLike[str] | None = None,
+    registry_path: str | os.PathLike[str] | None = _DEFAULT_REGISTRY_SENTINEL,
 ) -> GateEvaluationOutcome:
     """
     Unified paired evaluation gate enforcing ALL locked criteria (S3-1, S3-2 Option i, S3-3, #11, #12):
@@ -613,7 +793,7 @@ def judge_paired_rollouts(
         max_regression <= 0.01 (cut_risk), confidence >= 0.95, min_candidate_bucket_coverage >= 0.50,
         min_dsr >= PROVISIONAL_MIN_DSR (0.95 暫定未經數據驗證，不可弱化).
       - Mandatory Deflated Sharpe Ratio (DSR) on BOTH kind="improve" AND kind="cut_risk", with
-        fail-closed registry_path existence/trial-count verification and anti-weakening n_trials check.
+        fail-closed default binding to `rsi_core/registry.json` (never silently defaults to n_trials=1!).
       - S3-1 / S3-3: Candidate version/hashes, locked_bucket_ids_sha256, decision_digest, and runtime
         HMAC seal are cryptographically bound into the returned GateEvaluationOutcome.
     """
@@ -691,15 +871,47 @@ def judge_paired_rollouts(
     if n_trials is not None and (isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1):
         raise ValueError(f"n_trials must be a positive integer >= 1, got {n_trials!r}")
 
-    # #12: Fail-closed registry_path resolution & anti-weakening against n_trials < registry.total_trials()
-    if registry_path is not None:
+    # #12: Fail-closed registry_path resolution (default binds to rsi_core/registry.json; NEVER silently falls back to 1!)
+    from rsi_core.registry import Registry
+
+    if registry_path is _DEFAULT_REGISTRY_SENTINEL:
+        resolved_rp = Path(DEFAULT_REGISTRY_PATH)
+        if not resolved_rp.exists() or not resolved_rp.is_file():
+            raise ValueError(
+                f"Default registry_path does not exist: {resolved_rp} "
+                "(fail-closed; refusing silent fallback to n_trials=1)"
+            )
+        reg_trials = Registry(resolved_rp).total_trials()
+        if reg_trials < 1:
+            raise ValueError(
+                f"Default registry at {resolved_rp} has 0 recorded trials "
+                "(fail-closed; refusing silent fallback to n_trials=1)"
+            )
+        if n_trials is not None and int(n_trials) < reg_trials:
+            raise ValueError(
+                f"Caller n_trials={n_trials} cannot weaken authoritative registry total_trials={reg_trials}"
+            )
+        eff_trials = max(reg_trials, int(n_trials)) if n_trials is not None else reg_trials
+    elif registry_path is None:
+        if n_trials is None:
+            raise ValueError(
+                "judge_paired_rollouts(registry_path=None) without explicit n_trials is forbidden "
+                "(fail-closed; refusing silent fallback to n_trials=1, #12)"
+            )
+        default_rp = Path(DEFAULT_REGISTRY_PATH)
+        if default_rp.exists() and default_rp.is_file():
+            reg_trials = Registry(default_rp).total_trials()
+            if int(n_trials) < reg_trials:
+                raise ValueError(
+                    f"Caller n_trials={n_trials} cannot weaken authoritative default registry total_trials={reg_trials}"
+                )
+        eff_trials = int(n_trials)
+    else:
         rp = Path(registry_path)
         if not rp.exists() or not rp.is_file():
             raise ValueError(
                 f"registry_path does not exist: {rp} (fail-closed; refusing silent fallback to n_trials=1)"
             )
-        from rsi_core.registry import Registry
-
         reg_trials = Registry(rp).total_trials()
         if reg_trials < 1:
             raise ValueError(
@@ -710,8 +922,6 @@ def judge_paired_rollouts(
                 f"Caller n_trials={n_trials} cannot weaken authoritative registry total_trials={reg_trials}"
             )
         eff_trials = max(reg_trials, int(n_trials)) if n_trials is not None else reg_trials
-    else:
-        eff_trials = int(n_trials) if n_trials is not None else 1
 
     check_replay_latency(replay_latency_ms, real_latency_ms)
 

@@ -108,11 +108,18 @@ def _default_readonly_http_get(
         return type("_Resp", (), {"status_code": int(exc.code), "body": body})()
 
 
-ALLOWED_BINANCE_FUTURES_REST_URLS = frozenset(
+ALLOWED_LIVE_BINANCE_FUTURES_REST_URLS = frozenset(
     {
         "https://fapi.binance.com",
+    }
+)
+ALLOWED_TESTNET_BINANCE_FUTURES_REST_URLS = frozenset(
+    {
         "https://testnet.binancefuture.com",
     }
+)
+ALLOWED_BINANCE_FUTURES_REST_URLS = (
+    ALLOWED_LIVE_BINANCE_FUTURES_REST_URLS | ALLOWED_TESTNET_BINANCE_FUTURES_REST_URLS
 )
 
 
@@ -169,7 +176,7 @@ class BinanceFuturesModeVerifier:
     def uses_authoritative_transport(self) -> bool:
         return (
             object.__getattribute__(self, "_transport") is _default_readonly_http_get
-            and object.__getattribute__(self, "base_url") in ALLOWED_BINANCE_FUTURES_REST_URLS
+            and object.__getattribute__(self, "base_url") in ALLOWED_LIVE_BINANCE_FUTURES_REST_URLS
         )
 
     def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
@@ -229,7 +236,7 @@ def _validate_live_exchange_verifier(exchange_verifier: Any) -> None:
     Fail-closed live verifier authenticity gate (#18):
       - Exact class `BinanceFuturesModeVerifier` (no subclasses, duck stubs, None, or SandboxModeVerifier).
       - Exact authoritative `_default_readonly_http_get` transport (no fake `transport=` or `_transport` mutation).
-      - Official Binance Futures HTTPS `base_url` allowlist.
+      - Official Binance Futures MAINNET HTTPS `base_url` ONLY (`https://fapi.binance.com`; testnet URL forbidden!).
       - No instance-level shadowing of `verify_symbol_mode`.
     """
     if type(exchange_verifier) is not BinanceFuturesModeVerifier:
@@ -248,9 +255,10 @@ def _validate_live_exchange_verifier(exchange_verifier: Any) -> None:
             "Live/production OrderGuard requires BinanceFuturesModeVerifier using the authoritative "
             "read-only HTTP transport (custom/fake transport is forbidden in live mode)."
         )
-    if inst_dict.get("base_url") not in ALLOWED_BINANCE_FUTURES_REST_URLS:
+    if inst_dict.get("base_url") not in ALLOWED_LIVE_BINANCE_FUTURES_REST_URLS:
         raise ValueError(
-            f"Live/production OrderGuard rejected disallowed verifier base_url={inst_dict.get('base_url')!r}"
+            f"Live/production OrderGuard rejected non-mainnet verifier base_url={inst_dict.get('base_url')!r} "
+            f"(allowed mainnet only: {sorted(ALLOWED_LIVE_BINANCE_FUTURES_REST_URLS)}; #18)"
         )
 
 

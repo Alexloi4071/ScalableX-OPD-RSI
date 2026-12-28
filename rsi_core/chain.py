@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import os
 from dataclasses import asdict, dataclass, field
@@ -27,12 +28,23 @@ from typing import Any, Callable, Mapping
 from rsi_core.judge import (
     REQUIRED_GATE_NAMES,
     GateEvaluationOutcome,
+    require_registry_hmac_key,
+    resolve_registry_hmac_key,
+    serialize_gate_summary,
     verify_gate_outcome_seal,
+    verify_persisted_gate_summary,
 )
 
 
 class ReleaseChainError(RuntimeError):
     """Raised on illegal chain state, gate/hash forgery, parent_id mismatch, reverse fork, or corrupt WAL record."""
+
+
+def _compute_wal_entry_hmac(entry: Mapping[str, Any], *, hmac_key: bytes) -> str:
+    """Compute external-keyed chained HMAC-SHA256 over a canonical WAL record (#13)."""
+    core = {k: v for k, v in entry.items() if k != "wal_hmac"}
+    raw = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return hmac.new(hmac_key, b"release_chain_wal|" + raw, hashlib.sha256).hexdigest()
 
 
 def compute_risk_limits_hash(risk_limits_path: Path | str = "config/risk_limits.yaml") -> str:
@@ -67,15 +79,17 @@ def _validate_passing_gate_summary(
     harness_hash: str,
     risk_limits_hash: str,
     memory_hash: str,
+    hmac_key: bytes | str | None = None,
 ) -> dict[str, Any]:
     """
-    S3-3: Strictly verify `gate_summary` authenticity (NOT shape-only!):
+    S3-3 / #13: Strictly verify `gate_summary` authenticity (NOT shape-only!):
       1. MUST be a genuine `GateEvaluationOutcome` issued by `judge_paired_rollouts()` whose
          cryptographic `decision_digest` AND runtime HMAC `_judge_seal` verify cleanly.
       2. `selected` MUST be True, `candidate_trade_count > 0`, `candidate_covered_buckets >= 1`.
       3. ALL mandatory `REQUIRED_GATE_NAMES` MUST be present and True.
       4. Candidate version & artifact hashes bound in the outcome MUST match `publish()` arguments
          whenever present (prevents replaying another candidate's passing gate).
+      5. Serializes with external-keyed `decision_hmac` for WAL recovery verification (#13).
     """
     if gate_summary is None:
         raise ReleaseChainError("publish() requires a verified passing gate_summary (GateEvaluationOutcome cannot be None)")
@@ -123,18 +137,10 @@ def _validate_passing_gate_summary(
             f"Refusing publish(): gate outcome memory_hash={gate_summary.candidate_memory_hash!r} != {memory_hash!r}"
         )
 
-    return {
-        "selected": True,
-        "kind": gate_summary.kind,
-        "candidate_id": gate_summary.candidate_id,
-        "candidate_strategy_version": gate_summary.candidate_strategy_version,
-        "candidate_trade_count": gate_summary.candidate_trade_count,
-        "candidate_covered_buckets": gate_summary.candidate_covered_buckets,
-        "bucket_count": gate_summary.bucket_count,
-        "locked_bucket_ids_sha256": gate_summary.locked_bucket_ids_sha256,
-        "decision_digest": gate_summary.decision_digest,
-        "gates": gates,
-    }
+    try:
+        return serialize_gate_summary(gate_summary, hmac_key=hmac_key)
+    except ValueError as exc:
+        raise ReleaseChainError(f"Refusing publish(): failed to authenticate gate_summary ({exc})") from None
 
 
 class ReleaseChain:
@@ -142,6 +148,7 @@ class ReleaseChain:
     Append-only fsync-backed release chain with:
       - Mandatory disk hash recomputation by default (NO caller-trust bypass)
       - Authentic judge-sealed GateEvaluationOutcome verification on publish()
+      - Chained external-keyed HMAC-SHA256 authentication on EVERY `commits.jsonl` WAL line (#13)
       - Default torn-tail crash recovery (`recover_torn_tail=True`)
       - Atomic rollback with mandatory `restore_hook` AND durable rollback intent journal
         so a crash AFTER `restore_hook` but BEFORE WAL append is detected as a reverse fork
@@ -158,6 +165,7 @@ class ReleaseChain:
         risk_limits_path: Path | str = "config/risk_limits.yaml",
         memory_dir: Path | str = "rsi_core/memory",
         recover_torn_tail: bool = True,
+        hmac_key: bytes | str | None = None,
         _allow_pending_fork_for_repair: bool = False,
     ) -> None:
         if harness_dir is None or not str(harness_dir).strip():
@@ -184,6 +192,8 @@ class ReleaseChain:
         self._risk_limits_path = rl_path
         self._memory_dir = m_path
         self._recover_torn_tail = bool(recover_torn_tail)
+        self._hmac_key: bytes | str | None = hmac_key
+        self._last_wal_hmac: str = "GENESIS"
         self._releases: dict[str, TradingReleaseSnapshot] = {}
         self._order: list[str] = []
         self._head: str | None = None
@@ -259,12 +269,21 @@ class ReleaseChain:
             )
 
     def _append_wal(self, entry: Mapping[str, Any]) -> None:
-        """Write one immutable JSON line with strict flush() + os.fsync() before moving head."""
-        line = json.dumps(dict(entry), ensure_ascii=False, sort_keys=True) + "\n"
+        """Write one immutable chained-HMAC JSON line with strict flush() + os.fsync() before moving head (#13)."""
+        try:
+            key = require_registry_hmac_key(hmac_key=self._hmac_key)
+        except ValueError as exc:
+            raise ReleaseChainError(f"Cannot append WAL record without external HMAC key: {exc}") from None
+        sealed = dict(entry)
+        sealed["wal_prev_hmac"] = self._last_wal_hmac
+        wal_hmac = _compute_wal_entry_hmac(sealed, hmac_key=key)
+        sealed["wal_hmac"] = wal_hmac
+        line = json.dumps(sealed, ensure_ascii=False, sort_keys=True) + "\n"
         with open(self._record_path, "a", encoding="utf-8", newline="\n") as f:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+        self._last_wal_hmac = wal_hmac
 
     def _write_rollback_intent(self, target: TradingReleaseSnapshot, reason: str) -> None:
         payload = {
@@ -292,10 +311,12 @@ class ReleaseChain:
     def _recover_from_record(self, *, allow_pending_fork: bool = False) -> None:
         """
         Strict crash/restart WAL recovery replaying commits.jsonl:
+          - Verifies external-keyed chained HMAC (`wal_prev_hmac` + `wal_hmac`) on EVERY record (#13).
+          - Verifies persisted `gate_summary` HMAC on every non-genesis `publish` record (#13).
           - Rejects duplicate release_id, missing risk_limits_hash, or broken parent_id linkage.
           - Mid-file corrupt JSON always raises ReleaseChainError.
-          - When recover_torn_tail=True (default), an incomplete trailing line (crash mid-append) is safely
-            truncated and ignored without bricking the chain.
+          - When recover_torn_tail=True (default), an incomplete trailing line (JSONDecodeError mid-append)
+            is safely truncated without bricking the chain; valid JSON with bad/missing HMAC ALWAYS fails closed!
           - Detects lingering `rollback_in_progress` intent file (reverse fork where restore_hook ran
             before crash prior to WAL append) and refuses normal startup until repaired.
         """
@@ -304,7 +325,12 @@ class ReleaseChain:
             raw_lines = raw_text.splitlines()
             valid_lines: list[str] = []
             torn_tail_detected = False
+            try:
+                auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
+            except ValueError as exc:
+                raise ReleaseChainError(f"Invalid external HMAC key for WAL verification: {exc}") from None
 
+            expected_prev_hmac = "GENESIS"
             for idx, raw in enumerate(raw_lines):
                 line_no = idx + 1
                 is_last_line = idx == len(raw_lines) - 1
@@ -320,6 +346,32 @@ class ReleaseChain:
                     raise ReleaseChainError(
                         f"Corrupt JSON in {self._record_path} at line {line_no}: {exc}"
                     ) from exc
+
+                if not isinstance(rec, dict):
+                    raise ReleaseChainError(f"WAL line {line_no} must be a JSON object")
+
+                # #13: Mandatory external-keyed chained HMAC check on EVERY WAL record
+                if auth_key is None:
+                    raise ReleaseChainError(
+                        f"Cannot verify WAL line {line_no} in {self._record_path}: external HMAC key missing (fail-closed, #13)"
+                    )
+                stored_prev = rec.get("wal_prev_hmac")
+                stored_hmac = rec.get("wal_hmac")
+                if stored_prev != expected_prev_hmac:
+                    raise ReleaseChainError(
+                        f"WAL tamper detected at line {line_no}: wal_prev_hmac mismatch "
+                        f"(got {stored_prev!r}, expected {expected_prev_hmac!r}; #13)"
+                    )
+                if not isinstance(stored_hmac, str) or len(stored_hmac.strip()) != 64:
+                    raise ReleaseChainError(
+                        f"WAL tamper detected at line {line_no}: missing or malformed wal_hmac (#13)"
+                    )
+                recomputed_hmac = _compute_wal_entry_hmac(rec, hmac_key=auth_key)
+                if not hmac.compare_digest(stored_hmac.strip(), recomputed_hmac):
+                    raise ReleaseChainError(
+                        f"WAL tamper detected at line {line_no}: wal_hmac verification failed (forged disk write blocked, #13)"
+                    )
+                expected_prev_hmac = stored_hmac.strip()
 
                 action = rec.get("action")
                 if action == "publish":
@@ -338,6 +390,10 @@ class ReleaseChain:
                         if parent_id != self._head:
                             raise ReleaseChainError(
                                 f"WAL line {line_no} broken parent_id chain: got {parent_id!r}, expected {self._head!r}"
+                            )
+                        if not verify_persisted_gate_summary(rec.get("gate_summary"), hmac_key=auth_key):
+                            raise ReleaseChainError(
+                                f"WAL line {line_no} publish failed persisted gate_summary HMAC verification (#13)"
                             )
                     rlh = str(rec.get("risk_limits_hash", "")).strip()
                     if not rlh:
@@ -372,6 +428,8 @@ class ReleaseChain:
                     raise ReleaseChainError(f"Unknown WAL action {action!r} at line {line_no}")
                 valid_lines.append(stripped)
 
+            self._last_wal_hmac = expected_prev_hmac
+
             if torn_tail_detected:
                 tmp = self._record_path.with_name(f".{self._record_path.name}.repair.tmp")
                 with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
@@ -401,6 +459,7 @@ class ReleaseChain:
         harness_dir: Path | str = "trading/harness",
         risk_limits_path: Path | str = "config/risk_limits.yaml",
         memory_dir: Path | str = "rsi_core/memory",
+        hmac_key: bytes | str | None = None,
         now_utc: datetime | None = None,
     ) -> "ReleaseChain":
         """
@@ -419,6 +478,7 @@ class ReleaseChain:
             risk_limits_path=risk_limits_path,
             memory_dir=memory_dir,
             recover_torn_tail=True,
+            hmac_key=hmac_key,
             _allow_pending_fork_for_repair=True,
         )
         if not chain._intent_path.exists():
@@ -530,6 +590,7 @@ class ReleaseChain:
             harness_hash=harness_hash,
             risk_limits_hash=risk_limits_hash,
             memory_hash=memory_hash,
+            hmac_key=self._hmac_key,
         )
         self._verify_artifact_hashes(
             strategy_version=strategy_version,

@@ -499,7 +499,7 @@ def test_probe_7_real_caller_wiring_adl_dsr_mode_verifier_st_float_and_registry_
     reg_path = tmp_path / "reg_tamper.json"
     reg = Registry(reg_path, clock_fn=lambda: datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
     reg.add("EXP-T1", "c", "m", "p", "g", "w", "2027-01-15", paired_tasks=buckets)
-    pass_cand = [{**r, "net_pnl_usdt": 1.20 if idx % 2 == 0 else 1.40} for idx, r in enumerate(cand_r)]
+    pass_cand = [{**r, "net_pnl_usdt": 0.80 if idx % 2 == 0 else 1.60} for idx, r in enumerate(cand_r)]
     pass_out = judge_paired_rollouts(
         cand_rollouts=pass_cand, inc_rollouts=inc_r, locked_bucket_ids=buckets, kind="improve"
     )

@@ -159,9 +159,9 @@ class ModeAExecutionSimulator:
             isinstance(default_funding_rate, bool) or not math.isfinite(float(default_funding_rate))
         ):
             raise ValueError(f"default_funding_rate must be finite or None, got {default_funding_rate!r}")
-        if isinstance(adl_risk_max_age_sec, bool) or not math.isfinite(adl_risk_max_age_sec) or adl_risk_max_age_sec <= 0.0:
-            raise ValueError(f"adl_risk_max_age_sec must be finite > 0, got {adl_risk_max_age_sec!r}")
+        from trading.data.funding_tracker import validate_adl_risk_max_age_sec
 
+        self.adl_risk_max_age_sec = validate_adl_risk_max_age_sec(adl_risk_max_age_sec)
         self.params = params
         self.logic = logic
         self.coordinator = coordinator
@@ -188,7 +188,6 @@ class ModeAExecutionSimulator:
         )
         self.default_queue_ahead_multiplier = float(default_queue_ahead_multiplier)
         self.require_adl_rating = bool(require_adl_rating)
-        self.adl_risk_max_age_sec = float(adl_risk_max_age_sec)
         self._on_btc_crash_cb = on_btc_crash_cb
         self._on_btc_feed_stall_cb = on_btc_feed_stall_cb
         self._on_kill_switch_cb = on_kill_switch_cb
@@ -220,6 +219,11 @@ class ModeAExecutionSimulator:
         self._last_liquidation_price: dict[str, float] = {}
         self._adl_risk_by_symbol: dict[str, str] = {}
         self._adl_risk_ts_by_symbol: dict[str, datetime] = {}
+        self._seen_adl_generation: int = (
+            int(getattr(self.funding_tracker, "adl_snapshot_generation", 0))
+            if self.funding_tracker is not None
+            else 0
+        )
         self._expected_funding_by_rollout: dict[str, dict[str, Any]] = {}
         self._last_queue_override: dict[str, float] = {}
         self._last_tp_queue_override: dict[str, float] = {}
@@ -230,9 +234,19 @@ class ModeAExecutionSimulator:
 
         self.completed_rollouts: list[RolloutRecord] = []
 
+    def _sync_adl_cache_generation(self) -> None:
+        """Clear local ADL cache whenever funding_tracker underwent a full-snapshot refresh/eviction (#17)."""
+        if self.funding_tracker is not None and hasattr(self.funding_tracker, "adl_snapshot_generation"):
+            cur_gen = int(self.funding_tracker.adl_snapshot_generation)
+            if cur_gen != self._seen_adl_generation:
+                self._adl_risk_by_symbol.clear()
+                self._adl_risk_ts_by_symbol.clear()
+                self._seen_adl_generation = cur_gen
+
     def _resolve_adl_risk_rating(self, sym: str, now_utc: datetime | None = None) -> str | None:
         key = sym.upper().strip()
         ref_now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+        self._sync_adl_cache_generation()
         if key in self._adl_risk_by_symbol:
             ts_obs = self._adl_risk_ts_by_symbol.get(key)
             if ts_obs is not None:
@@ -571,7 +585,10 @@ class ModeAExecutionSimulator:
                     explicit_rate=self.default_funding_rate,
                     explicit_rate_source="simulator_explicit_funding_rate" if self.default_funding_rate is not None else None,
                 )
-                self._expected_funding_by_rollout[pos.rollout_id] = asdict(est)
+                est_dict = asdict(est)
+                self._expected_funding_by_rollout[pos.rollout_id] = est_dict
+                if hasattr(self.fsm_store, "set_expected_funding"):
+                    self.fsm_store.set_expected_funding(pos.rollout_id, est_dict, ts)
             self.fsm_store.transition(pos.rollout_id, PositionState.RESTING, ts)
             q_ahead = self._estimate_queue_ahead(sym, pos.entry_price, ordered_qty=pos.qty)
             self._resting_orders[pos.rollout_id] = _SimRestingOrder(
@@ -628,26 +645,73 @@ class ModeAExecutionSimulator:
         if ev.event_type == "adl_risk":
             from trading.data.funding_tracker import ALLOWED_ADL_RISK_RATINGS
 
+            self._sync_adl_cache_generation()
             ratings_map = p.get("ratings")
+            is_full = bool(p.get("full_snapshot", False))
             if isinstance(ratings_map, dict):
+                if is_full:
+                    self._adl_risk_by_symbol.clear()
+                    self._adl_risk_ts_by_symbol.clear()
                 validated_batch: dict[str, str] = {}
+                invalid_items: list[tuple[str, Any]] = []
                 for k_sym, k_val in ratings_map.items():
+                    k_norm = str(k_sym).upper().strip()
+                    if not k_norm:
+                        continue
                     norm_r = str(k_val).strip().lower()
                     if norm_r in ALLOWED_ADL_RISK_RATINGS:
-                        k_norm = str(k_sym).upper().strip()
                         validated_batch[k_norm] = norm_r
-                        self._adl_risk_by_symbol[k_norm] = norm_r
-                        self._adl_risk_ts_by_symbol[k_norm] = ts
+                    else:
+                        invalid_items.append((k_norm, k_val))
+                if invalid_items:
+                    for bad_sym, _ in invalid_items:
+                        self._adl_risk_by_symbol.pop(bad_sym, None)
+                        self._adl_risk_ts_by_symbol.pop(bad_sym, None)
+                        if self.funding_tracker is not None and hasattr(
+                            self.funding_tracker, "evict_adl_risk_rating"
+                        ):
+                            self.funding_tracker.evict_adl_risk_rating(bad_sym)
+                    if is_full and self.funding_tracker is not None and hasattr(
+                        self.funding_tracker, "update_adl_risk_ratings"
+                    ):
+                        self.funding_tracker.update_adl_risk_ratings({}, updated_at_utc=ts, full_snapshot=True)
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "adl_snapshot_generation"):
+                        self._seen_adl_generation = int(self.funding_tracker.adl_snapshot_generation)
+                    bad_sym, bad_val = invalid_items[0]
+                    raise ValueError(
+                        f"Invalid adl_risk batch value {bad_val!r} for {bad_sym} (stale rating evicted fail-closed, #17)"
+                    )
+                for k_norm, norm_r in validated_batch.items():
+                    self._adl_risk_by_symbol[k_norm] = norm_r
+                    self._adl_risk_ts_by_symbol[k_norm] = ts
                 if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
                     self.funding_tracker.update_adl_risk_ratings(
-                        validated_batch, updated_at_utc=ts, full_snapshot=bool(p.get("full_snapshot", False))
+                        validated_batch, updated_at_utc=ts, full_snapshot=is_full
                     )
+                    self._seen_adl_generation = int(getattr(self.funding_tracker, "adl_snapshot_generation", 0))
             else:
+                if is_full:
+                    self._adl_risk_by_symbol.clear()
+                    self._adl_risk_ts_by_symbol.clear()
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
+                        self.funding_tracker.update_adl_risk_ratings({}, updated_at_utc=ts, full_snapshot=True)
+                        self._seen_adl_generation = int(getattr(self.funding_tracker, "adl_snapshot_generation", 0))
                 raw_r = p.get("adl_risk", p.get("adl_risk_rating"))
                 if raw_r is not None:
                     norm_r = str(raw_r).strip().lower()
                     if norm_r not in ALLOWED_ADL_RISK_RATINGS:
-                        raise ValueError(f"Invalid adl_risk event value {raw_r!r} for {sym}")
+                        self._adl_risk_by_symbol.pop(sym, None)
+                        self._adl_risk_ts_by_symbol.pop(sym, None)
+                        if self.funding_tracker is not None and hasattr(
+                            self.funding_tracker, "evict_adl_risk_rating"
+                        ):
+                            self.funding_tracker.evict_adl_risk_rating(sym)
+                            self._seen_adl_generation = int(
+                                getattr(self.funding_tracker, "adl_snapshot_generation", 0)
+                            )
+                        raise ValueError(
+                            f"Invalid adl_risk event value {raw_r!r} for {sym} (stale rating evicted fail-closed, #17)"
+                        )
                     self._adl_risk_by_symbol[sym] = norm_r
                     self._adl_risk_ts_by_symbol[sym] = ts
                     if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
@@ -745,6 +809,17 @@ class ModeAExecutionSimulator:
                 if norm_r in ALLOWED_ADL_RISK_RATINGS:
                     self._adl_risk_by_symbol[sym] = norm_r
                     self._adl_risk_ts_by_symbol[sym] = ts
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
+                        self.funding_tracker.update_adl_risk_ratings({sym: norm_r}, updated_at_utc=ts)
+                else:
+                    # #17: Invalid rating in mark_price event MUST evict any stale cached 'low' rating fail-closed!
+                    self._adl_risk_by_symbol.pop(sym, None)
+                    self._adl_risk_ts_by_symbol.pop(sym, None)
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "evict_adl_risk_rating"):
+                        self.funding_tracker.evict_adl_risk_rating(sym)
+                        self._seen_adl_generation = int(
+                            getattr(self.funding_tracker, "adl_snapshot_generation", 0)
+                        )
             # 1. Execute any due delayed market exits at mark price
             self._execute_due_pending_exits_for_symbol(sym, mp, ts)
             # 2. Check HARD_STOP & TTL_FLATTEN on mark_price (allow_tp=False: Maker TP needs actual trade!)

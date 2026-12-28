@@ -96,7 +96,10 @@ def verify_registry_four_gates(
     p = Path(registry_path)
     if not p.exists():
         return False
-    auth_key = resolve_registry_hmac_key(hmac_key=hmac_key, create_if_missing=False)
+    try:
+        auth_key = resolve_registry_hmac_key(hmac_key=hmac_key, create_if_missing=False)
+    except ValueError:
+        return False
     if auth_key is None:
         return False
     try:
@@ -157,9 +160,12 @@ def verify_canary_proof_from_sources(
     limits: "KellyLimits",
     *,
     require_live_execution_mode: bool = False,
+    hmac_key: bytes | str | None = None,
 ) -> tuple[bool, "CanaryProgress", str]:
     """
     Independently verify Stage 3 (LIVE_KELLY) unlock proofs directly from authoritative sources:
+      0. #38: Full cryptographic rollout chain & anchor audit (`audit_rollouts_from_db`) FIRST so
+         forged/rewritten `trade_date_cst` (10-day spoofing) or deleted losing rows ALWAYS fail closed!
       1. SQLite `rollouts` table: completed_trades >= canary_min_trades (40)
          (when require_live_execution_mode=True, ONLY counts live_canary/live_production fills,
          so shadow/sandbox fills can NEVER unlock live Kelly!).
@@ -168,6 +174,16 @@ def verify_canary_proof_from_sources(
     Never trusts DB `canary_unlocked` flag alone.
     """
     p_db = Path(db_path)
+    audit_ok, audit_reason, _recomp_eq, _w, _l, _n = audit_rollouts_from_db(
+        p_db,
+        limits=limits,
+        require_live_execution_mode=require_live_execution_mode,
+        hmac_key=hmac_key,
+    )
+    if not audit_ok:
+        empty_prog = CanaryProgress(completed_trades=0, distinct_trade_days=0, four_gates_passed=False)
+        return False, empty_prog, f"rollout_audit_failed ({audit_reason})"
+
     completed = 0
     distinct_days = 0
     if p_db.exists():
@@ -192,7 +208,7 @@ def verify_canary_proof_from_sources(
                 if row is not None:
                     completed = int(row[0] or 0)
                     distinct_days = int(row[1] or 0)
-    four_gates = verify_registry_four_gates(registry_path)
+    four_gates = verify_registry_four_gates(registry_path, hmac_key=hmac_key)
     prog = CanaryProgress(
         completed_trades=completed,
         distinct_trade_days=distinct_days,
@@ -208,6 +224,33 @@ def verify_canary_proof_from_sources(
     return True, prog, "proof_verified"
 
 
+REQUIRED_ROLLOUT_INTEGRITY_COLUMNS = frozenset(
+    {
+        "rollout_id",
+        "trade_date_cst",
+        "trade_date_utc",
+        "bucket_window_id",
+        "symbol",
+        "side",
+        "entry_price",
+        "exit_price",
+        "qty",
+        "entry_ts_utc",
+        "exit_ts_utc",
+        "notional_usdt",
+        "gross_pnl_usdt",
+        "fee_usdt",
+        "funding_usdt",
+        "net_pnl_usdt",
+        "return_pct",
+        "execution_mode",
+        "row_seq",
+        "prev_row_hmac",
+        "row_hmac",
+    }
+)
+
+
 def audit_rollouts_from_db(
     db_path: Path | str,
     *,
@@ -217,140 +260,280 @@ def audit_rollouts_from_db(
 ) -> tuple[bool, str, float, list[float], list[float], int]:
     """
     Authoritatively audit persisted SQLite `rollouts` rows for #38 anti-tamper Kelly recomputation:
-      - Recomputes `notional = entry_price * qty`, `gross_pnl`, `net_pnl = gross - fee + funding`,
-        and `return_pct = net_pnl / notional` directly from raw trade columns (NEVER trusting stored `return_pct`).
-      - Fails closed (`ok=False`) if ANY row has tampered `return_pct`, inconsistent arithmetic,
-        non-finite numbers, or mismatched `row_hmac`.
-      - Computes authoritative `equity = max(0.0, initial_equity_usdt + sum(net_pnls))` so tampered
-        `account_state.equity_usdt` can NEVER inflate order size cap to ceiling!
-    Returns `(ok, reason, recomputed_equity_usdt, win_rets, loss_rets, total_rows)`.
+      - Unconditionally requires ALL integrity columns (`row_hmac`, `row_seq`, `prev_row_hmac`,
+        `trade_date_cst`, `exit_ts_utc`, etc.) in ALL modes — dropping `row_hmac` in non-live mode fails closed!
+      - Verifies chained `(row_seq, prev_row_hmac)` + keyed `row_hmac` (signing `trade_date_cst` and
+        timestamps!) + `trade_date_cst == exit_ts_utc.astimezone(CST)` across ALL rows in `rollouts`.
+      - Verifies BOTH SQLite `rollout_chain_anchor` AND external monotonic anchor file outside workspace
+        so deleting ANY losing row (interior, first, last, or all rows) immediately fails closed!
+      - Recomputes `notional`, `gross_pnl`, `net_pnl`, `return_pct`, and authoritative
+        `equity = max(0.0, initial_equity_usdt + sum(net_pnls))` directly from raw trade columns.
+    Returns `(ok, reason, recomputed_equity_usdt, win_rets, loss_rets, scoped_row_count)`.
     """
     import hmac as _hmac
 
+    from rsi_core.judge import resolve_registry_hmac_key
+    from trading.harness.rollout_logger import (
+        compute_rollout_anchor_hmac,
+        compute_rollout_row_hmac,
+        rollout_external_anchor_path,
+    )
+
     p_db = Path(db_path)
+    try:
+        auth_key = resolve_registry_hmac_key(hmac_key=hmac_key, create_if_missing=False)
+    except ValueError:
+        return False, "invalid_external_hmac_key", 0.0, [], [], 0
+
+    ext_anchor_path = rollout_external_anchor_path(p_db)
+    ext_anchor: dict[str, Any] | None = None
+    if ext_anchor_path.exists():
+        if auth_key is None:
+            return False, "unverifiable_external_rollout_anchor_missing_key", 0.0, [], [], 0
+        try:
+            loaded_ext = json.loads(ext_anchor_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False, "corrupt_external_rollout_anchor", 0.0, [], [], 0
+        if not isinstance(loaded_ext, dict):
+            return False, "corrupt_external_rollout_anchor", 0.0, [], [], 0
+        try:
+            ext_rc = int(loaded_ext["row_count"])
+            ext_seq = int(loaded_ext["last_row_seq"])
+            ext_tail = str(loaded_ext["tail_row_hmac"]).strip()
+            ext_pnl = float(loaded_ext["cumulative_net_pnl_usdt"])
+            ext_hmac = str(loaded_ext["anchor_hmac"]).strip()
+        except (KeyError, TypeError, ValueError):
+            return False, "corrupt_external_rollout_anchor_fields", 0.0, [], [], 0
+        expected_ext_hmac = compute_rollout_anchor_hmac(
+            row_count=ext_rc,
+            last_row_seq=ext_seq,
+            tail_row_hmac=ext_tail,
+            cumulative_net_pnl_usdt=ext_pnl,
+            hmac_key=auth_key,
+        )
+        if len(ext_hmac) != 64 or not _hmac.compare_digest(ext_hmac, expected_ext_hmac):
+            return False, "external_rollout_anchor_hmac_mismatch", 0.0, [], [], 0
+        ext_anchor = {
+            "row_count": ext_rc,
+            "last_row_seq": ext_seq,
+            "tail_row_hmac": ext_tail,
+            "cumulative_net_pnl_usdt": ext_pnl,
+        }
+
     if not p_db.exists():
+        if ext_anchor is not None and ext_anchor["row_count"] > 0:
+            return False, "rollout_db_deleted_while_anchor_exists", 0.0, [], [], 0
         return True, "no_db", limits.initial_equity_usdt, [], [], 0
+
     with sqlite3.connect(p_db) as conn:
         has_rollouts = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollouts'"
         ).fetchone()
+        has_anchor_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='rollout_chain_anchor'"
+        ).fetchone()
+        db_anchor_row = (
+            conn.execute(
+                "SELECT row_count, last_row_seq, tail_row_hmac, cumulative_net_pnl_usdt, anchor_hmac "
+                "FROM rollout_chain_anchor WHERE id = 1"
+            ).fetchone()
+            if has_anchor_tbl is not None
+            else None
+        )
         if has_rollouts is None:
+            if (ext_anchor is not None and ext_anchor["row_count"] > 0) or (
+                db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0
+            ):
+                return False, "rollouts_table_dropped_while_anchor_exists", 0.0, [], [], 0
             return True, "no_rollouts_table", limits.initial_equity_usdt, [], [], 0
+
         conn.row_factory = sqlite3.Row
         cols = {r[1] for r in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
-        if require_live_execution_mode and "execution_mode" not in cols:
-            return True, "no_live_mode_column", limits.initial_equity_usdt, [], [], 0
-        where = (
-            " WHERE LOWER(TRIM(execution_mode)) IN ('live_canary', 'live_production')"
-            if (require_live_execution_mode and "execution_mode" in cols)
-            else ""
-        )
-        rows = conn.execute(f"SELECT * FROM rollouts{where} ORDER BY exit_ts_utc ASC").fetchall()
+        order_sql = "ORDER BY row_seq ASC, exit_ts_utc ASC" if "row_seq" in cols else "ORDER BY exit_ts_utc ASC"
+        all_rows = conn.execute(f"SELECT * FROM rollouts {order_sql}").fetchall()
 
-    if not rows:
+    if not all_rows:
+        if (ext_anchor is not None and ext_anchor["row_count"] > 0) or (
+            db_anchor_row is not None and int(db_anchor_row[0] or 0) > 0
+        ):
+            return False, "rollout_rows_deleted_against_anchor", 0.0, [], [], 0
         return True, "empty", limits.initial_equity_usdt, [], [], 0
 
-    from rsi_core.judge import resolve_registry_hmac_key
-    from trading.harness.rollout_logger import compute_rollout_row_hmac
+    # #38: Unconditionally require ALL integrity columns in ALL modes (blocks DROP COLUMN row_hmac in non-live!)
+    missing_cols = sorted(REQUIRED_ROLLOUT_INTEGRITY_COLUMNS - cols)
+    if missing_cols:
+        return False, f"missing_required_integrity_columns:{','.join(missing_cols)}", 0.0, [], [], len(all_rows)
+    if auth_key is None:
+        return False, "unverifiable_rollout_row_hmac_missing_key", 0.0, [], [], len(all_rows)
+    if db_anchor_row is None:
+        return False, "missing_rollout_chain_anchor_table_or_row", 0.0, [], [], len(all_rows)
 
-    auth_key = resolve_registry_hmac_key(hmac_key=hmac_key, create_if_missing=False)
     win_rets: list[float] = []
     loss_rets: list[float] = []
-    total_net_pnl = 0.0
+    scoped_total_net_pnl = 0.0
+    scoped_count = 0
+    all_total_net_pnl = 0.0
+    expected_seq = 1
+    expected_prev_hmac = "GENESIS"
+    last_verified_hmac = "GENESIS"
 
-    for r in rows:
-        keys = set(r.keys())
-        raw_pnl = r["net_pnl_usdt"] if "net_pnl_usdt" in keys else None
+    for r in all_rows:
+        raw_pnl = r["net_pnl_usdt"]
         if raw_pnl is None or isinstance(raw_pnl, bool) or not math.isfinite(float(raw_pnl)):
-            return False, "non_finite_net_pnl_usdt", 0.0, [], [], len(rows)
+            return False, "non_finite_net_pnl_usdt", 0.0, [], [], len(all_rows)
         stored_net = float(raw_pnl)
 
-        entry_px = r["entry_price"] if "entry_price" in keys else None
-        exit_px = r["exit_price"] if "exit_price" in keys else None
-        qty_raw = r["qty"] if "qty" in keys else None
-        raw_notional = r["notional_usdt"] if "notional_usdt" in keys else None
-        raw_gross = r["gross_pnl_usdt"] if "gross_pnl_usdt" in keys else None
-        raw_fee = r["fee_usdt"] if "fee_usdt" in keys else None
-        raw_funding = r["funding_usdt"] if "funding_usdt" in keys else None
-        raw_ret = r["return_pct"] if "return_pct" in keys else None
-        side_raw = str(r["side"] if "side" in keys and r["side"] is not None else "BUY").upper().strip()
+        entry_px = r["entry_price"]
+        exit_px = r["exit_price"]
+        qty_raw = r["qty"]
+        raw_notional = r["notional_usdt"]
+        raw_gross = r["gross_pnl_usdt"]
+        raw_fee = r["fee_usdt"]
+        raw_funding = r["funding_usdt"]
+        raw_ret = r["return_pct"]
+        side_raw = str(r["side"] if r["side"] is not None else "BUY").upper().strip()
 
-        if entry_px is not None and exit_px is not None and qty_raw is not None:
-            ep = float(entry_px)
-            xp = float(exit_px)
-            q = float(qty_raw)
-            if not (math.isfinite(ep) and math.isfinite(xp) and math.isfinite(q)) or ep <= 0.0 or xp <= 0.0 or q <= 0.0:
-                return False, "invalid_trade_price_or_qty", 0.0, [], [], len(rows)
-            auth_notional = ep * q
-            if raw_notional is not None and abs(float(raw_notional) - auth_notional) > 1e-3:
-                return False, "tampered_notional_usdt_mismatch", 0.0, [], [], len(rows)
-            auth_gross = (xp - ep) * q if side_raw in ("BUY", "LONG") else (ep - xp) * q
-            if raw_gross is not None and abs(float(raw_gross) - auth_gross) > 1e-3:
-                return False, "tampered_gross_pnl_usdt_mismatch", 0.0, [], [], len(rows)
-            if raw_fee is not None and raw_funding is not None:
-                fee_v = float(raw_fee)
-                fund_v = float(raw_funding)
-                if not (math.isfinite(fee_v) and math.isfinite(fund_v)):
-                    return False, "non_finite_fee_or_funding", 0.0, [], [], len(rows)
-                auth_net = auth_gross - fee_v + fund_v
-                if abs(stored_net - auth_net) > 1e-3:
-                    return False, "tampered_net_pnl_usdt_mismatch", 0.0, [], [], len(rows)
-            else:
-                auth_net = stored_net
-        else:
-            if raw_notional is not None:
-                n_val = float(raw_notional)
-                if not math.isfinite(n_val) or n_val <= 0.0:
-                    return False, "invalid_notional_usdt", 0.0, [], [], len(rows)
-                auth_notional = n_val
-            else:
-                auth_notional = limits.canary_order_usdt
-            auth_net = stored_net
+        if (
+            entry_px is None
+            or exit_px is None
+            or qty_raw is None
+            or raw_gross is None
+            or raw_fee is None
+            or raw_funding is None
+        ):
+            return False, "missing_fields_for_rollout_row_hmac", 0.0, [], [], len(all_rows)
 
-        # #38: NEVER blindly trust stored return_pct; verify exact match with recomputed net_pnl / notional!
+        ep = float(entry_px)
+        xp = float(exit_px)
+        q = float(qty_raw)
+        if not (math.isfinite(ep) and math.isfinite(xp) and math.isfinite(q)) or ep <= 0.0 or xp <= 0.0 or q <= 0.0:
+            return False, "invalid_trade_price_or_qty", 0.0, [], [], len(all_rows)
+        auth_notional = ep * q
+        if raw_notional is not None and abs(float(raw_notional) - auth_notional) > 1e-3:
+            return False, "tampered_notional_usdt_mismatch", 0.0, [], [], len(all_rows)
+        auth_gross = (xp - ep) * q if side_raw in ("BUY", "LONG") else (ep - xp) * q
+        if abs(float(raw_gross) - auth_gross) > 1e-3:
+            return False, "tampered_gross_pnl_usdt_mismatch", 0.0, [], [], len(all_rows)
+        fee_v = float(raw_fee)
+        fund_v = float(raw_funding)
+        if not (math.isfinite(fee_v) and math.isfinite(fund_v)):
+            return False, "non_finite_fee_or_funding", 0.0, [], [], len(all_rows)
+        auth_net = auth_gross - fee_v + fund_v
+        if abs(stored_net - auth_net) > 1e-3:
+            return False, "tampered_net_pnl_usdt_mismatch", 0.0, [], [], len(all_rows)
+
         auth_ret = (auth_net / auth_notional) if auth_notional > 0.0 else 0.0
         if raw_ret is not None:
             stored_ret = float(raw_ret)
             if not math.isfinite(stored_ret) or abs(stored_ret - auth_ret) > 1e-4:
-                return False, "tampered_return_pct_mismatch", 0.0, [], [], len(rows)
+                return False, "tampered_return_pct_mismatch", 0.0, [], [], len(all_rows)
 
-        # #38: Mandatory keyed row_hmac verification (blocks BOTH consistent multi-column rewrite
-        # AND stripping row_hmac = NULL / ''!).
-        stored_hmac = str(r["row_hmac"]).strip() if ("row_hmac" in keys and r["row_hmac"] is not None) else ""
-        if "row_hmac" in keys or require_live_execution_mode:
-            if not stored_hmac or len(stored_hmac) != 64:
-                return False, "missing_or_invalid_rollout_row_hmac", 0.0, [], [], len(rows)
-            if auth_key is None:
-                return False, "unverifiable_rollout_row_hmac_missing_key", 0.0, [], [], len(rows)
-            if entry_px is None or exit_px is None or qty_raw is None or raw_gross is None or raw_fee is None or raw_funding is None:
-                return False, "missing_fields_for_rollout_row_hmac", 0.0, [], [], len(rows)
-            expected_hmac = compute_rollout_row_hmac(
-                rollout_id=str(r["rollout_id"]),
-                symbol=str(r["symbol"]),
-                side=side_raw,
-                entry_price=float(entry_px),
-                exit_price=float(exit_px),
-                qty=float(qty_raw),
-                notional_usdt=float(raw_notional) if raw_notional is not None else auth_notional,
-                gross_pnl_usdt=float(raw_gross),
-                fee_usdt=float(raw_fee),
-                funding_usdt=float(raw_funding),
-                net_pnl_usdt=stored_net,
-                return_pct=float(raw_ret) if raw_ret is not None else auth_ret,
-                execution_mode=str(r["execution_mode"] if "execution_mode" in keys and r["execution_mode"] is not None else "sandbox"),
-                hmac_key=auth_key,
+        # #38: Verify trade_date_cst matches exit_ts_utc in CST (blocks rewriting trade_date_cst across 10 days!)
+        trade_date_cst = str(r["trade_date_cst"] or "").strip()
+        trade_date_utc = str(r["trade_date_utc"] or "").strip()
+        entry_ts_utc_str = str(r["entry_ts_utc"] or "").strip()
+        exit_ts_utc_str = str(r["exit_ts_utc"] or "").strip()
+        bucket_window_id = str(r["bucket_window_id"] or "").strip()
+        try:
+            exit_dt = datetime.fromisoformat(exit_ts_utc_str)
+            if exit_dt.tzinfo is None:
+                exit_dt = exit_dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            return False, "invalid_exit_ts_utc", 0.0, [], [], len(all_rows)
+        if trade_date_cst != exit_dt.astimezone(CST).strftime("%Y-%m-%d"):
+            return False, "tampered_trade_date_cst_mismatch", 0.0, [], [], len(all_rows)
+        if trade_date_utc != exit_dt.astimezone(timezone.utc).strftime("%Y-%m-%d"):
+            return False, "tampered_trade_date_utc_mismatch", 0.0, [], [], len(all_rows)
+
+        # #38: Verify monotonic row_seq & prev_row_hmac chain continuity (blocks deleting any first/interior row!)
+        row_seq_val = int(r["row_seq"] or 0)
+        prev_hmac_val = str(r["prev_row_hmac"] or "").strip()
+        if row_seq_val != expected_seq or prev_hmac_val != expected_prev_hmac:
+            return False, "rollout_chain_continuity_broken_deleted_rows", 0.0, [], [], len(all_rows)
+
+        stored_hmac = str(r["row_hmac"]).strip() if r["row_hmac"] is not None else ""
+        if not stored_hmac or len(stored_hmac) != 64:
+            return False, "missing_or_invalid_rollout_row_hmac", 0.0, [], [], len(all_rows)
+        exec_mode_norm = str(r["execution_mode"] if r["execution_mode"] is not None else "sandbox").lower().strip()
+        expected_hmac = compute_rollout_row_hmac(
+            rollout_id=str(r["rollout_id"]),
+            trade_date_cst=trade_date_cst,
+            trade_date_utc=trade_date_utc,
+            entry_ts_utc=entry_ts_utc_str,
+            exit_ts_utc=exit_ts_utc_str,
+            bucket_window_id=bucket_window_id,
+            row_seq=row_seq_val,
+            prev_row_hmac=prev_hmac_val,
+            symbol=str(r["symbol"]),
+            side=side_raw,
+            entry_price=ep,
+            exit_price=xp,
+            qty=q,
+            notional_usdt=float(raw_notional) if raw_notional is not None else auth_notional,
+            gross_pnl_usdt=float(raw_gross),
+            fee_usdt=fee_v,
+            funding_usdt=fund_v,
+            net_pnl_usdt=stored_net,
+            return_pct=float(raw_ret) if raw_ret is not None else auth_ret,
+            execution_mode=exec_mode_norm,
+            hmac_key=auth_key,
+        )
+        if not _hmac.compare_digest(stored_hmac, expected_hmac):
+            return False, "tampered_rollout_row_hmac_mismatch", 0.0, [], [], len(all_rows)
+
+        expected_seq += 1
+        expected_prev_hmac = stored_hmac
+        last_verified_hmac = stored_hmac
+        all_total_net_pnl += auth_net
+
+        if (not require_live_execution_mode) or (exec_mode_norm in LIVE_EXECUTION_MODES):
+            scoped_count += 1
+            scoped_total_net_pnl += auth_net
+            if auth_ret > 0.0:
+                win_rets.append(auth_ret)
+            elif auth_ret < 0.0:
+                loss_rets.append(abs(auth_ret))
+
+    # #38: Verify SQLite rollout_chain_anchor (blocks deleting trailing losing rows!)
+    db_rc = int(db_anchor_row[0])
+    db_seq = int(db_anchor_row[1])
+    db_tail = str(db_anchor_row[2]).strip()
+    db_cum_pnl = float(db_anchor_row[3])
+    db_anchor_hmac = str(db_anchor_row[4]).strip()
+    expected_db_anchor_hmac = compute_rollout_anchor_hmac(
+        row_count=db_rc,
+        last_row_seq=db_seq,
+        tail_row_hmac=db_tail,
+        cumulative_net_pnl_usdt=db_cum_pnl,
+        hmac_key=auth_key,
+    )
+    if len(db_anchor_hmac) != 64 or not _hmac.compare_digest(db_anchor_hmac, expected_db_anchor_hmac):
+        return False, "rollout_chain_anchor_hmac_mismatch", 0.0, [], [], len(all_rows)
+    if (
+        db_rc != len(all_rows)
+        or db_seq != expected_seq - 1
+        or not _hmac.compare_digest(db_tail, last_verified_hmac)
+        or abs(db_cum_pnl - all_total_net_pnl) > 1e-3
+    ):
+        return False, "rollout_chain_anchor_mismatch_deleted_rows", 0.0, [], [], len(all_rows)
+
+    # #38: Verify external monotonic anchor outside workspace (blocks deleting/rewriting SQLite anchor + tail!)
+    if ext_anchor is not None:
+        if (
+            ext_anchor["row_count"] > len(all_rows)
+            or ext_anchor["last_row_seq"] > expected_seq - 1
+            or (
+                ext_anchor["row_count"] == len(all_rows)
+                and (
+                    not _hmac.compare_digest(ext_anchor["tail_row_hmac"], last_verified_hmac)
+                    or abs(ext_anchor["cumulative_net_pnl_usdt"] - all_total_net_pnl) > 1e-3
+                )
             )
-            if not _hmac.compare_digest(stored_hmac, expected_hmac):
-                return False, "tampered_rollout_row_hmac_mismatch", 0.0, [], [], len(rows)
+        ):
+            return False, "external_rollout_anchor_mismatch_deleted_rows", 0.0, [], [], len(all_rows)
 
-        total_net_pnl += auth_net
-        if auth_ret > 0.0:
-            win_rets.append(auth_ret)
-        elif auth_ret < 0.0:
-            loss_rets.append(abs(auth_ret))
-
-    recomputed_equity = round(max(0.0, limits.initial_equity_usdt + total_net_pnl), 6)
-    return True, "ok", recomputed_equity, win_rets, loss_rets, len(rows)
+    recomputed_equity = round(max(0.0, limits.initial_equity_usdt + scoped_total_net_pnl), 6)
+    return True, "ok", recomputed_equity, win_rets, loss_rets, scoped_count
 
 
 def recompute_kelly_cap_from_db(
@@ -853,14 +1036,41 @@ class KellyGuard:
                 "SELECT equity_usdt, allowed_order_cap_usdt, canary_unlocked "
                 "FROM account_state ORDER BY id DESC LIMIT 1"
             ).fetchone()
+
+        # #38: ALWAYS audit persisted rollouts & recompute authoritative equity on EVERY boot
+        # (even when db_unlocked=False or cap <= $20U, so inflated account_state.equity_usdt or
+        # deleted/tampered rollouts can NEVER survive boot unclamped!).
+        audit_ok, audit_reason, recomputed_equity, _w, _l, total_rows = audit_rollouts_from_db(
+            self.db_path,
+            limits=self.limits,
+            require_live_execution_mode=self.require_live_execution_mode,
+        )
+        if not audit_ok:
+            self.canary_unlocked = False
+            self.unlock_revoked_reason = f"boot_rollout_tamper_detected: {audit_reason}"
+            self.current_equity_usdt = 0.0
+            self.current_cap_usdt = 0.0
+            self._persist_state(0.0, 0.0, datetime.now(timezone.utc), canary_unlocked=False)
+            return
+
         if row is not None:
-            self.current_equity_usdt = float(row[0])
-            self.current_cap_usdt = float(row[1])
+            raw_eq = float(row[0])
+            raw_cap = float(row[1])
             db_unlocked = bool(int(row[2] or 0))
+            self.current_equity_usdt = raw_eq if (math.isfinite(raw_eq) and raw_eq >= 0.0) else 0.0
+            self.current_cap_usdt = raw_cap if (math.isfinite(raw_cap) and raw_cap >= 0.0) else 0.0
             self.canary_unlocked = db_unlocked
 
-            # S1-2 + #38 (hardened fail-closed): ALWAYS re-verify authoritative proofs at boot whenever
-            # DB claims canary_unlocked=True OR allowed_order_cap_usdt > pre-unlock starter ceiling!
+            # Unconditionally clamp tampered/inflated account_state.equity_usdt down to authoritative
+            # (initial_equity_usdt + sum(audited_net_pnl)) on EVERY boot (unlocked or locked)!
+            equity_tampered = (
+                not math.isfinite(raw_eq)
+                or raw_eq < 0.0
+                or self.current_equity_usdt > recomputed_equity + 1e-6
+            )
+            if equity_tampered:
+                self.current_equity_usdt = recomputed_equity
+
             pre_unlock_ceiling = 0.0 if self.execution_mode == "live_production" else self.limits.canary_order_usdt
             if db_unlocked or self.current_cap_usdt > pre_unlock_ceiling + 1e-9:
                 eff_registry = self.registry_path or Path("rsi_core/registry.json")
@@ -886,33 +1096,6 @@ class KellyGuard:
                         canary_unlocked=False,
                     )
                 else:
-                    # #38: Even when proofs pass, AUDIT persisted rollouts & recompute authoritative equity +
-                    # quarter-Kelly cap (NEVER trust tampered account_state.equity_usdt, return_pct, or cap!).
-                    audit_ok, audit_reason, recomputed_equity, _w, _l, _n = audit_rollouts_from_db(
-                        self.db_path,
-                        limits=self.limits,
-                        require_live_execution_mode=self.require_live_execution_mode,
-                    )
-                    if not audit_ok:
-                        self.canary_unlocked = False
-                        self.unlock_revoked_reason = f"boot_rollout_tamper_detected: {audit_reason}"
-                        self.current_cap_usdt = 0.0
-                        self._persist_state(
-                            recomputed_equity,
-                            0.0,
-                            datetime.now(timezone.utc),
-                            canary_unlocked=False,
-                        )
-                        return
-
-                    # Clamp tampered account_state.equity_usdt down to authoritative (initial + sum(net_pnl))
-                    equity_tampered = (
-                        not math.isfinite(self.current_equity_usdt)
-                        or self.current_equity_usdt < 0.0
-                        or self.current_equity_usdt > recomputed_equity + 1e-6
-                    )
-                    if equity_tampered:
-                        self.current_equity_usdt = recomputed_equity
                     hard_ceiling = round(
                         min(
                             self.limits.kelly_max_order_usdt,
@@ -931,14 +1114,11 @@ class KellyGuard:
                     auth_ceiling = round(min(hard_ceiling, recomputed_cap), 4)
                     if (
                         equity_tampered
-                        or not math.isfinite(self.current_cap_usdt)
-                        or self.current_cap_usdt < 0.0
+                        or not math.isfinite(raw_cap)
+                        or raw_cap < 0.0
                         or self.current_cap_usdt > auth_ceiling + 1e-9
                     ):
-                        clamped = max(
-                            0.0,
-                            min(self.current_cap_usdt if math.isfinite(self.current_cap_usdt) else 0.0, auth_ceiling),
-                        )
+                        clamped = max(0.0, min(self.current_cap_usdt, auth_ceiling))
                         self.current_cap_usdt = round(clamped, 4)
                         self._persist_state(
                             self.current_equity_usdt,
@@ -946,8 +1126,27 @@ class KellyGuard:
                             datetime.now(timezone.utc),
                             canary_unlocked=True,
                         )
-            elif not math.isfinite(self.current_cap_usdt) or self.current_cap_usdt < 0.0:
-                self.current_cap_usdt = 0.0
+            else:
+                # Non-unlocked boot: STILL clamp cap to min(pre_unlock_ceiling, authoritative equity) & persist!
+                locked_ceiling = round(min(pre_unlock_ceiling, max(0.0, self.current_equity_usdt)), 4)
+                cap_needs_clamp = (
+                    not math.isfinite(raw_cap)
+                    or raw_cap < 0.0
+                    or self.current_cap_usdt > locked_ceiling + 1e-9
+                )
+                if equity_tampered or cap_needs_clamp:
+                    self.current_cap_usdt = round(max(0.0, min(self.current_cap_usdt, locked_ceiling)), 4)
+                    self._persist_state(
+                        self.current_equity_usdt,
+                        self.current_cap_usdt,
+                        datetime.now(timezone.utc),
+                        canary_unlocked=False,
+                    )
+        elif total_rows > 0:
+            # No account_state row yet, but rollouts exist: initialize authoritative equity & cap
+            self.current_equity_usdt = recomputed_equity
+            pre_unlock_ceiling = 0.0 if self.execution_mode == "live_production" else self.limits.canary_order_usdt
+            self.current_cap_usdt = round(min(self.current_cap_usdt, pre_unlock_ceiling, max(0.0, recomputed_equity)), 4)
 
     def _persist_state(
         self,

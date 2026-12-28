@@ -25,9 +25,81 @@ ALLOWED_FUNDING_INTERVAL_HOURS = frozenset({1, 2, 4, 8})
 MS_PER_HOUR = 3_600_000
 ALLOWED_ADL_RISK_RATINGS = frozenset({"low", "medium", "high"})
 DEFAULT_ADL_RISK_MAX_AGE_SEC: float = 3600.0  # 2x Binance 30m /fapi/v1/symbolAdlRisk cadence
+HARD_MAX_ADL_RISK_AGE_SEC: float = 3600.0  # #17: Hard ceiling preventing unbounded max_age_sec bypass
+HARD_MAX_FUNDING_RATE_ABS: float = 0.05  # 5% per settlement ceiling
+# #16a: Strict allowlist for explicit/fallback funding rates (prevents arbitrary source-name bypass & 0.0 fabrication)
+ALLOWED_FUNDING_RATE_FALLBACK_SOURCES = frozenset(
+    {
+        "exchange_funding_history_api",
+        "binance_funding_rate_api",
+        "binance_mark_price_rest_api",
+        "simulator_explicit_funding_rate",
+        "binance_funding_rate_verified_zero",
+    }
+)
 DEFAULT_ISOLATED_1X_MAINTENANCE_MARGIN_RATE: float = 0.05  # Conservative altcoin MMR tier for 1x isolated
 # 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
 PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT = 0.25
+
+
+def validate_explicit_funding_rate(rate: Any, source: str | None) -> tuple[float, str]:
+    """
+    Validate an explicit/fallback funding rate & source against #16a anti-bypass rules:
+      - Rejects bool, non-finite, or absurdly large rates (|rate| > 5%).
+      - Rejects missing or non-allowlisted source strings.
+      - Rejects 0.0 unless source == 'binance_funding_rate_verified_zero'.
+    """
+    if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+        raise ValueError(f"Explicit/fallback funding rate must be a finite number, got {rate!r}")
+    val = float(rate)
+    if not math.isfinite(val) or abs(val) > HARD_MAX_FUNDING_RATE_ABS:
+        raise ValueError(
+            f"Explicit/fallback funding rate ({val!r}) must be finite with |rate| <= {HARD_MAX_FUNDING_RATE_ABS}"
+        )
+    src = str(source or "").strip()
+    if not src:
+        raise ValueError(
+            "Explicit/fallback funding rate requires a non-empty allowlisted source for audit traceability"
+        )
+    if src not in ALLOWED_FUNDING_RATE_FALLBACK_SOURCES:
+        raise ValueError(
+            f"Funding rate source {src!r} is not in ALLOWED_FUNDING_RATE_FALLBACK_SOURCES "
+            f"({sorted(ALLOWED_FUNDING_RATE_FALLBACK_SOURCES)}; #16a)"
+        )
+    if abs(val) <= 1e-12 and src != "binance_funding_rate_verified_zero":
+        raise ValueError(
+            "Explicit/fallback funding rate 0.0 is forbidden without "
+            "source='binance_funding_rate_verified_zero' (fail-closed, #16a)"
+        )
+    return val, src
+
+
+def validate_funding_max_rate_age_ms(max_rate_age_ms: int | None, interval_hours: int) -> int:
+    """Enforce hard upper bound `1 <= max_rate_age_ms <= interval_hours * MS_PER_HOUR` (#16a)."""
+    hard_cap_ms = int(interval_hours * MS_PER_HOUR)
+    if max_rate_age_ms is None:
+        return hard_cap_ms
+    if isinstance(max_rate_age_ms, bool) or not isinstance(max_rate_age_ms, int):
+        raise ValueError(f"max_rate_age_ms must be a positive int, got {max_rate_age_ms!r}")
+    if max_rate_age_ms <= 0 or max_rate_age_ms > hard_cap_ms:
+        raise ValueError(
+            f"max_rate_age_ms ({max_rate_age_ms}) must be in 1..{hard_cap_ms} "
+            f"(1 funding interval hard ceiling, #16a)"
+        )
+    return max_rate_age_ms
+
+
+def validate_adl_risk_max_age_sec(max_age_sec: float) -> float:
+    """Enforce hard upper bound `0 < max_age_sec <= HARD_MAX_ADL_RISK_AGE_SEC` (#17)."""
+    if isinstance(max_age_sec, bool) or not isinstance(max_age_sec, (int, float)) or not math.isfinite(max_age_sec):
+        raise ValueError(f"max_age_sec must be finite > 0, got {max_age_sec!r}")
+    val = float(max_age_sec)
+    if val <= 0.0 or val > HARD_MAX_ADL_RISK_AGE_SEC:
+        raise ValueError(
+            f"max_age_sec ({val}) must be in (0, {HARD_MAX_ADL_RISK_AGE_SEC}] "
+            "(hard ADL freshness ceiling, #17)"
+        )
+    return val
 
 
 class MissingFundingDataError(ValueError):
@@ -212,8 +284,13 @@ class FundingTracker:
         self._adl_risk_cache: dict[str, str] = {}
         self._adl_risk_updated_by_symbol: dict[str, datetime] = {}
         self._adl_risk_updated_utc: datetime | None = None
+        self._adl_snapshot_generation: int = 0
         self._init_db()
         self._load_cache()
+
+    @property
+    def adl_snapshot_generation(self) -> int:
+        return self._adl_snapshot_generation
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path)
@@ -446,6 +523,7 @@ class FundingTracker:
           - Rejects or explicitly marks missing settlement mark prices.
         """
         sched = self.get_schedule(symbol)
+        age_limit_ms = validate_funding_max_rate_age_ms(max_rate_age_ms, sched.funding_interval_hours)
         settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, sched.funding_interval_hours)
         if not settlement_times:
             return 0.0, []
@@ -454,13 +532,9 @@ class FundingTracker:
         effective_rate_source: str | None = None
 
         if fallback_rate is not None:
-            src = str(fallback_rate_source or "").strip()
-            if not src:
-                raise ValueError(
-                    "Explicit fallback_rate requires a non-empty fallback_rate_source for audit traceability"
-                )
-            effective_fallback = float(fallback_rate)
-            effective_rate_source = src
+            effective_fallback, effective_rate_source = validate_explicit_funding_rate(
+                fallback_rate, fallback_rate_source
+            )
         elif sched.last_funding_rate is not None:
             missing_settlements = [
                 ts for ts in settlement_times if not rates_by_ts_ms or ts not in rates_by_ts_ms
@@ -478,12 +552,7 @@ class FundingTracker:
                         f"Refusing future-rate backfill for {symbol}: tracked rate observed at "
                         f"{sched.rate_event_ts_ms} is strictly after settlement {missing_settlements}"
                     )
-                # 2. S7-1: Guard against stale rate reuse across intervals
-                age_limit_ms = (
-                    int(max_rate_age_ms)
-                    if max_rate_age_ms is not None
-                    else int(sched.funding_interval_hours * MS_PER_HOUR)
-                )
+                # 2. S7-1 + #16a: Guard against stale rate reuse across intervals (hard capped at 1 interval)
                 for ts in missing_settlements:
                     age_ms = ts - sched.rate_event_ts_ms
                     if age_ms > age_limit_ms:
@@ -544,31 +613,26 @@ class FundingTracker:
         max_rate_age_ms: int | None = None,
     ) -> "ExpectedFundingEstimate":
         """
-        Compute expected funding cost snapshot for accounting at entry (Batch 1 / 1b #16a):
+        Compute expected funding cost snapshot for accounting at entry (Batch 1 / 1b / 1c #16a):
           - Uses fresh tracked `@markPrice` funding rate (`sched.last_funding_rate` with valid non-NULL,
-            non-stale `rate_event_ts_ms`) or an explicitly provided audited rate — NEVER silently fabricates
-            0.0 or reuses a stale / NULL-timestamp rate.
+            non-stale `rate_event_ts_ms`, hard-capped `max_rate_age_ms <= 1 interval`) or an explicitly
+            provided allowlisted non-zero rate (`binance_funding_rate_verified_zero` required for 0.0).
           - High-funding-rate entry rejection filtering is intentionally NOT performed here (deferred to EXP-02).
         """
         sym = symbol.upper().strip()
         sched = self.get_schedule(sym)
         interval_hours = sched.funding_interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS
+        age_limit_ms = validate_funding_max_rate_age_ms(max_rate_age_ms, interval_hours)
         hold_ms = max(0, int(expected_hold_minutes)) * 60_000
         settlements = list_funding_timestamps_ms(
             entry_ts_ms=entry_ts_ms,
             exit_ts_ms=entry_ts_ms + hold_ms,
             interval_hours=interval_hours,
         )
-        age_limit_ms = (
-            int(max_rate_age_ms)
-            if max_rate_age_ms is not None
-            else int(interval_hours * MS_PER_HOUR)
-        )
         rate: float | None
         rate_source: str
-        if explicit_rate is not None and math.isfinite(explicit_rate):
-            rate = float(explicit_rate)
-            rate_source = str(explicit_rate_source or "explicit_rate").strip() or "explicit_rate"
+        if explicit_rate is not None:
+            rate, rate_source = validate_explicit_funding_rate(explicit_rate, explicit_rate_source)
         elif sched.last_funding_rate is not None and math.isfinite(sched.last_funding_rate):
             # #16a: Enforce non-NULL timestamp & freshness on tracked rate (no silent stale reuse)
             if sched.rate_event_ts_ms is None or sched.rate_event_ts_ms <= 0:
@@ -621,6 +685,14 @@ class FundingTracker:
             rate_source=rate_source,
         )
 
+    def evict_adl_risk_rating(self, symbol: str) -> None:
+        """Immediately evict a symbol's cached ADL rating fail-closed (e.g. on invalid rating, #17)."""
+        sym = str(symbol).upper().strip()
+        if sym:
+            self._adl_risk_cache.pop(sym, None)
+            self._adl_risk_updated_by_symbol.pop(sym, None)
+            self._adl_snapshot_generation += 1
+
     def update_adl_risk_ratings(
         self,
         ratings: Mapping[str, str],
@@ -630,8 +702,11 @@ class FundingTracker:
     ) -> int:
         """
         Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings with per-symbol timestamps.
-        When `full_snapshot=True` (REST refresh), evicts symbols absent from the snapshot and clears
-        the entire cache on an empty response so stale `'low'` ratings can NEVER survive (#17).
+        #17 Fail-Closed Guarantees:
+          - When `full_snapshot=True` (REST refresh), evicts absent symbols and clears the entire cache on
+            empty response, bumping `adl_snapshot_generation` so downstream simulator caches clear in lockstep.
+          - When ANY invalid rating is encountered, IMMEDIATELY evicts the affected symbol (or clears the
+            entire cache on `full_snapshot=True`) BEFORE raising ValueError so stale `'low'` can NEVER survive!
         """
         ts_now = updated_at_utc or datetime.now(timezone.utc)
         if ts_now.tzinfo is None:
@@ -639,20 +714,37 @@ class FundingTracker:
         ts_now = ts_now.astimezone(timezone.utc)
 
         validated: dict[str, str] = {}
+        invalid_syms: list[tuple[str, Any]] = []
         for raw_sym, raw_rating in ratings.items():
             sym = str(raw_sym).upper().strip()
             if not sym:
                 continue
             rating = str(raw_rating).strip().lower()
             if rating not in ALLOWED_ADL_RISK_RATINGS:
-                raise ValueError(
-                    f"Invalid ADL rating {raw_rating!r} for {sym}; allowed={sorted(ALLOWED_ADL_RISK_RATINGS)}"
-                )
-            validated[sym] = rating
+                invalid_syms.append((sym, raw_rating))
+            else:
+                validated[sym] = rating
+
+        if invalid_syms:
+            if full_snapshot:
+                self._adl_risk_cache.clear()
+                self._adl_risk_updated_by_symbol.clear()
+                self._adl_risk_updated_utc = None
+            else:
+                for bad_sym, _ in invalid_syms:
+                    self._adl_risk_cache.pop(bad_sym, None)
+                    self._adl_risk_updated_by_symbol.pop(bad_sym, None)
+            self._adl_snapshot_generation += 1
+            bad_sym, bad_val = invalid_syms[0]
+            raise ValueError(
+                f"Invalid ADL rating {bad_val!r} for {bad_sym} (stale rating evicted fail-closed, #17); "
+                f"allowed={sorted(ALLOWED_ADL_RISK_RATINGS)}"
+            )
 
         if full_snapshot:
             self._adl_risk_cache.clear()
             self._adl_risk_updated_by_symbol.clear()
+            self._adl_snapshot_generation += 1
             if not validated:
                 self._adl_risk_updated_utc = None
                 return 0
@@ -678,11 +770,10 @@ class FundingTracker:
         max_age_sec: float = DEFAULT_ADL_RISK_MAX_AGE_SEC,
     ) -> str | None:
         """
-        Return cached ADL risk rating ONLY if fresh (`age <= max_age_sec`, default 3600s = 2x Binance's
-        30m `/fapi/v1/symbolAdlRisk` cadence). Expired or missing timestamps return `None` fail-closed (#17).
+        Return cached ADL risk rating ONLY if fresh (`0 < age <= max_age_sec <= HARD_MAX_ADL_RISK_AGE_SEC`).
+        Expired or missing timestamps return `None` fail-closed (#17).
         """
-        if isinstance(max_age_sec, bool) or not math.isfinite(max_age_sec) or max_age_sec <= 0.0:
-            raise ValueError(f"max_age_sec must be finite > 0, got {max_age_sec!r}")
+        eff_max_age = validate_adl_risk_max_age_sec(max_age_sec)
         sym = symbol.upper().strip()
         rating = self._adl_risk_cache.get(sym)
         if rating is None:
@@ -695,7 +786,7 @@ class FundingTracker:
             ref_now = ref_now.replace(tzinfo=timezone.utc)
         ref_now = ref_now.astimezone(timezone.utc)
         age_sec = (ref_now - updated_at).total_seconds()
-        if age_sec > float(max_age_sec) or age_sec < -300.0:
+        if age_sec > eff_max_age or age_sec < -300.0:
             return None
         return rating
 

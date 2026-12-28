@@ -105,13 +105,13 @@ def _build_synthetic_multi_bucket_events(num_buckets: int = 36) -> tuple[list[Re
         events.append(ReplayEvent(t + timedelta(milliseconds=200), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0070, 4), "qty": 500.0, "is_buyer_maker": True}))
         # Trade AFTER 250ms latency strictly trades through both inc and cand bids
         events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0065, 4), "qty": 500.0, "is_buyer_maker": True}))
-        # Realistic rebound variation across buckets: even buckets hit full TP, odd buckets exit moderately at TTL
-        if b_idx % 2 == 0:
+        # Realistic rebound variation across buckets: 2/3 hit full TP, 1/3 exit moderately at TTL
+        if b_idx % 3 != 0:
             events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.06, 4), "qty": 500.0, "is_buyer_maker": False}))
         else:
-            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
-            events.append(ReplayEvent(t + timedelta(minutes=31), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
-            events.append(ReplayEvent(t + timedelta(minutes=31, milliseconds=300), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31, milliseconds=300), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
 
     return events, buckets
 

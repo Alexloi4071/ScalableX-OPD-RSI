@@ -110,6 +110,8 @@ class ManagedPosition:
     harness_hash: str
     memory_hash: str
     updated_ts_utc: datetime
+    expected_funding_usdt: float | None = None
+    expected_funding_json: str = ""
 
 
 @dataclass(frozen=True)
@@ -182,17 +184,21 @@ class PositionStateMachineStore:
         finally:
             conn.close()
 
-    def get_fresh(self, rollout_id: str) -> ManagedPosition | None:
-        """Read latest committed FSM state directly from SQLite WAL for race-safe checks."""
-        with self._connect() as conn:
-            conn.row_factory = sqlite3.Row
-            row = conn.execute("SELECT * FROM positions WHERE rollout_id = ?", (rollout_id,)).fetchone()
-        if row is None:
-            return self._positions.get(rollout_id)
+    @staticmethod
+    def _row_to_position(row: sqlite3.Row) -> ManagedPosition:
+        keys = set(row.keys())
         opened = datetime.fromisoformat(row["opened_ts_utc"]) if row["opened_ts_utc"] else None
         ttl = datetime.fromisoformat(row["ttl_deadline_utc"]) if row["ttl_deadline_utc"] else None
         updated = datetime.fromisoformat(row["updated_ts_utc"])
-        pos = ManagedPosition(
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        exp_val = (
+            float(row["expected_funding_usdt"])
+            if ("expected_funding_usdt" in keys and row["expected_funding_usdt"] is not None)
+            else None
+        )
+        exp_json = str(row["expected_funding_json"] or "") if "expected_funding_json" in keys else ""
+        return ManagedPosition(
             rollout_id=str(row["rollout_id"]),
             symbol=str(row["symbol"]),
             state=PositionState(str(row["state"])),
@@ -208,7 +214,18 @@ class PositionStateMachineStore:
             harness_hash=str(row["harness_hash"]),
             memory_hash=str(row["memory_hash"]),
             updated_ts_utc=updated,
+            expected_funding_usdt=exp_val,
+            expected_funding_json=exp_json,
         )
+
+    def get_fresh(self, rollout_id: str) -> ManagedPosition | None:
+        """Read latest committed FSM state directly from SQLite WAL for race-safe checks."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM positions WHERE rollout_id = ?", (rollout_id,)).fetchone()
+        if row is None:
+            return self._positions.get(rollout_id)
+        pos = self._row_to_position(row)
         self._positions[rollout_id] = pos
         return pos
 
@@ -220,8 +237,9 @@ class PositionStateMachineStore:
                     INSERT INTO positions (
                         rollout_id, symbol, state, side, entry_price, qty, notional_usdt,
                         tp_price, sl_price, opened_ts_utc, ttl_deadline_utc,
-                        strategy_version, harness_hash, memory_hash, updated_ts_utc
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        strategy_version, harness_hash, memory_hash,
+                        expected_funding_usdt, expected_funding_json, updated_ts_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pos.rollout_id,
@@ -238,6 +256,8 @@ class PositionStateMachineStore:
                         pos.strategy_version,
                         pos.harness_hash,
                         pos.memory_hash,
+                        pos.expected_funding_usdt,
+                        pos.expected_funding_json,
                         pos.updated_ts_utc.astimezone(timezone.utc).isoformat(),
                     ),
                 )
@@ -258,6 +278,8 @@ class PositionStateMachineStore:
                     sl_price = ?,
                     opened_ts_utc = ?,
                     ttl_deadline_utc = ?,
+                    expected_funding_usdt = ?,
+                    expected_funding_json = ?,
                     updated_ts_utc = ?
                 WHERE rollout_id = ?
                 """,
@@ -270,11 +292,62 @@ class PositionStateMachineStore:
                     pos.sl_price,
                     pos.opened_ts_utc.astimezone(timezone.utc).isoformat() if pos.opened_ts_utc else None,
                     pos.ttl_deadline_utc.astimezone(timezone.utc).isoformat() if pos.ttl_deadline_utc else None,
+                    pos.expected_funding_usdt,
+                    pos.expected_funding_json,
                     pos.updated_ts_utc.astimezone(timezone.utc).isoformat(),
                     pos.rollout_id,
                 ),
             )
             conn.commit()
+
+    def set_expected_funding(
+        self,
+        rollout_id: str,
+        expected_funding: Mapping[str, Any],
+        now_utc: datetime,
+    ) -> ManagedPosition:
+        """Durably persist expected_funding_at_entry into SQLite positions table so crash before exit never loses it (#16a)."""
+        import math
+
+        cur = self.get_fresh(rollout_id)
+        if cur is None:
+            raise KeyError(f"Unknown rollout_id={rollout_id!r}")
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        exp_json = json.dumps(dict(expected_funding), sort_keys=True, ensure_ascii=False)
+        exp_usdt: float | None = None
+        cand_val = expected_funding.get("expected_settlement_funding_usdt")
+        if cand_val is None:
+            cand_val = expected_funding.get("prorata_funding_usdt")
+        if cand_val is not None and not isinstance(cand_val, bool):
+            try:
+                num = float(cand_val)
+                if math.isfinite(num):
+                    exp_usdt = num
+            except (TypeError, ValueError):
+                pass
+        updated = ManagedPosition(
+            rollout_id=cur.rollout_id,
+            symbol=cur.symbol,
+            state=cur.state,
+            side=cur.side,
+            entry_price=cur.entry_price,
+            qty=cur.qty,
+            notional_usdt=cur.notional_usdt,
+            tp_price=cur.tp_price,
+            sl_price=cur.sl_price,
+            opened_ts_utc=cur.opened_ts_utc,
+            ttl_deadline_utc=cur.ttl_deadline_utc,
+            strategy_version=cur.strategy_version,
+            harness_hash=cur.harness_hash,
+            memory_hash=cur.memory_hash,
+            updated_ts_utc=now_utc,
+            expected_funding_usdt=exp_usdt,
+            expected_funding_json=exp_json,
+        )
+        self._update_position(updated)
+        self._positions[rollout_id] = updated
+        return updated
 
     def create_placing(
         self,
@@ -367,6 +440,8 @@ class PositionStateMachineStore:
             harness_hash=cur.harness_hash,
             memory_hash=cur.memory_hash,
             updated_ts_utc=now_utc,
+            expected_funding_usdt=cur.expected_funding_usdt,
+            expected_funding_json=cur.expected_funding_json,
         )
         # DB-first write so failed persistence never mutates in-memory FSM state
         self._update_position(candidate)
@@ -399,6 +474,8 @@ class PositionStateMachineStore:
             harness_hash=cur.harness_hash,
             memory_hash=cur.memory_hash,
             updated_ts_utc=now_utc,
+            expected_funding_usdt=cur.expected_funding_usdt,
+            expected_funding_json=cur.expected_funding_json,
         )
         self._update_position(candidate)
         self._positions[rollout_id] = candidate
@@ -469,28 +546,8 @@ class PositionStateMachineStore:
         stuck_ids: list[str] = []
 
         for row in rows:
-            opened = datetime.fromisoformat(row["opened_ts_utc"]) if row["opened_ts_utc"] else None
-            ttl = datetime.fromisoformat(row["ttl_deadline_utc"]) if row["ttl_deadline_utc"] else None
-            updated = datetime.fromisoformat(row["updated_ts_utc"])
-            if updated.tzinfo is None:
-                updated = updated.replace(tzinfo=timezone.utc)
-            pos = ManagedPosition(
-                rollout_id=str(row["rollout_id"]),
-                symbol=str(row["symbol"]),
-                state=PositionState(str(row["state"])),
-                side=str(row["side"]),
-                entry_price=float(row["entry_price"]) if row["entry_price"] is not None else None,
-                qty=float(row["qty"]) if row["qty"] is not None else None,
-                notional_usdt=float(row["notional_usdt"]) if row["notional_usdt"] is not None else None,
-                tp_price=float(row["tp_price"]) if row["tp_price"] is not None else None,
-                sl_price=float(row["sl_price"]) if row["sl_price"] is not None else None,
-                opened_ts_utc=opened,
-                ttl_deadline_utc=ttl,
-                strategy_version=str(row["strategy_version"]),
-                harness_hash=str(row["harness_hash"]),
-                memory_hash=str(row["memory_hash"]),
-                updated_ts_utc=updated,
-            )
+            pos = self._row_to_position(row)
+            updated = pos.updated_ts_utc
             new_map[pos.rollout_id] = pos
             recovered.append(pos)
             if pos.state == PositionState.IN_POSITION and pos.ttl_deadline_utc is not None:
@@ -835,6 +892,18 @@ class StrategyExecutionCoordinator:
 
             assert pos.entry_price is not None and pos.qty is not None
             opened = pos.opened_ts_utc or pos.updated_ts_utc
+            effective_meta: dict[str, Any] | None = dict(metadata) if metadata is not None else None
+            if (
+                (effective_meta is None or "expected_funding_at_entry" not in effective_meta)
+                and pos.expected_funding_json
+            ):
+                try:
+                    parsed_exp = json.loads(pos.expected_funding_json)
+                    if isinstance(parsed_exp, dict):
+                        effective_meta = dict(effective_meta or {})
+                        effective_meta["expected_funding_at_entry"] = parsed_exp
+                except Exception:
+                    pass
             log_kwargs = dict(
                 rollout_id=rollout_id,
                 symbol=pos.symbol,
@@ -853,7 +922,7 @@ class StrategyExecutionCoordinator:
                 execution_mode=self.order_guard.execution_mode.value,
                 fallback_funding_rate=fallback_funding_rate,
                 fallback_funding_source=fallback_funding_source,
-                metadata=metadata,
+                metadata=effective_meta,
             )
             if hasattr(self.rollout_logger, "log_rollout_idempotent"):
                 rec, already_existed = self.rollout_logger.log_rollout_idempotent(**log_kwargs)

@@ -63,14 +63,33 @@ def compute_rollout_row_hmac(
     return_pct: float,
     execution_mode: str,
     hmac_key: bytes,
+    trade_date_cst: str = "",
+    trade_date_utc: str = "",
+    entry_ts_utc: str = "",
+    exit_ts_utc: str = "",
+    bucket_window_id: str = "",
+    row_seq: int = 0,
+    prev_row_hmac: str = "GENESIS",
 ) -> str:
-    """Compute external-keyed HMAC-SHA256 authenticating a persisted SQLite rollout row (#38)."""
+    """
+    Compute external-keyed chained HMAC-SHA256 authenticating a persisted SQLite rollout row (#38):
+      - Binds ALL economic columns AND `trade_date_cst`/`trade_date_utc`/`entry_ts_utc`/`exit_ts_utc`/
+        `bucket_window_id` so rewriting dates across 10 days to unlock canary is immediately detected!
+      - Chains `(row_seq, prev_row_hmac)` so deleting interior/first losing rows breaks continuity!
+    """
     import hashlib
     import hmac
 
     payload = json.dumps(
         {
             "rollout_id": str(rollout_id),
+            "trade_date_cst": str(trade_date_cst).strip(),
+            "trade_date_utc": str(trade_date_utc).strip(),
+            "entry_ts_utc": str(entry_ts_utc).strip(),
+            "exit_ts_utc": str(exit_ts_utc).strip(),
+            "bucket_window_id": str(bucket_window_id).strip(),
+            "row_seq": int(row_seq),
+            "prev_row_hmac": str(prev_row_hmac).strip(),
             "symbol": str(symbol).upper().strip(),
             "side": str(side).upper().strip(),
             "entry_price": round(float(entry_price), 8),
@@ -89,6 +108,77 @@ def compute_rollout_row_hmac(
         allow_nan=False,
     ).encode("utf-8")
     return hmac.new(hmac_key, b"rollout_row|" + payload, hashlib.sha256).hexdigest()
+
+
+def compute_rollout_anchor_hmac(
+    *,
+    row_count: int,
+    last_row_seq: int,
+    tail_row_hmac: str,
+    cumulative_net_pnl_usdt: float,
+    hmac_key: bytes,
+) -> str:
+    """Compute external-keyed HMAC-SHA256 over the monotonic rollout-chain tail anchor (#38)."""
+    import hashlib
+    import hmac
+
+    payload = json.dumps(
+        {
+            "row_count": int(row_count),
+            "last_row_seq": int(last_row_seq),
+            "tail_row_hmac": str(tail_row_hmac).strip(),
+            "cumulative_net_pnl_usdt": round(float(cumulative_net_pnl_usdt), 8),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hmac.new(hmac_key, b"rollout_anchor|" + payload, hashlib.sha256).hexdigest()
+
+
+def rollout_external_anchor_path(db_path: Path | str) -> Path:
+    """Return the external monotonic rollout anchor path outside the repository workspace (#38)."""
+    import hashlib
+    from rsi_core.judge import default_registry_anchors_dir
+
+    key = hashlib.sha256(str(Path(db_path).resolve()).encode("utf-8")).hexdigest()[:24]
+    return default_registry_anchors_dir() / f"rollout_anchor_{key}.json"
+
+
+def write_rollout_external_anchor(
+    db_path: Path | str,
+    *,
+    row_count: int,
+    last_row_seq: int,
+    tail_row_hmac: str,
+    cumulative_net_pnl_usdt: float,
+    hmac_key: bytes,
+) -> Path:
+    """Atomically persist the external-keyed monotonic rollout tail anchor outside workspace (#38)."""
+    ap = rollout_external_anchor_path(db_path)
+    ap.parent.mkdir(parents=True, exist_ok=True)
+    anchor_hmac = compute_rollout_anchor_hmac(
+        row_count=row_count,
+        last_row_seq=last_row_seq,
+        tail_row_hmac=tail_row_hmac,
+        cumulative_net_pnl_usdt=cumulative_net_pnl_usdt,
+        hmac_key=hmac_key,
+    )
+    payload = {
+        "db_path": str(Path(db_path).resolve()),
+        "row_count": int(row_count),
+        "last_row_seq": int(last_row_seq),
+        "tail_row_hmac": str(tail_row_hmac).strip(),
+        "cumulative_net_pnl_usdt": round(float(cumulative_net_pnl_usdt), 8),
+        "anchor_hmac": anchor_hmac,
+    }
+    tmp = ap.with_name(f".{ap.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, ap)
+    return ap
 
 
 def validate_rollout_id(rollout_id: str) -> str:
@@ -121,6 +211,8 @@ CREATE TABLE IF NOT EXISTS positions (
     strategy_version TEXT NOT NULL,
     harness_hash TEXT NOT NULL,
     memory_hash TEXT NOT NULL,
+    expected_funding_usdt REAL,
+    expected_funding_json TEXT NOT NULL DEFAULT '',
     updated_ts_utc TEXT NOT NULL
 );
 """
@@ -158,7 +250,20 @@ CREATE TABLE IF NOT EXISTS rollouts (
     memory_hash TEXT NOT NULL,
     risk_limits_hash TEXT NOT NULL DEFAULT '',
     execution_mode TEXT NOT NULL DEFAULT 'sandbox',
+    row_seq INTEGER NOT NULL DEFAULT 0,
+    prev_row_hmac TEXT NOT NULL DEFAULT '',
     row_hmac TEXT NOT NULL DEFAULT ''
+);
+"""
+
+ROLLOUT_ANCHOR_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS rollout_chain_anchor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    row_count INTEGER NOT NULL,
+    last_row_seq INTEGER NOT NULL,
+    tail_row_hmac TEXT NOT NULL,
+    cumulative_net_pnl_usdt REAL NOT NULL,
+    anchor_hmac TEXT NOT NULL
 );
 """
 
@@ -170,6 +275,17 @@ CREATE TABLE IF NOT EXISTS reconcile_logs (
     detail_json TEXT
 );
 """
+
+
+def _ensure_position_columns(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(positions)").fetchall()}
+    migrations = [
+        ("expected_funding_usdt", "ALTER TABLE positions ADD COLUMN expected_funding_usdt REAL"),
+        ("expected_funding_json", "ALTER TABLE positions ADD COLUMN expected_funding_json TEXT NOT NULL DEFAULT ''"),
+    ]
+    for col, ddl in migrations:
+        if col not in cols:
+            conn.execute(ddl)
 
 
 def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
@@ -195,6 +311,8 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
             "execution_mode",
             "ALTER TABLE rollouts ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sandbox'",
         ),
+        ("row_seq", "ALTER TABLE rollouts ADD COLUMN row_seq INTEGER NOT NULL DEFAULT 0"),
+        ("prev_row_hmac", "ALTER TABLE rollouts ADD COLUMN prev_row_hmac TEXT NOT NULL DEFAULT ''"),
         ("row_hmac", "ALTER TABLE rollouts ADD COLUMN row_hmac TEXT NOT NULL DEFAULT ''"),
     ]
     for col, ddl in migrations:
@@ -203,7 +321,7 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
 
 
 def init_state_db(db_path: Path | str) -> Path:
-    """Initialize all 5 canonical SQLite WAL tables defined in GEMINI.md §6.1."""
+    """Initialize all canonical SQLite WAL tables defined in GEMINI.md §6.1 (+ #38 rollout_chain_anchor)."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as conn:
@@ -211,8 +329,10 @@ def init_state_db(db_path: Path | str) -> Path:
         conn.execute("PRAGMA synchronous=FULL;")
         conn.execute(ACCOUNT_STATE_TABLE_SQL)
         conn.execute(POSITIONS_TABLE_SQL)
+        _ensure_position_columns(conn)
         conn.execute(ROLLOUTS_TABLE_SQL)
         _ensure_rollout_columns(conn)
+        conn.execute(ROLLOUT_ANCHOR_TABLE_SQL)
         conn.execute(FUNDING_TABLE_SQL)
         conn.execute(RECONCILE_LOGS_TABLE_SQL)
         conn.commit()
@@ -540,29 +660,73 @@ class RolloutLogger:
             os.fsync(fh.fileno())
 
         try:
-            from rsi_core.judge import resolve_registry_hmac_key
+            from rsi_core.judge import require_registry_hmac_key
 
-            hmac_key = resolve_registry_hmac_key(create_if_missing=True)
-            assert hmac_key is not None
+            hmac_key = require_registry_hmac_key()
             return_pct = (record.net_pnl_usdt / record.notional_usdt) if record.notional_usdt > 0.0 else 0.0
-            row_hmac = compute_rollout_row_hmac(
-                rollout_id=record.rollout_id,
-                symbol=record.symbol,
-                side=record.side,
-                entry_price=record.entry_price,
-                exit_price=record.exit_price,
-                qty=record.qty,
-                notional_usdt=record.notional_usdt,
-                gross_pnl_usdt=record.gross_pnl_usdt,
-                fee_usdt=record.fee_usdt,
-                funding_usdt=record.funding_usdt,
-                net_pnl_usdt=record.net_pnl_usdt,
-                return_pct=return_pct,
-                execution_mode=record.execution_mode,
-                hmac_key=hmac_key,
-            )
-            with self._connect() as conn:
+            conn = sqlite3.connect(self.db_path, timeout=15.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=FULL;")
+                conn.execute("PRAGMA busy_timeout=10000;")
+                conn.execute("BEGIN IMMEDIATE;")
                 _ensure_rollout_columns(conn)
+                conn.execute(ROLLOUT_ANCHOR_TABLE_SQL)
+
+                anchor_row = conn.execute(
+                    "SELECT row_count, last_row_seq, tail_row_hmac, cumulative_net_pnl_usdt, anchor_hmac "
+                    "FROM rollout_chain_anchor WHERE id = 1"
+                ).fetchone()
+                if anchor_row is not None:
+                    prev_count = int(anchor_row[0])
+                    prev_seq = int(anchor_row[1])
+                    prev_hmac = str(anchor_row[2]).strip()
+                    prev_cum_pnl = float(anchor_row[3])
+                else:
+                    existing_cnt_row = conn.execute("SELECT COUNT(*) FROM rollouts").fetchone()
+                    existing_cnt = int(existing_cnt_row[0] or 0) if existing_cnt_row is not None else 0
+                    if existing_cnt > 0:
+                        raise ValueError(
+                            "rollout_chain_anchor missing while rollouts table is non-empty (tamper detected, #38)"
+                        )
+                    prev_count = 0
+                    prev_seq = 0
+                    prev_hmac = "GENESIS"
+                    prev_cum_pnl = 0.0
+
+                new_seq = prev_seq + 1
+                new_count = prev_count + 1
+                new_cum_pnl = round(prev_cum_pnl + float(record.net_pnl_usdt), 8)
+                row_hmac = compute_rollout_row_hmac(
+                    rollout_id=record.rollout_id,
+                    trade_date_cst=record.trade_date_cst,
+                    trade_date_utc=record.trade_date_utc,
+                    entry_ts_utc=record.entry_ts_utc,
+                    exit_ts_utc=record.exit_ts_utc,
+                    bucket_window_id=record.bucket_window_id,
+                    row_seq=new_seq,
+                    prev_row_hmac=prev_hmac,
+                    symbol=record.symbol,
+                    side=record.side,
+                    entry_price=record.entry_price,
+                    exit_price=record.exit_price,
+                    qty=record.qty,
+                    notional_usdt=record.notional_usdt,
+                    gross_pnl_usdt=record.gross_pnl_usdt,
+                    fee_usdt=record.fee_usdt,
+                    funding_usdt=record.funding_usdt,
+                    net_pnl_usdt=record.net_pnl_usdt,
+                    return_pct=return_pct,
+                    execution_mode=record.execution_mode,
+                    hmac_key=hmac_key,
+                )
+                new_anchor_hmac = compute_rollout_anchor_hmac(
+                    row_count=new_count,
+                    last_row_seq=new_seq,
+                    tail_row_hmac=row_hmac,
+                    cumulative_net_pnl_usdt=new_cum_pnl,
+                    hmac_key=hmac_key,
+                )
                 conn.execute(
                     """
                     INSERT INTO rollouts (
@@ -573,8 +737,8 @@ class RolloutLogger:
                         expected_funding_usdt, expected_funding_json,
                         net_pnl_usdt, return_pct, r_multiple,
                         bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash,
-                        execution_mode, row_hmac
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        execution_mode, row_seq, prev_row_hmac, row_hmac
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.rollout_id,
@@ -608,10 +772,41 @@ class RolloutLogger:
                         record.memory_hash,
                         record.risk_limits_hash,
                         record.execution_mode,
+                        new_seq,
+                        prev_hmac,
                         row_hmac,
                     ),
                 )
-                conn.commit()
+                conn.execute(
+                    """
+                    INSERT INTO rollout_chain_anchor (
+                        id, row_count, last_row_seq, tail_row_hmac, cumulative_net_pnl_usdt, anchor_hmac
+                    ) VALUES (1, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        row_count = excluded.row_count,
+                        last_row_seq = excluded.last_row_seq,
+                        tail_row_hmac = excluded.tail_row_hmac,
+                        cumulative_net_pnl_usdt = excluded.cumulative_net_pnl_usdt,
+                        anchor_hmac = excluded.anchor_hmac
+                    """,
+                    (new_count, new_seq, row_hmac, new_cum_pnl, new_anchor_hmac),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+            finally:
+                conn.close()
+
+            write_rollout_external_anchor(
+                self.db_path,
+                row_count=new_count,
+                last_row_seq=new_seq,
+                tail_row_hmac=row_hmac,
+                cumulative_net_pnl_usdt=new_cum_pnl,
+                hmac_key=hmac_key,
+            )
         except sqlite3.IntegrityError as exc:
             tmp_json.unlink(missing_ok=True)
             raise ValueError(

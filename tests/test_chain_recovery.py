@@ -41,7 +41,7 @@ def _genuine_passing_outcome(sv: str, hh: str, mh: str, rlh: str):
             "trade_date_cst": b.split("_")[0],
             "trade_date_utc": b.split("_")[0],
             "symbol": "WIFUSDT",
-            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.30,
+            "net_pnl_usdt": 1.10 if i % 2 == 0 else 1.80,
             "strategy_version": sv,
             "harness_hash": hh,
             "memory_hash": mh,

@@ -60,7 +60,7 @@ def _make_rollout(
 def _genuine_gate_outcome(sv: str, hh: str, mh: str, rlh: str):
     buckets = [f"2026-12-{(i // 4) + 1:02d}_B{i % 4}" for i in range(40)]
     inc = [_make_rollout(f"I-{i}", b, b.split("_")[0], "WIFUSDT", -0.20, sv="v1.0.0", hh=hh, mh=mh, rlh=rlh) for i, b in enumerate(buckets)]
-    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.30, sv=sv, hh=hh, mh=mh, rlh=rlh) for i, b in enumerate(buckets)]
+    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.80, sv=sv, hh=hh, mh=mh, rlh=rlh) for i, b in enumerate(buckets)]
     out = judge_paired_rollouts(cand_rollouts=cand, inc_rollouts=inc, locked_bucket_ids=buckets)
     assert out.selected is True
     return out
@@ -217,27 +217,45 @@ def test_r6_chain_atomic_rollback_and_strict_wal_recovery(tmp_path: Path) -> Non
     )
     assert recovered_torn.head_id == "rel-0001"
 
+    from rsi_core.chain import _compute_wal_entry_hmac
+    from rsi_core.judge import require_registry_hmac_key
+
+    def _signed_wal_lines(records: list[dict[str, object]]) -> str:
+        key = require_registry_hmac_key()
+        prev_h = "GENESIS"
+        out: list[str] = []
+        for rec in records:
+            sealed = dict(rec)
+            sealed["wal_prev_hmac"] = prev_h
+            h = _compute_wal_entry_hmac(sealed, hmac_key=key)
+            sealed["wal_hmac"] = h
+            prev_h = h
+            out.append(json.dumps(sealed, sort_keys=True))
+        return "\n".join(out) + "\n"
+
     # 3. Tampered WAL with broken parent_id chain MUST raise ReleaseChainError
     bad_wal = tmp_path / "bad_parent.jsonl"
     bad_wal.write_text(
-        json.dumps({
-            "action": "publish",
-            "release_id": "rel-0000",
-            "parent_id": None,
-            "strategy_version": "v1.0",
-            "harness_hash": real_hh,
-            "risk_limits_hash": real_rlh,
-            "memory_hash": real_mh,
-        }) + "\n"
-        + json.dumps({
-            "action": "publish",
-            "release_id": "rel-0001",
-            "parent_id": "rel-9999",  # broken parent!
-            "strategy_version": "v1.1",
-            "harness_hash": real_hh,
-            "risk_limits_hash": real_rlh,
-            "memory_hash": real_mh,
-        }) + "\n",
+        _signed_wal_lines([
+            {
+                "action": "publish",
+                "release_id": "rel-0000",
+                "parent_id": None,
+                "strategy_version": "v1.0",
+                "harness_hash": real_hh,
+                "risk_limits_hash": real_rlh,
+                "memory_hash": real_mh,
+            },
+            {
+                "action": "publish",
+                "release_id": "rel-0001",
+                "parent_id": "rel-9999",  # broken parent!
+                "strategy_version": "v1.1",
+                "harness_hash": real_hh,
+                "risk_limits_hash": real_rlh,
+                "memory_hash": real_mh,
+            },
+        ]),
         encoding="utf-8",
     )
     with pytest.raises(ReleaseChainError, match="parent"):
@@ -251,33 +269,37 @@ def test_r6_chain_atomic_rollback_and_strict_wal_recovery(tmp_path: Path) -> Non
     # 4. S8-1: Tampered WAL with duplicate release_id MUST raise ReleaseChainError!
     dup_wal = tmp_path / "dup_release_id.jsonl"
     dup_wal.write_text(
-        json.dumps({
-            "action": "publish",
-            "release_id": "rel-0000",
-            "parent_id": None,
-            "strategy_version": "v1.0",
-            "harness_hash": real_hh,
-            "risk_limits_hash": real_rlh,
-            "memory_hash": real_mh,
-        }) + "\n"
-        + json.dumps({
-            "action": "publish",
-            "release_id": "rel-0001",
-            "parent_id": "rel-0000",
-            "strategy_version": "v1.1",
-            "harness_hash": real_hh,
-            "risk_limits_hash": real_rlh,
-            "memory_hash": real_mh,
-        }) + "\n"
-        + json.dumps({
-            "action": "publish",
-            "release_id": "rel-0001",  # duplicate release_id!
-            "parent_id": "rel-0001",
-            "strategy_version": "v1.2",
-            "harness_hash": real_hh,
-            "risk_limits_hash": real_rlh,
-            "memory_hash": real_mh,
-        }) + "\n",
+        _signed_wal_lines([
+            {
+                "action": "publish",
+                "release_id": "rel-0000",
+                "parent_id": None,
+                "strategy_version": "v1.0",
+                "harness_hash": real_hh,
+                "risk_limits_hash": real_rlh,
+                "memory_hash": real_mh,
+            },
+            {
+                "action": "publish",
+                "release_id": "rel-0001",
+                "parent_id": "rel-0000",
+                "strategy_version": "v1.1",
+                "harness_hash": real_hh,
+                "risk_limits_hash": real_rlh,
+                "memory_hash": real_mh,
+                "gate_summary": json.loads(wal.read_text(encoding="utf-8").splitlines()[1])["gate_summary"],
+            },
+            {
+                "action": "publish",
+                "release_id": "rel-0001",  # duplicate release_id!
+                "parent_id": "rel-0001",
+                "strategy_version": "v1.2",
+                "harness_hash": real_hh,
+                "risk_limits_hash": real_rlh,
+                "memory_hash": real_mh,
+                "gate_summary": json.loads(wal.read_text(encoding="utf-8").splitlines()[1])["gate_summary"],
+            },
+        ]),
         encoding="utf-8",
     )
     with pytest.raises(ReleaseChainError, match="(?i)duplicate"):
@@ -348,7 +370,7 @@ def test_r6_weak_gate_paths_blocked_1_bucket_winloss_nan_stats_and_dup_tasks() -
 def test_r6_judge_filters_unlocked_rollouts_and_breaks_each_of_four_gates_individually() -> None:
     buckets = [f"2026-12-{(i // 4) + 1:02d}_B{i % 4}" for i in range(40)]
     inc = [_make_rollout(f"I-{i}", b, b.split("_")[0], "WIFUSDT", 0.10, sv="v1.0.0", rlh="r1") for i, b in enumerate(buckets)]
-    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.30, sv="v1.1.0", rlh="r1") for i, b in enumerate(buckets)]
+    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.80, sv="v1.1.0", rlh="r1") for i, b in enumerate(buckets)]
 
     # 1. Unlocked out-of-window catastrophic rollout MUST be ignored when locked_bucket_ids excludes it
     cand_with_extra = [*cand, _make_rollout("C-OUTSIDE", "2026-12-99_B0", "2026-12-99", "WIFUSDT", -99.0, sv="v1.1.0", rlh="r1")]

@@ -113,7 +113,7 @@ def test_s3_1_empty_candidate_and_low_bucket_coverage_rejected_and_candidate_bou
 
     # (c) Passing outcome binds candidate_id, hashes, locked_bucket_ids_sha256, and decision_digest
     cand_good = [
-        _make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.30, sv="v1.2.0", hh="h_real", mh="m_real", rlh="r_real")
+        _make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.80, sv="v1.2.0", hh="h_real", mh="m_real", rlh="r_real")
         for i, b in enumerate(buckets)
     ]
     meta = UpdateCandidate(
@@ -303,7 +303,7 @@ def test_s3_3_chain_authentic_gate_disk_hashes_torn_tail_reverse_fork_and_mandat
 
     # Genuine passing outcome from judge_paired_rollouts succeeds!
     cand_win = [
-        _make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.30, sv="v1.1.0", hh=real_hh, mh=real_mh, rlh=real_rlh)
+        _make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.80, sv="v1.1.0", hh=real_hh, mh=real_mh, rlh=real_rlh)
         for i, b in enumerate(buckets)
     ]
     genuine_outcome = judge_paired_rollouts(cand_rollouts=cand_win, inc_rollouts=inc_loss, locked_bucket_ids=buckets)
@@ -522,12 +522,12 @@ def test_s3_3_production_evaluate_and_record_release_wires_real_chain(tmp_path: 
         events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": best_bid, "top5_bid_notional_usdt": 150_000.0}))
         events.append(ReplayEvent(t + timedelta(milliseconds=100), "force_order", "WIFUSDT", {"side": "SELL", "notional_usdt": 80_000.0}))
         events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0065, 4), "qty": 500.0, "is_buyer_maker": True}))
-        if b_idx % 2 == 0:
+        if b_idx % 3 != 0:
             events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.06, 4), "qty": 500.0, "is_buyer_maker": False}))
         else:
-            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
-            events.append(ReplayEvent(t + timedelta(minutes=31), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
-            events.append(ReplayEvent(t + timedelta(minutes=31, milliseconds=300), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31, milliseconds=300), "agg_trade", "WIFUSDT", {"price": round(best_bid * 0.996, 4), "qty": 500.0, "is_buyer_maker": False}))
 
     commits_wal = tmp_path / "commits.jsonl"
     mem_dir = tmp_path / "memory"

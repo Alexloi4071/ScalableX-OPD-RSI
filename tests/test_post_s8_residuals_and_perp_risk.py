@@ -63,7 +63,7 @@ def _build_authentic_passing_registry(path: Path) -> Registry:
             "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
             "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
             "bucket_window_id": bid,
-            "net_pnl_usdt": 1.20 if i % 2 == 0 else 1.40,
+            "net_pnl_usdt": 0.80 if i % 2 == 0 else 1.60,
             "strategy_version": "v2.0.0",
             "harness_hash": "h_test",
             "memory_hash": "m_test",

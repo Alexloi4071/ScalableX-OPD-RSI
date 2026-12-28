@@ -37,6 +37,14 @@ def _canonical_json(obj: Any) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+# #12 / #13: Only this exact committed historical rejected baseline may load without keyed row_integrity_hmac.
+# Any other row (or any row carrying trials_count/trials_log or selected/gated fields) MUST carry a valid
+# external-keyed row_integrity_hmac, blocking legacy-downgrade & trials-history reset attacks!
+PINNED_LEGACY_GENESIS_ROWS: dict[str, str] = {
+    "EXP-20261224-01": "257fa662a228514f6f098a8811d9bbfabc2166e7d47d57a937b1999015e54b46",
+}
+
+
 class Registry:
     """
     Manages rsi_core/registry.json with:
@@ -44,8 +52,8 @@ class Registry:
       - Authoritative system-clock `paired_tasks_locked_at` (blocks backdating)
       - Automatic lock stamping when `paired_tasks` is supplied in `add()`
       - Mandatory `evaluation_ts_utc` on `verdict()`
-      - On-read SHA-256 verification of both `paired_tasks_sha256` and `row_integrity_sha256`
-        (legacy pre-S3 rows load backward-compatibly flagged as unverified without mutating history).
+      - On-read SHA-256 + external-keyed HMAC verification (`row_integrity_hmac`)
+      - External monotonic trials-history anchor (outside workspace) blocking deletion or trials reset (#12/#13).
     """
 
     def __init__(
@@ -66,6 +74,8 @@ class Registry:
             self.rows = loaded
         else:
             self.rows = []
+            # If external monotonic anchor already exists for this path, deleting registry.json is tamper!
+            self._verify_against_trials_anchor([])
 
     @staticmethod
     def _validate_paired_tasks(task_ids: Sequence[str]) -> list[str]:
@@ -117,6 +127,113 @@ class Registry:
         msg = f"registry_row|{row_integrity_sha256}".encode("utf-8")
         return _hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
+    def _trials_anchor_path(self) -> Path:
+        from rsi_core.judge import default_registry_anchors_dir
+
+        path_key = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:24]
+        return default_registry_anchors_dir() / f"registry_trials_{path_key}.json"
+
+    @staticmethod
+    def _compute_anchor_hmac(payload: Mapping[str, Any], *, hmac_key: bytes) -> str:
+        import hmac as _hmac
+
+        core = {k: v for k, v in payload.items() if k != "anchor_hmac"}
+        return _hmac.new(hmac_key, b"registry_trials_anchor|" + _canonical_json(core).encode("utf-8"), hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _row_trial_contribution(row: Mapping[str, Any]) -> int:
+        raw = row.get("trials_count")
+        if raw is None:
+            return 1
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+            raise ValueError(f"Corrupt trials_count={raw!r} for {row.get('id')!r}")
+        return max(1, int(raw))
+
+    def _verify_against_trials_anchor(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        import hmac as _hmac
+
+        from rsi_core.judge import resolve_registry_hmac_key
+
+        anchor_path = self._trials_anchor_path()
+        if not anchor_path.exists():
+            return
+        auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
+        if auth_key is None:
+            raise ValueError(
+                f"Registry tamper/key missing: external trials anchor exists at {anchor_path} "
+                "but external HMAC key is unavailable (fail-closed, #12/#13)"
+            )
+        try:
+            anchor = json.loads(anchor_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Corrupt external registry trials anchor at {anchor_path}: {exc}") from None
+        if not isinstance(anchor, dict):
+            raise ValueError(f"Corrupt external registry trials anchor at {anchor_path}")
+        stored_hmac = str(anchor.get("anchor_hmac", "")).strip()
+        expected_hmac = self._compute_anchor_hmac(anchor, hmac_key=auth_key)
+        if len(stored_hmac) != 64 or not _hmac.compare_digest(stored_hmac, expected_hmac):
+            raise ValueError(f"External registry trials anchor HMAC mismatch at {anchor_path} (fail-closed)")
+
+        min_rows = int(anchor.get("row_count", 0))
+        min_total_trials = int(anchor.get("total_trials", 0))
+        per_row_min = anchor.get("per_row_min_trials") or {}
+        if len(rows) < min_rows:
+            raise ValueError(
+                f"Registry tamper detected: historical experiment rows deleted "
+                f"(current={len(rows)} < anchored={min_rows}, #12)"
+            )
+        by_id = {str(r.get("id", "")): r for r in rows}
+        cur_total = sum(self._row_trial_contribution(r) for r in rows)
+        if cur_total < min_total_trials:
+            raise ValueError(
+                f"Registry tamper detected: global trials_count rolled back "
+                f"(current={cur_total} < anchored={min_total_trials}, #12)"
+            )
+        for rid, req_min in per_row_min.items():
+            if rid not in by_id:
+                raise ValueError(
+                    f"Registry tamper detected: anchored experiment {rid!r} deleted from registry (#12)"
+                )
+            cur_contrib = self._row_trial_contribution(by_id[rid])
+            if cur_contrib < int(req_min):
+                raise ValueError(
+                    f"Registry tamper detected: trials history reset for {rid!r} "
+                    f"(current={cur_contrib} < anchored={req_min}, #12)"
+                )
+
+    def _write_trials_anchor(self, rows: Sequence[Mapping[str, Any]], *, hmac_key: bytes) -> None:
+        anchor_path = self._trials_anchor_path()
+        anchor_path.parent.mkdir(parents=True, exist_ok=True)
+        prev_row_count = 0
+        prev_total = 0
+        prev_per_row: dict[str, int] = {}
+        if anchor_path.exists():
+            # Verify existing anchor before updating monotonically
+            self._verify_against_trials_anchor(rows)
+            prev = json.loads(anchor_path.read_text(encoding="utf-8"))
+            prev_row_count = int(prev.get("row_count", 0))
+            prev_total = int(prev.get("total_trials", 0))
+            prev_per_row = {str(k): int(v) for k, v in (prev.get("per_row_min_trials") or {}).items()}
+        cur_per_row = dict(prev_per_row)
+        for r in rows:
+            rid = str(r.get("id", ""))
+            contrib = self._row_trial_contribution(r)
+            cur_per_row[rid] = max(cur_per_row.get(rid, 0), contrib)
+        cur_total = sum(self._row_trial_contribution(r) for r in rows)
+        payload: dict[str, Any] = {
+            "registry_path": str(self.path.resolve()),
+            "row_count": max(prev_row_count, len(rows)),
+            "total_trials": max(prev_total, cur_total),
+            "per_row_min_trials": cur_per_row,
+        }
+        payload["anchor_hmac"] = self._compute_anchor_hmac(payload, hmac_key=hmac_key)
+        tmp = anchor_path.with_name(f".{anchor_path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, anchor_path)
+
     def _verify_rows_on_load(self, rows: Sequence[dict[str, Any]]) -> None:
         import hmac as _hmac
 
@@ -139,8 +256,9 @@ class Registry:
                         f"(stored={stored_tasks_hash!r}, recomputed={expected_tasks_hash!r})"
                     )
             elif tasks:
-                # Legacy row locked before S3 without SHA-256 proof: allow read, mark unverified
-                self.legacy_unverified_ids.add(rid)
+                raise ValueError(
+                    f"Registry tamper detected for {rid!r}: paired_tasks missing paired_tasks_sha256"
+                )
 
             verdict = row.get("verdict")
             is_selected_or_gated = row.get("gate_summary") is not None or (
@@ -156,15 +274,22 @@ class Registry:
                         f"(stored={stored_row_hash!r}, recomputed={expected_row_hash!r})"
                     )
             else:
-                if is_selected_or_gated:
-                    raise ValueError(
-                        f"Registry tamper detected for {rid!r}: missing row_integrity_sha256 on selected/gated row "
-                        "(legacy downgrade blocked)"
-                    )
-                self.legacy_unverified_ids.add(rid)
+                raise ValueError(
+                    f"Registry tamper detected for {rid!r}: missing row_integrity_sha256 "
+                    "(legacy downgrade blocked, #12/#13)"
+                )
 
-            # #13: Keyed HMAC authentication so recomputing unkeyed SHA-256 hashes on disk CANNOT forge a row!
+            # #12 / #13: Keyed HMAC authentication required on ALL rows except the single pinned
+            # immutable historical rejected genesis baseline (`EXP-20261224-01`).
+            # Prevents stripping `row_integrity_hmac` on non-selected/legacy rows to reset `trials_count`!
             stored_row_hmac = row.get("row_integrity_hmac")
+            is_pinned_genesis = (
+                rid in PINNED_LEGACY_GENESIS_ROWS
+                and str(stored_row_hash) == PINNED_LEGACY_GENESIS_ROWS[rid]
+                and "trials_count" not in row
+                and "trials_log" not in row
+                and not is_selected_or_gated
+            )
             if stored_row_hmac is not None:
                 if auth_key is None or not isinstance(stored_row_hmac, str) or len(stored_row_hmac.strip()) != 64:
                     raise ValueError(
@@ -176,11 +301,27 @@ class Registry:
                     raise ValueError(
                         f"Registry tamper detected for {rid!r}: row_integrity_hmac mismatch (forged disk write blocked)"
                     )
-            elif is_selected_or_gated:
+            elif is_pinned_genesis:
+                self.legacy_unverified_ids.add(rid)
+            else:
                 raise ValueError(
-                    f"Registry tamper detected for {rid!r}: missing keyed row_integrity_hmac on selected/gated row "
-                    "(unkeyed SHA-256 forgery blocked)"
+                    f"Registry tamper detected for {rid!r}: missing keyed row_integrity_hmac "
+                    "(unkeyed SHA-256 forgery / legacy trials reset blocked, #12/#13)"
                 )
+
+            # #12: Validate trials_count / trials_log semantic consistency after cryptographic checks
+            if "trials_count" in row:
+                tc_raw = row["trials_count"]
+                if isinstance(tc_raw, bool) or not isinstance(tc_raw, int) or tc_raw < 0:
+                    raise ValueError(f"Registry tamper detected for {rid!r}: invalid trials_count={tc_raw!r}")
+                if "trials_log" in row:
+                    tlog = row["trials_log"]
+                    if not isinstance(tlog, list) or len(tlog) != tc_raw:
+                        raise ValueError(
+                            f"Registry tamper detected for {rid!r}: trials_count ({tc_raw}) != len(trials_log)"
+                        )
+
+        self._verify_against_trials_anchor(rows)
 
     def _now_utc(self) -> dt.datetime:
         ts = self._clock_fn()
@@ -189,14 +330,13 @@ class Registry:
         return ts.astimezone(dt.timezone.utc)
 
     def save(self) -> None:
-        from rsi_core.judge import resolve_registry_hmac_key
+        from rsi_core.judge import require_registry_hmac_key
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=True)
-        assert key is not None
+        key = require_registry_hmac_key(hmac_key=self._hmac_key)
         for row in self.rows:
             rid = str(row.get("id", ""))
-            # Preserve legacy unverified rows untouched unless they were explicitly modified via Registry API
+            # Preserve pinned immutable genesis baseline untouched unless explicitly modified via Registry API
             if rid not in self.legacy_unverified_ids:
                 row_hash = self._row_integrity_sha256(row)
                 row["row_integrity_sha256"] = row_hash
@@ -207,6 +347,7 @@ class Registry:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
+        self._write_trials_anchor(self.rows, hmac_key=key)
 
     def get(self, rid: str) -> dict[str, Any] | None:
         return next((r for r in self.rows if r["id"] == rid), None)
