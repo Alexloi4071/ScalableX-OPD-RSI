@@ -25,6 +25,7 @@ from trading.data.funding_tracker import (
     DEFAULT_FUNDING_INTERVAL_HOURS,
     FUNDING_TABLE_SQL,
     FundingTracker,
+    list_funding_timestamps_ms,
 )
 from trading.harness.kelly_guard import ACCOUNT_STATE_TABLE_SQL, CST
 
@@ -34,6 +35,60 @@ BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"  # Every rollout belongs to the UTC 6h b
 ALLOWED_ROLLOUT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_MAKER_REBATE_RATE_PER_SIDE = 0.0002  # 2 bps per side -> max round-trip rebate = 4 bps (0.04% of notional)
 MAX_OVERRIDE_FUNDING_NOTIONAL_FRACTION = 0.05  # Max |override_funding_usdt| <= 5% of notional_usdt
+# #16a: Strict allowlists blocking arbitrary override_funding_source and unverified 0.0 override on crossed settlements
+ALLOWED_CROSSED_OVERRIDE_FUNDING_SOURCES = frozenset(
+    {
+        "exchange_income_api",
+        "binance_income_api_funding_fee",
+        "exchange_funding_ledger",
+        "binance_income_api_verified_zero",
+    }
+)
+ALLOWED_UNCROSSED_OVERRIDE_FUNDING_SOURCES = ALLOWED_CROSSED_OVERRIDE_FUNDING_SOURCES | frozenset({"test_fixture"})
+
+
+def compute_rollout_row_hmac(
+    *,
+    rollout_id: str,
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    qty: float,
+    notional_usdt: float,
+    gross_pnl_usdt: float,
+    fee_usdt: float,
+    funding_usdt: float,
+    net_pnl_usdt: float,
+    return_pct: float,
+    execution_mode: str,
+    hmac_key: bytes,
+) -> str:
+    """Compute external-keyed HMAC-SHA256 authenticating a persisted SQLite rollout row (#38)."""
+    import hashlib
+    import hmac
+
+    payload = json.dumps(
+        {
+            "rollout_id": str(rollout_id),
+            "symbol": str(symbol).upper().strip(),
+            "side": str(side).upper().strip(),
+            "entry_price": round(float(entry_price), 8),
+            "exit_price": round(float(exit_price), 8),
+            "qty": round(float(qty), 8),
+            "notional_usdt": round(float(notional_usdt), 8),
+            "gross_pnl_usdt": round(float(gross_pnl_usdt), 8),
+            "fee_usdt": round(float(fee_usdt), 8),
+            "funding_usdt": round(float(funding_usdt), 8),
+            "net_pnl_usdt": round(float(net_pnl_usdt), 8),
+            "return_pct": round(float(return_pct), 10),
+            "execution_mode": str(execution_mode).lower().strip(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hmac.new(hmac_key, b"rollout_row|" + payload, hashlib.sha256).hexdigest()
 
 
 def validate_rollout_id(rollout_id: str) -> str:
@@ -91,6 +146,8 @@ CREATE TABLE IF NOT EXISTS rollouts (
     funding_usdt REAL NOT NULL,
     funding_interval_hours INTEGER NOT NULL DEFAULT 8,
     funding_source TEXT NOT NULL DEFAULT '',
+    expected_funding_usdt REAL,
+    expected_funding_json TEXT NOT NULL DEFAULT '',
     net_pnl_usdt REAL NOT NULL,
     return_pct REAL,
     r_multiple REAL NOT NULL,
@@ -100,7 +157,8 @@ CREATE TABLE IF NOT EXISTS rollouts (
     harness_hash TEXT NOT NULL,
     memory_hash TEXT NOT NULL,
     risk_limits_hash TEXT NOT NULL DEFAULT '',
-    execution_mode TEXT NOT NULL DEFAULT 'sandbox'
+    execution_mode TEXT NOT NULL DEFAULT 'sandbox',
+    row_hmac TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -127,6 +185,8 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
         ("exit_price", "ALTER TABLE rollouts ADD COLUMN exit_price REAL"),
         ("qty", "ALTER TABLE rollouts ADD COLUMN qty REAL"),
         ("funding_source", "ALTER TABLE rollouts ADD COLUMN funding_source TEXT NOT NULL DEFAULT ''"),
+        ("expected_funding_usdt", "ALTER TABLE rollouts ADD COLUMN expected_funding_usdt REAL"),
+        ("expected_funding_json", "ALTER TABLE rollouts ADD COLUMN expected_funding_json TEXT NOT NULL DEFAULT ''"),
         (
             "bucket_attribution_rule",
             "ALTER TABLE rollouts ADD COLUMN bucket_attribution_rule TEXT NOT NULL DEFAULT 'exit_ts_utc'",
@@ -135,6 +195,7 @@ def _ensure_rollout_columns(conn: sqlite3.Connection) -> None:
             "execution_mode",
             "ALTER TABLE rollouts ADD COLUMN execution_mode TEXT NOT NULL DEFAULT 'sandbox'",
         ),
+        ("row_hmac", "ALTER TABLE rollouts ADD COLUMN row_hmac TEXT NOT NULL DEFAULT ''"),
     ]
     for col, ddl in migrations:
         if col not in cols:
@@ -344,6 +405,8 @@ class RolloutLogger:
         meta_out.setdefault("bucket_attribution_rule", BUCKET_ATTRIBUTION_RULE)
         meta_out.setdefault("funding_interval_source", sched.interval_source)
 
+        entry_ms = int(entry_ts_utc.timestamp() * 1000)
+        exit_ms = int(exit_ts_utc.timestamp() * 1000)
         if override_funding_usdt is not None:
             ovr_src = str(override_funding_source or "").strip()
             if not ovr_src:
@@ -356,13 +419,31 @@ class RolloutLogger:
                     f"override_funding_usdt ({override_funding_usdt:.6f}) exceeds allowed range "
                     f"[{-max_override_abs:.6f}, +{max_override_abs:.6f}] (5% of notional)"
                 )
+            crossed_settlements = list_funding_timestamps_ms(
+                entry_ms, exit_ms, interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS
+            )
+            if crossed_settlements:
+                if ovr_src not in ALLOWED_CROSSED_OVERRIDE_FUNDING_SOURCES:
+                    raise ValueError(
+                        f"override_funding_source={ovr_src!r} is not allowed on crossed funding settlements "
+                        f"(allowed={sorted(ALLOWED_CROSSED_OVERRIDE_FUNDING_SOURCES)})"
+                    )
+                if abs(float(override_funding_usdt)) <= 1e-12 and ovr_src != "binance_income_api_verified_zero":
+                    raise ValueError(
+                        "override_funding_usdt=0.0 on a crossed funding settlement is forbidden without "
+                        "override_funding_source='binance_income_api_verified_zero' (fail-closed)"
+                    )
+            else:
+                if ovr_src not in ALLOWED_UNCROSSED_OVERRIDE_FUNDING_SOURCES:
+                    raise ValueError(
+                        f"override_funding_source={ovr_src!r} is not in allowed override_funding sources "
+                        f"(allowed={sorted(ALLOWED_UNCROSSED_OVERRIDE_FUNDING_SOURCES)})"
+                    )
             funding_usdt = float(override_funding_usdt)
             funding_events: list[dict[str, Any]] = []
             funding_source = ovr_src
             meta_out["funding_override_source"] = ovr_src
         else:
-            entry_ms = int(entry_ts_utc.timestamp() * 1000)
-            exit_ms = int(exit_ts_utc.timestamp() * 1000)
             funding_usdt, funding_events = self.funding_tracker.compute_position_funding(
                 symbol=sym,
                 notional_usdt=notional_usdt,
@@ -385,6 +466,23 @@ class RolloutLogger:
                     meta_out["funding_mark_price_status"] = "observed"
             else:
                 funding_source = "no_settlement_crossed"
+
+        # #16a: Extract expected_funding_at_entry snapshot for durable SQLite persistence (never JSON-only)
+        exp_funding_raw = meta_out.get("expected_funding_at_entry")
+        exp_funding_usdt: float | None = None
+        exp_funding_json = ""
+        if isinstance(exp_funding_raw, Mapping):
+            exp_funding_json = json.dumps(dict(exp_funding_raw), sort_keys=True, ensure_ascii=False)
+            cand_val = exp_funding_raw.get("expected_settlement_funding_usdt")
+            if cand_val is None:
+                cand_val = exp_funding_raw.get("prorata_funding_usdt")
+            if cand_val is not None and not isinstance(cand_val, bool):
+                try:
+                    num = float(cand_val)
+                    if math.isfinite(num):
+                        exp_funding_usdt = num
+                except (TypeError, ValueError):
+                    pass
 
         # Signed fee_usdt: positive = fee paid; negative = Maker rebate credited (bounded above; NEVER abs(fee)!)
         net_pnl_usdt = gross_pnl_usdt - fee_usdt + funding_usdt
@@ -442,18 +540,41 @@ class RolloutLogger:
             os.fsync(fh.fileno())
 
         try:
+            from rsi_core.judge import resolve_registry_hmac_key
+
+            hmac_key = resolve_registry_hmac_key(create_if_missing=True)
+            assert hmac_key is not None
+            return_pct = (record.net_pnl_usdt / record.notional_usdt) if record.notional_usdt > 0.0 else 0.0
+            row_hmac = compute_rollout_row_hmac(
+                rollout_id=record.rollout_id,
+                symbol=record.symbol,
+                side=record.side,
+                entry_price=record.entry_price,
+                exit_price=record.exit_price,
+                qty=record.qty,
+                notional_usdt=record.notional_usdt,
+                gross_pnl_usdt=record.gross_pnl_usdt,
+                fee_usdt=record.fee_usdt,
+                funding_usdt=record.funding_usdt,
+                net_pnl_usdt=record.net_pnl_usdt,
+                return_pct=return_pct,
+                execution_mode=record.execution_mode,
+                hmac_key=hmac_key,
+            )
             with self._connect() as conn:
                 _ensure_rollout_columns(conn)
-                return_pct = (record.net_pnl_usdt / record.notional_usdt) if record.notional_usdt > 0.0 else 0.0
                 conn.execute(
                     """
                     INSERT INTO rollouts (
                         rollout_id, trade_date_cst, trade_date_utc, bucket_window_id, bucket_attribution_rule,
                         symbol, side, entry_price, exit_price, qty,
                         entry_ts_utc, exit_ts_utc, exit_reason, notional_usdt, gross_pnl_usdt, fee_usdt,
-                        funding_usdt, funding_interval_hours, funding_source, net_pnl_usdt, return_pct, r_multiple,
-                        bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash, execution_mode
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        funding_usdt, funding_interval_hours, funding_source,
+                        expected_funding_usdt, expected_funding_json,
+                        net_pnl_usdt, return_pct, r_multiple,
+                        bucket, reviewed, strategy_version, harness_hash, memory_hash, risk_limits_hash,
+                        execution_mode, row_hmac
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.rollout_id,
@@ -475,6 +596,8 @@ class RolloutLogger:
                         record.funding_usdt,
                         record.funding_interval_hours,
                         record.funding_source,
+                        exp_funding_usdt,
+                        exp_funding_json,
                         record.net_pnl_usdt,
                         return_pct,
                         record.r_multiple,
@@ -485,6 +608,7 @@ class RolloutLogger:
                         record.memory_hash,
                         record.risk_limits_hash,
                         record.execution_mode,
+                        row_hmac,
                     ),
                 )
                 conn.commit()
@@ -525,6 +649,16 @@ class RolloutLogger:
         row_keys = row.keys()
         raw_exec_mode = row["execution_mode"] if "execution_mode" in row_keys else "sandbox"
         exec_mode = normalize_execution_mode(raw_exec_mode if raw_exec_mode is not None else "sandbox")
+        rebuilt_meta = dict(sidecar.get("metadata") or {})
+        if "expected_funding_at_entry" not in rebuilt_meta and "expected_funding_json" in row_keys:
+            raw_exp_json = str(row["expected_funding_json"] or "").strip()
+            if raw_exp_json:
+                try:
+                    parsed_exp = json.loads(raw_exp_json)
+                    if isinstance(parsed_exp, dict):
+                        rebuilt_meta["expected_funding_at_entry"] = parsed_exp
+                except Exception:
+                    pass
         return RolloutRecord(
             rollout_id=str(row["rollout_id"]),
             trade_date_cst=str(row["trade_date_cst"]),
@@ -555,7 +689,7 @@ class RolloutLogger:
             bucket_attribution_rule=str(row["bucket_attribution_rule"] or BUCKET_ATTRIBUTION_RULE),
             execution_mode=exec_mode,
             funding_events=list(sidecar.get("funding_events") or []),
-            metadata=dict(sidecar.get("metadata") or {}),
+            metadata=rebuilt_meta,
         )
 
     def ensure_rollout_json(self, record: RolloutRecord) -> Path:

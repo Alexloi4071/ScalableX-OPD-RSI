@@ -518,10 +518,16 @@ def test_s3_3_production_evaluate_and_record_release_wires_real_chain(tmp_path: 
         bump = (b_idx % 4) * 0.0040
         best_bid = round(0.2000 + bump, 4)
         events.append(ReplayEvent(t, "btc_price", "BTCUSDT", {"price": 95_000.0}))
+        events.append(ReplayEvent(t, "adl_risk", "WIFUSDT", {"adl_risk": "low"}))
         events.append(ReplayEvent(t, "depth", "WIFUSDT", {"best_bid": best_bid, "top5_bid_notional_usdt": 150_000.0}))
         events.append(ReplayEvent(t + timedelta(milliseconds=100), "force_order", "WIFUSDT", {"side": "SELL", "notional_usdt": 80_000.0}))
         events.append(ReplayEvent(t + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": round(best_bid - 0.0065, 4), "qty": 500.0, "is_buyer_maker": True}))
-        events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.06, 4), "qty": 500.0, "is_buyer_maker": False}))
+        if b_idx % 2 == 0:
+            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.06, 4), "qty": 500.0, "is_buyer_maker": False}))
+        else:
+            events.append(ReplayEvent(t + timedelta(minutes=5), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
+            events.append(ReplayEvent(t + timedelta(minutes=31, milliseconds=300), "agg_trade", "WIFUSDT", {"price": round(best_bid * 1.008, 4), "qty": 500.0, "is_buyer_maker": False}))
 
     commits_wal = tmp_path / "commits.jsonl"
     mem_dir = tmp_path / "memory"

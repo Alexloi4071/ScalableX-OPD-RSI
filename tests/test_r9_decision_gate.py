@@ -58,13 +58,7 @@ def test_r9_risk_limits_records_option_a_approval_and_blocks_live_capital(tmp_pa
     #     reject LIVE_CANARY and LIVE_PRODUCTION entry orders while live_capital_unlocked=False,
     #     and allow SANDBOX shadow entries under the same limits.
     def _make_ok_verifier() -> BinanceFuturesModeVerifier:
-        return BinanceFuturesModeVerifier(
-            api_key="k",
-            api_secret="s",
-            transport=lambda m, u, h, t: type(
-                "_R", (), {"status_code": 200, "body": [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]}
-            )(),
-        )
+        return BinanceFuturesModeVerifier(api_key="k", api_secret="s")
 
     with pytest.raises(ValueError, match="ExchangeModeVerifier"):
         OrderGuard.from_config(

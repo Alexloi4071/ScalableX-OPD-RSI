@@ -81,6 +81,16 @@ def _load_rollout_stats(
     risk_pct_per_r: float = 0.025,
     require_live_execution_mode: bool = False,
 ) -> dict[str, Any]:
+    from trading.harness.kelly_guard import audit_rollouts_from_db
+
+    audit_ok, audit_reason, _recomp_eq, _w_rets, _l_rets, _n_rows = audit_rollouts_from_db(
+        db_path,
+        limits=KellyLimits(initial_equity_usdt=initial_equity_usdt, canary_order_usdt=fallback_notional_usdt),
+        require_live_execution_mode=require_live_execution_mode,
+    )
+    if not audit_ok:
+        raise ValueError(f"Rollout DB tamper audit failed in job_0310_recalc_size ({audit_reason}; fail-closed)")
+
     with sqlite3.connect(db_path) as conn:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(rollouts)").fetchall()}
         has_notional = "notional_usdt" in cols and "return_pct" in cols
@@ -115,15 +125,17 @@ def _load_rollout_stats(
         pnl = float(raw_pnl)
         pnls.append(pnl)
 
-        if raw_ret is not None:
-            ret = float(raw_ret)
-        else:
-            notional = (
-                float(raw_notional)
-                if (raw_notional is not None and float(raw_notional) > 0.0)
-                else fallback_notional_usdt
+        notional = (
+            float(raw_notional)
+            if (raw_notional is not None and float(raw_notional) > 0.0)
+            else fallback_notional_usdt
+        )
+        auth_ret = (pnl / notional) if notional > 0.0 else 0.0
+        if raw_ret is not None and abs(float(raw_ret) - auth_ret) > 1e-4:
+            raise ValueError(
+                f"Tampered rollout return_pct detected ({raw_ret!r} != recomputed {auth_ret:.6f}; fail-closed)"
             )
-            ret = pnl / notional if notional > 0.0 else 0.0
+        ret = auth_ret
 
         if ret > 0.0:
             win_returns.append(ret)

@@ -21,7 +21,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from trading.harness.order_guard import OrderGuard
 from trading.harness.rollout_logger import RolloutRecord
@@ -121,7 +121,8 @@ class ModeAExecutionSimulator:
         order_notional_usdt: float | None = None,
         default_funding_rate: float | None = None,
         default_queue_ahead_multiplier: float = 1.0,
-        require_adl_rating: bool = False,
+        require_adl_rating: bool = True,
+        adl_risk_max_age_sec: float = 3600.0,
         on_btc_crash_cb: Callable[[str], None] | None = None,
         on_btc_feed_stall_cb: Callable[[str], None] | None = None,
         on_kill_switch_cb: Callable[[str], None] | None = None,
@@ -158,6 +159,8 @@ class ModeAExecutionSimulator:
             isinstance(default_funding_rate, bool) or not math.isfinite(float(default_funding_rate))
         ):
             raise ValueError(f"default_funding_rate must be finite or None, got {default_funding_rate!r}")
+        if isinstance(adl_risk_max_age_sec, bool) or not math.isfinite(adl_risk_max_age_sec) or adl_risk_max_age_sec <= 0.0:
+            raise ValueError(f"adl_risk_max_age_sec must be finite > 0, got {adl_risk_max_age_sec!r}")
 
         self.params = params
         self.logic = logic
@@ -185,6 +188,7 @@ class ModeAExecutionSimulator:
         )
         self.default_queue_ahead_multiplier = float(default_queue_ahead_multiplier)
         self.require_adl_rating = bool(require_adl_rating)
+        self.adl_risk_max_age_sec = float(adl_risk_max_age_sec)
         self._on_btc_crash_cb = on_btc_crash_cb
         self._on_btc_feed_stall_cb = on_btc_feed_stall_cb
         self._on_kill_switch_cb = on_kill_switch_cb
@@ -215,6 +219,7 @@ class ModeAExecutionSimulator:
         self._last_mark_price: dict[str, float] = {}
         self._last_liquidation_price: dict[str, float] = {}
         self._adl_risk_by_symbol: dict[str, str] = {}
+        self._adl_risk_ts_by_symbol: dict[str, datetime] = {}
         self._expected_funding_by_rollout: dict[str, dict[str, Any]] = {}
         self._last_queue_override: dict[str, float] = {}
         self._last_tp_queue_override: dict[str, float] = {}
@@ -225,12 +230,19 @@ class ModeAExecutionSimulator:
 
         self.completed_rollouts: list[RolloutRecord] = []
 
-    def _resolve_adl_risk_rating(self, sym: str) -> str | None:
+    def _resolve_adl_risk_rating(self, sym: str, now_utc: datetime | None = None) -> str | None:
         key = sym.upper().strip()
+        ref_now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
         if key in self._adl_risk_by_symbol:
-            return self._adl_risk_by_symbol[key]
+            ts_obs = self._adl_risk_ts_by_symbol.get(key)
+            if ts_obs is not None:
+                age_sec = (ref_now - _ensure_utc(ts_obs)).total_seconds()
+                if -300.0 <= age_sec <= self.adl_risk_max_age_sec:
+                    return self._adl_risk_by_symbol[key]
         if self.funding_tracker is not None and hasattr(self.funding_tracker, "get_adl_risk_rating"):
-            return self.funding_tracker.get_adl_risk_rating(key)
+            return self.funding_tracker.get_adl_risk_rating(
+                key, now_utc=ref_now, max_age_sec=self.adl_risk_max_age_sec
+            )
         return None
 
     def exchange_positions_qty(self) -> dict[str, float]:
@@ -517,8 +529,13 @@ class ModeAExecutionSimulator:
         if last_exit is not None and ts <= last_exit:
             return
 
-        # Batch 1 (#17): Production caller genuinely forwards Mark/Last, ADL risk, and liquidation distance!
-        adl_rating = self._resolve_adl_risk_rating(sym)
+        # Batch 1 / 1b (#17): Production caller genuinely forwards Mark/Last, fresh ADL risk, and liquidation distance!
+        from trading.data.funding_tracker import estimate_isolated_1x_liquidation_price
+
+        adl_rating = self._resolve_adl_risk_rating(sym, now_utc=ts)
+        modeled_liq = estimate_isolated_1x_liquidation_price(self._last_best_bid[sym], side="BUY")
+        observed_liq = self._last_liquidation_price.get(sym)
+        eff_liq_price = max(observed_liq, modeled_liq) if observed_liq is not None else modeled_liq
         _, approval, pos = self.logic.evaluate_entry(
             symbol=sym,
             best_bid=self._last_best_bid[sym],
@@ -528,7 +545,7 @@ class ModeAExecutionSimulator:
             mark_price=self._last_mark_price.get(sym),
             last_price=self._last_price.get(sym),
             adl_risk_rating=adl_rating,
-            liquidation_price=self._last_liquidation_price.get(sym),
+            liquidation_price=eff_liq_price,
             require_adl_rating=self.require_adl_rating,
         )
         if approval is not None and not approval.approved and "perpetual_tail_risk_blocked" in approval.reason:
@@ -538,6 +555,7 @@ class ModeAExecutionSimulator:
                     "ts_utc": ts.isoformat(),
                     "reason": approval.reason,
                     "adl_risk_rating": adl_rating,
+                    "liquidation_price": eff_liq_price,
                 }
             )
             return
@@ -567,6 +585,17 @@ class ModeAExecutionSimulator:
                 arrives_at=ts + self.latency_delta,
                 expires_at=ts + timedelta(seconds=self.params.order_resting_timeout_sec),
             )
+
+    def sync_liquidation_prices(self, liq_by_symbol: Mapping[str, float]) -> None:
+        """Update observed exchange liquidation prices from /fapi/v2/positionRisk (#17)."""
+        for raw_sym, raw_px in liq_by_symbol.items():
+            sym = str(raw_sym).upper().strip()
+            try:
+                px = float(raw_px)
+            except (TypeError, ValueError):
+                continue
+            if sym and math.isfinite(px) and px > 0.0:
+                self._last_liquidation_price[sym] = px
 
     def on_timer(self, now_utc: datetime) -> None:
         """Advance time-based expiries, landed cancels, and due TTL exits even without symbol trades."""
@@ -601,12 +630,18 @@ class ModeAExecutionSimulator:
 
             ratings_map = p.get("ratings")
             if isinstance(ratings_map, dict):
+                validated_batch: dict[str, str] = {}
                 for k_sym, k_val in ratings_map.items():
                     norm_r = str(k_val).strip().lower()
                     if norm_r in ALLOWED_ADL_RISK_RATINGS:
-                        self._adl_risk_by_symbol[str(k_sym).upper().strip()] = norm_r
+                        k_norm = str(k_sym).upper().strip()
+                        validated_batch[k_norm] = norm_r
+                        self._adl_risk_by_symbol[k_norm] = norm_r
+                        self._adl_risk_ts_by_symbol[k_norm] = ts
                 if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
-                    self.funding_tracker.update_adl_risk_ratings(self._adl_risk_by_symbol, updated_at_utc=ts)
+                    self.funding_tracker.update_adl_risk_ratings(
+                        validated_batch, updated_at_utc=ts, full_snapshot=bool(p.get("full_snapshot", False))
+                    )
             else:
                 raw_r = p.get("adl_risk", p.get("adl_risk_rating"))
                 if raw_r is not None:
@@ -614,6 +649,7 @@ class ModeAExecutionSimulator:
                     if norm_r not in ALLOWED_ADL_RISK_RATINGS:
                         raise ValueError(f"Invalid adl_risk event value {raw_r!r} for {sym}")
                     self._adl_risk_by_symbol[sym] = norm_r
+                    self._adl_risk_ts_by_symbol[sym] = ts
                     if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
                         self.funding_tracker.update_adl_risk_ratings({sym: norm_r}, updated_at_utc=ts)
             return
@@ -708,6 +744,7 @@ class ModeAExecutionSimulator:
                 norm_r = str(raw_adl).strip().lower()
                 if norm_r in ALLOWED_ADL_RISK_RATINGS:
                     self._adl_risk_by_symbol[sym] = norm_r
+                    self._adl_risk_ts_by_symbol[sym] = ts
             # 1. Execute any due delayed market exits at mark price
             self._execute_due_pending_exits_for_symbol(sym, mp, ts)
             # 2. Check HARD_STOP & TTL_FLATTEN on mark_price (allow_tp=False: Maker TP needs actual trade!)

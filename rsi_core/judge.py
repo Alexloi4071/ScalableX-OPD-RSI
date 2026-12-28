@@ -38,6 +38,9 @@ from rsi_core.statistics import EvaluationResult, UpdateCandidate
 
 DEFAULT_SINGLE_SCALE_USDT = 1.00
 DEFAULT_BUCKET_SCALE_USDT = 3.00
+HARD_MIN_BUCKET_SCALE_USDT = 1.00
+HARD_MAX_BUCKET_SCALE_USDT = 10.00
+HARD_MAX_TOLERANCE_USDT = 1e-6
 DEFAULT_MAX_REGRESSION = 0.01
 HARD_MAX_REGRESSION = 0.01
 HARD_MIN_CONFIDENCE = 0.95
@@ -47,8 +50,15 @@ DEFAULT_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
 HARD_MIN_CANDIDATE_BUCKET_COVERAGE = 0.50
 # 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
 PROVISIONAL_MIN_DSR = 0.95
+# #12: Degenerate near-constant / epsilon-jitter bucket series guardrails
+MIN_DSR_SERIES_STD_USDT = 1e-4
+MIN_DSR_COEFFICIENT_OF_VARIATION = 0.01
 # S7-3: Canonical bucket attribution rule aligned with trading/harness/rollout_logger.py (exit_ts_utc UTC 6h window).
 BUCKET_ATTRIBUTION_RULE = "exit_ts_utc"
+
+# #13: External keyed HMAC configuration (outside Git-tracked rsi_core/)
+REGISTRY_HMAC_KEY_ENV = "RSI_REGISTRY_HMAC_KEY"
+DEFAULT_REGISTRY_HMAC_KEY_PATH = "storage/.registry_hmac.key"
 
 REQUIRED_GATE_NAMES: tuple[str, ...] = (
     "selector_passed",
@@ -60,10 +70,81 @@ REQUIRED_GATE_NAMES: tuple[str, ...] = (
     "non_zero_diff",
     "candidate_non_empty",
     "candidate_bucket_coverage",
+    "deflated_sharpe_passed",
 )
 
 # Module-private runtime HMAC key so hand-crafted GateEvaluationOutcome instances cannot spoof judge_paired_rollouts().
 _JUDGE_SEAL_KEY: bytes = os.urandom(32)
+
+
+def resolve_registry_hmac_key(
+    *,
+    hmac_key: bytes | str | None = None,
+    key_path: str | os.PathLike[str] | None = None,
+    create_if_missing: bool = False,
+) -> bytes | None:
+    """
+    Resolve the external HMAC-SHA256 signing key protecting persisted `registry.json` rows,
+    `gate_summary` proofs, and `rollouts` rows (#13 / #38).
+    Priority:
+      1. Explicit `hmac_key` argument.
+      2. Environment variable `RSI_REGISTRY_HMAC_KEY` (stripped from Codex subprocesses by allowlist).
+      3. Mode-0600 keyfile outside Git-tracked `rsi_core/` (`storage/.registry_hmac.key`).
+      4. When `create_if_missing=False` (verification path), returns `None` if no key exists (fail-closed).
+    """
+    from pathlib import Path
+
+    if hmac_key is not None:
+        if isinstance(hmac_key, bytes):
+            if not hmac_key:
+                raise ValueError("hmac_key bytes must be non-empty")
+            return hmac_key
+        raw_str = str(hmac_key).strip()
+        if not raw_str:
+            raise ValueError("hmac_key string must be non-empty")
+        return hashlib.sha256(raw_str.encode("utf-8")).digest()
+
+    env_val = os.environ.get(REGISTRY_HMAC_KEY_ENV, "").strip()
+    if env_val:
+        return hashlib.sha256(env_val.encode("utf-8")).digest()
+
+    kp = Path(key_path) if key_path is not None else Path(DEFAULT_REGISTRY_HMAC_KEY_PATH)
+    if kp.exists() and kp.is_file():
+        raw = kp.read_bytes().strip()
+        if len(raw) >= 16:
+            return hashlib.sha256(raw).digest()
+        return None
+
+    if not create_if_missing:
+        return None
+
+    kp.parent.mkdir(parents=True, exist_ok=True)
+    generated_hex = os.urandom(32).hex().encode("ascii")
+    tmp = kp.with_name(f".{kp.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(generated_hex + b"\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, kp)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return hashlib.sha256(generated_hex).digest()
+
+
+def compute_gate_decision_hmac(decision_digest: str, *, hmac_key: bytes) -> str:
+    """Compute keyed HMAC-SHA256 authenticating a persisted gate_summary decision_digest."""
+    msg = f"gate_summary|{decision_digest}".encode("utf-8")
+    return hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
 
 
 def to_unit(pnl_usdt: float, scale_usdt: float) -> float:
@@ -204,13 +285,22 @@ def verify_gate_outcome_seal(outcome: GateEvaluationOutcome) -> bool:
     return hmac.compare_digest(outcome._judge_seal, expected_seal)
 
 
-def serialize_gate_summary(outcome: GateEvaluationOutcome) -> dict[str, Any]:
+def serialize_gate_summary(
+    outcome: GateEvaluationOutcome,
+    *,
+    hmac_key: bytes | str | None = None,
+    key_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
     """
-    S8-2 / S3-3: Serialize a verified runtime-sealed `GateEvaluationOutcome` into a canonical
-    JSON-safe `gate_summary` dict with recomputable `decision_digest` (refuses forged outcomes).
+    S8-2 / S3-3 / #13: Serialize a verified runtime-sealed `GateEvaluationOutcome` into a canonical
+    JSON-safe `gate_summary` dict stamped with BOTH `decision_digest` AND external-keyed
+    `decision_hmac` (refuses forged outcomes).
     """
     if not verify_gate_outcome_seal(outcome):
         raise ValueError("Cannot serialize forged or unsealed GateEvaluationOutcome")
+    key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=True)
+    assert key is not None
+    decision_hmac = compute_gate_decision_hmac(str(outcome.decision_digest), hmac_key=key)
     return {
         "selected": bool(outcome.selected),
         "kind": str(outcome.kind),
@@ -232,14 +322,21 @@ def serialize_gate_summary(outcome: GateEvaluationOutcome) -> dict[str, Any]:
             if isinstance(v, Mapping)
         },
         "decision_digest": str(outcome.decision_digest),
+        "decision_hmac": decision_hmac,
     }
 
 
-def verify_persisted_gate_summary(summary: Any) -> bool:
+def verify_persisted_gate_summary(
+    summary: Any,
+    *,
+    hmac_key: bytes | str | None = None,
+    key_path: str | os.PathLike[str] | None = None,
+) -> bool:
     """
-    S8-2 / S3-3: Fail-closed verification of a persisted `gate_summary` dict loaded from
-    `rsi_core/registry.json` or WAL records. Rejects hand-forged dicts missing valid
-    `decision_digest`, missing any REQUIRED_GATE_NAMES, or having zero trades/coverage.
+    S8-2 / S3-3 / #11 / #12 / #13: Fail-closed verification of a persisted `gate_summary` dict loaded
+    from `rsi_core/registry.json` or WAL records. Rejects hand-forged dicts missing valid
+    `decision_digest`, missing/invalid external-keyed `decision_hmac`, out-of-bounds `scale_usdt`,
+    missing any REQUIRED_GATE_NAMES (including `deflated_sharpe_passed`), or zero trades/coverage.
     """
     if not isinstance(summary, Mapping):
         return False
@@ -249,8 +346,6 @@ def verify_persisted_gate_summary(summary: Any) -> bool:
     if not isinstance(gates, Mapping):
         return False
     if any(gates.get(g) is not True for g in REQUIRED_GATE_NAMES):
-        return False
-    if str(summary.get("kind", "")) == "improve" and gates.get("deflated_sharpe_passed") is not True:
         return False
     if any(v is not True for v in gates.values()):
         return False
@@ -267,6 +362,9 @@ def verify_persisted_gate_summary(summary: Any) -> bool:
         trade_count <= 0
         or covered_buckets <= 0
         or bucket_count <= 0
+        or not math.isfinite(scale_usdt)
+        or scale_usdt < HARD_MIN_BUCKET_SCALE_USDT
+        or scale_usdt > HARD_MAX_BUCKET_SCALE_USDT
         or not math.isfinite(min_cov)
         or min_cov < HARD_MIN_CANDIDATE_BUCKET_COVERAGE
     ):
@@ -296,7 +394,18 @@ def verify_persisted_gate_summary(summary: Any) -> bool:
         gates={str(k): bool(v) for k, v in gates.items()},
         selector_details=selector_details,
     )
-    return hmac.compare_digest(digest, expected)
+    if not hmac.compare_digest(digest, expected):
+        return False
+
+    # #13: Require valid external-keyed HMAC-SHA256 so unkeyed SHA-256 recomputation cannot forge pass!
+    stored_hmac = str(summary.get("decision_hmac", "")).strip()
+    if len(stored_hmac) != 64:
+        return False
+    key = resolve_registry_hmac_key(hmac_key=hmac_key, key_path=key_path, create_if_missing=False)
+    if key is None:
+        return False
+    expected_hmac = compute_gate_decision_hmac(digest, hmac_key=key)
+    return hmac.compare_digest(stored_hmac, expected_hmac)
 
 
 
@@ -436,6 +545,21 @@ def _compute_bucket_dsr_gate(
             "reason": "degenerate_zero_variance_bucket_series",
         }
     std = math.sqrt(var)
+    # #12: Block near-constant epsilon-jitter synthetic series (e.g. [1.0, 1.0+1e-6, ...])
+    # whose artificially tiny std inflates obs_sr -> infinity to defeat DSR across any n_trials.
+    cv = (std / abs(mean_x)) if abs(mean_x) > 0.0 else 0.0
+    if std < MIN_DSR_SERIES_STD_USDT or (abs(mean_x) > 0.0 and cv < MIN_DSR_COEFFICIENT_OF_VARIATION):
+        return False, {
+            "select": False,
+            "n_obs": n_obs,
+            "n_trials": n_trials,
+            "observed_sr": 0.0,
+            "dsr": 0.0,
+            "min_dsr": min_dsr,
+            "std": std,
+            "cv": cv,
+            "reason": "degenerate_near_constant_bucket_series",
+        }
     obs_sr = mean_x / std
     m3 = sum((d / std) ** 3 for d in diffs) / n_obs
     m4 = max(1.0, sum((d / std) ** 4 for d in diffs) / n_obs)
@@ -478,23 +602,49 @@ def judge_paired_rollouts(
     registry_path: str | os.PathLike[str] | None = None,
 ) -> GateEvaluationOutcome:
     """
-    Unified paired evaluation gate enforcing ALL locked criteria (S3-1, S3-2 Option i, S3-3):
+    Unified paired evaluation gate enforcing ALL locked criteria (S3-1, S3-2 Option i, S3-3, #11, #12):
       - Pre-locked bucket task order & count (rollouts outside locked_bucket_ids are strictly excluded)
       - Replay latency >= real latency (finite non-negative)
       - S3-1: Non-empty candidate trades AND candidate bucket coverage >= min_candidate_bucket_coverage
         (hard floor >= 50% of locked buckets; zero trades against losing incumbent ALWAYS rejected!)
       - S3-2 Option (i): `PairedIntervalSelector` is MANDATORY for `kind="improve"` (no weak OR bypass);
         `WinLossSelector` is retained strictly as `role="diagnostic_only"`.
-      - Hard anti-weakening parameter bounds: max_regression <= 0.01 (cut_risk), confidence >= 0.95,
-        min_candidate_bucket_coverage >= 0.50, min_dsr >= PROVISIONAL_MIN_DSR (0.95 暫定未經數據驗證，不可弱化).
-      - Four mandatory promotion gates + mandatory Deflated Sharpe Ratio (DSR) on kind="improve".
+      - Hard anti-weakening parameter bounds: bucket_scale_usdt in [1.0, 10.0], tolerance_usdt in [0.0, 1e-6],
+        max_regression <= 0.01 (cut_risk), confidence >= 0.95, min_candidate_bucket_coverage >= 0.50,
+        min_dsr >= PROVISIONAL_MIN_DSR (0.95 暫定未經數據驗證，不可弱化).
+      - Mandatory Deflated Sharpe Ratio (DSR) on BOTH kind="improve" AND kind="cut_risk", with
+        fail-closed registry_path existence/trial-count verification and anti-weakening n_trials check.
       - S3-1 / S3-3: Candidate version/hashes, locked_bucket_ids_sha256, decision_digest, and runtime
         HMAC seal are cryptographically bound into the returned GateEvaluationOutcome.
     """
+    from pathlib import Path
+
     if kind not in ("improve", "cut_risk"):
         raise ValueError(f"kind must be 'improve' or 'cut_risk', got {kind!r}")
     if len(locked_bucket_ids) < 2:
         raise ValueError("locked_bucket_ids must have at least 2 time buckets for split-half validation")
+    if (
+        isinstance(bucket_scale_usdt, bool)
+        or not isinstance(bucket_scale_usdt, (int, float))
+        or not math.isfinite(bucket_scale_usdt)
+        or bucket_scale_usdt < HARD_MIN_BUCKET_SCALE_USDT
+        or bucket_scale_usdt > HARD_MAX_BUCKET_SCALE_USDT
+    ):
+        raise ValueError(
+            f"bucket_scale_usdt must be finite in [{HARD_MIN_BUCKET_SCALE_USDT}, {HARD_MAX_BUCKET_SCALE_USDT}] "
+            f"(hard anti-weakening bounds), got {bucket_scale_usdt!r}"
+        )
+    if (
+        isinstance(tolerance_usdt, bool)
+        or not isinstance(tolerance_usdt, (int, float))
+        or not math.isfinite(tolerance_usdt)
+        or tolerance_usdt < 0.0
+        or tolerance_usdt > HARD_MAX_TOLERANCE_USDT
+    ):
+        raise ValueError(
+            f"tolerance_usdt must be finite in [0.0, {HARD_MAX_TOLERANCE_USDT}] "
+            f"(hard anti-weakening ceiling), got {tolerance_usdt!r}"
+        )
     if (
         isinstance(max_regression, bool)
         or not isinstance(max_regression, (int, float))
@@ -540,6 +690,28 @@ def judge_paired_rollouts(
         )
     if n_trials is not None and (isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1):
         raise ValueError(f"n_trials must be a positive integer >= 1, got {n_trials!r}")
+
+    # #12: Fail-closed registry_path resolution & anti-weakening against n_trials < registry.total_trials()
+    if registry_path is not None:
+        rp = Path(registry_path)
+        if not rp.exists() or not rp.is_file():
+            raise ValueError(
+                f"registry_path does not exist: {rp} (fail-closed; refusing silent fallback to n_trials=1)"
+            )
+        from rsi_core.registry import Registry
+
+        reg_trials = Registry(rp).total_trials()
+        if reg_trials < 1:
+            raise ValueError(
+                f"Registry at {rp} has 0 recorded trials (fail-closed; refusing silent fallback to n_trials=1)"
+            )
+        if n_trials is not None and int(n_trials) < reg_trials:
+            raise ValueError(
+                f"Caller n_trials={n_trials} cannot weaken authoritative registry total_trials={reg_trials}"
+            )
+        eff_trials = max(reg_trials, int(n_trials)) if n_trials is not None else reg_trials
+    else:
+        eff_trials = int(n_trials) if n_trials is not None else 1
 
     check_replay_latency(replay_latency_ms, real_latency_ms)
 
@@ -670,18 +842,30 @@ def judge_paired_rollouts(
     second_diffs = [cand_buckets[t] - inc_buckets[t] for t in task_ids[mid:]]
     first_half_mean = fmean(first_diffs)
     second_half_mean = fmean(second_diffs)
+    bucket_mean_diff = fmean([cand_buckets[t] - inc_buckets[t] for t in task_ids])
+    max_allowed_reg_usdt = float(max_regression) * 2.0 * float(bucket_scale_usdt)
 
     candidate_non_empty = cand_trade_count > 0
     candidate_coverage_ok = cand_covered_count >= min_required_covered
-    mean_not_worse = (cand_mean >= inc_mean - tolerance_usdt) if kind == "improve" else True
+    if kind == "improve":
+        mean_not_worse = cand_mean >= inc_mean - tolerance_usdt
+    else:
+        # #11: Unclamped USDT regression floor + positive candidate expectancy so to_unit() clamping
+        # can NEVER allow a -50/bucket loser to pass cut_risk!
+        mean_not_worse = (
+            bucket_mean_diff >= -max_allowed_reg_usdt - tolerance_usdt
+            and cand_mean >= inc_mean - max_allowed_reg_usdt - tolerance_usdt
+            and cand_total > 0.0
+            and cand_mean > 0.0
+        )
     worst_rollout_ok = worst_rollout_cand >= worst_rollout_inc - tolerance_usdt
     worst_day_ok = worst_day_cand >= worst_day_inc - tolerance_usdt
     split_half_ok = (
         (first_half_mean > 0.0 and second_half_mean > 0.0)
         if kind == "improve"
         else (
-            first_half_mean >= -max_regression * 2.0 * bucket_scale_usdt
-            and second_half_mean >= -max_regression * 2.0 * bucket_scale_usdt
+            first_half_mean >= -max_allowed_reg_usdt - tolerance_usdt
+            and second_half_mean >= -max_allowed_reg_usdt - tolerance_usdt
         )
     )
     not_zero_diff = not zero_diff
@@ -699,26 +883,19 @@ def judge_paired_rollouts(
     }
 
     reasons: list[str] = []
-    eff_trials = n_trials
-    if eff_trials is None and registry_path is not None:
-        from rsi_core.registry import Registry
-
-        eff_trials = max(1, Registry(registry_path).total_trials())
-    if eff_trials is None and kind == "improve":
-        eff_trials = 1
-    if eff_trials is not None:
-        dsr_ok, dsr_detail = _compute_bucket_dsr_gate(
-            cand_bucket_series=[cand_buckets[t] for t in task_ids],
-            n_trials=int(eff_trials),
-            min_dsr=float(min_dsr),
+    # #12: DSR is MANDATORY for BOTH kind="improve" AND kind="cut_risk"
+    dsr_ok, dsr_detail = _compute_bucket_dsr_gate(
+        cand_bucket_series=[cand_buckets[t] for t in task_ids],
+        n_trials=int(eff_trials),
+        min_dsr=float(min_dsr),
+    )
+    selector_details["deflated_sharpe"] = {"role": "mandatory_gate", **dsr_detail}
+    gates["deflated_sharpe_passed"] = dsr_ok
+    if not dsr_ok:
+        reasons.append(
+            f"deflated_sharpe_failed (dsr={dsr_detail.get('dsr')} < {min_dsr}, n_trials={eff_trials}, "
+            f"reason={dsr_detail.get('reason', 'below_min_dsr')})"
         )
-        selector_details["deflated_sharpe"] = {"role": "mandatory_gate", **dsr_detail}
-        gates["deflated_sharpe_passed"] = dsr_ok
-        if not dsr_ok:
-            reasons.append(
-                f"deflated_sharpe_failed (dsr={dsr_detail.get('dsr')} < {min_dsr}, n_trials={eff_trials}, "
-                f"reason={dsr_detail.get('reason', 'below_min_dsr')})"
-            )
     if not candidate_non_empty:
         reasons.append("candidate_rollouts_empty_zero_trades")
     if not candidate_coverage_ok:

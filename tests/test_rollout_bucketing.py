@@ -26,7 +26,9 @@ def test_rollout_logger_dual_write_funding_deduction_and_1r_bucketing(tmp_path: 
 
     tracker = FundingTracker(db_path)
     tracker.apply_funding_info([{"symbol": "WIFUSDT", "fundingIntervalHours": 4}])
-    tracker.apply_mark_price_event({"s": "WIFUSDT", "r": "0.001", "T": 1796097600000})
+    tracker.apply_mark_price_event(
+        {"s": "WIFUSDT", "r": "0.001", "T": 1796097600000, "E": int(datetime(2026, 12, 1, 3, 55, tzinfo=timezone.utc).timestamp() * 1000)}
+    )
 
     logger = RolloutLogger(
         db_path=db_path,

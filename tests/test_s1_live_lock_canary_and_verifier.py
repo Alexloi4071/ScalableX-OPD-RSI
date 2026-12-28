@@ -49,15 +49,7 @@ def test_s1_1_live_capital_lock_enforced_in_validate_and_consume_and_strict_bool
         ExecutionMode,
     )
 
-    def _ok_binance_transport(method: str, url: str, headers: Mapping[str, str], timeout: float) -> HttpResponse:
-        return HttpResponse(
-            200,
-            [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated", "positionAmt": "0"}],
-        )
-
-    real_verifier = BinanceFuturesModeVerifier(
-        api_key="k", api_secret="s", transport=_ok_binance_transport
-    )
+    real_verifier = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     t0 = datetime(2026, 12, 26, 1, 0, tzinfo=timezone.utc)
     intent_live = EntryOrderIntent(
         symbol="WIFUSDT",
@@ -309,12 +301,30 @@ def test_s1_2_canary_staged_unlock_and_restart_revokes_tampered_db_flag(tmp_path
 # S1-3: Mandatory ExchangeModeVerifier + Testnet final-state & qty-cap checks
 # ---------------------------------------------------------------------------
 
-def test_s1_3_exchange_mode_verifier_mandatory_in_live_and_blocks_mismatch_or_timeout(tmp_path: Path) -> None:
+def test_s1_3_exchange_mode_verifier_mandatory_in_live_and_blocks_mismatch_or_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
     from trading.harness.order_guard import (
         BinanceFuturesModeVerifier,
         ExecutionMode,
         SandboxModeVerifier,
     )
+
+    class _FakeResp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self.status = status
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
 
     # (a) Production/live OrderGuard WITHOUT real ExchangeModeVerifier -> raises on startup!
     with pytest.raises(ValueError, match="ExchangeModeVerifier|verifier"):
@@ -352,13 +362,11 @@ def test_s1_3_exchange_mode_verifier_mandatory_in_live_and_blocks_mismatch_or_ti
     )
 
     # (b) Mock exchange returns leverage=5 -> REJECTED!
-    ver_lev5 = BinanceFuturesModeVerifier(
-        api_key="k",
-        api_secret="s",
-        transport=lambda m, u, h, t: HttpResponse(
-            200, [{"symbol": "WIFUSDT", "leverage": "5", "marginType": "isolated"}]
-        ),
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=5.0: _FakeResp([{"symbol": "WIFUSDT", "leverage": "5", "marginType": "isolated"}]),
     )
+    ver_lev5 = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     og_lev5 = OrderGuard.from_config(
         p_unlocked,
         db_path=tmp_path / "lev5.db",
@@ -373,13 +381,11 @@ def test_s1_3_exchange_mode_verifier_mandatory_in_live_and_blocks_mismatch_or_ti
     assert "leverage" in reason_b
 
     # (c) Mock exchange returns marginType=CROSSED -> REJECTED!
-    ver_cross = BinanceFuturesModeVerifier(
-        api_key="k",
-        api_secret="s",
-        transport=lambda m, u, h, t: HttpResponse(
-            200, [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "cross"}]
-        ),
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=5.0: _FakeResp([{"symbol": "WIFUSDT", "leverage": "1", "marginType": "cross"}]),
     )
+    ver_cross = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     og_cross = OrderGuard.from_config(
         p_unlocked,
         db_path=tmp_path / "cross.db",
@@ -394,10 +400,11 @@ def test_s1_3_exchange_mode_verifier_mandatory_in_live_and_blocks_mismatch_or_ti
     assert "margin" in reason_c
 
     # (d) Mock exchange raises TimeoutError -> fail-closed REJECTED!
-    def _timeout_transport(m: str, u: str, h: Mapping[str, str], t: float) -> HttpResponse:
+    def _timeout_urlopen(req: object, timeout: float = 5.0) -> object:
         raise TimeoutError("binance_rest_timeout")
 
-    ver_to = BinanceFuturesModeVerifier(api_key="k", api_secret="s", transport=_timeout_transport)
+    monkeypatch.setattr("urllib.request.urlopen", _timeout_urlopen)
+    ver_to = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     og_to = OrderGuard.from_config(
         p_unlocked,
         db_path=tmp_path / "to.db",
@@ -495,14 +502,28 @@ def test_s1_3_strategy_coordinator_end_to_end_live_verifier_and_cli_confirm_guar
     p_unlocked = tmp_path / "unlocked_e2e.yaml"
     p_unlocked.write_text(yaml.safe_dump(unlocked_raw), encoding="utf-8")
 
+    import json
+
+    class _FakeResp:
+        def __init__(self, payload: object, status: int = 200) -> None:
+            self.status = status
+            self._body = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
+
     db_e2e = init_state_db(tmp_path / "e2e.db")
-    ver_lev5 = BinanceFuturesModeVerifier(
-        api_key="k",
-        api_secret="s",
-        transport=lambda m, u, h, t: HttpResponse(
-            200, [{"symbol": "WIFUSDT", "leverage": "5", "marginType": "isolated"}]
-        ),
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=5.0: _FakeResp([{"symbol": "WIFUSDT", "leverage": "5", "marginType": "isolated"}]),
     )
+    ver_lev5 = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     og = OrderGuard.from_config(
         p_unlocked,
         db_path=db_e2e,

@@ -225,7 +225,7 @@ def replay_strategy_events_with_report(
     memory_hash: str = "genesis",
     funding_overrides: Sequence[dict[str, Any]] | None = None,
     default_funding_rate: float | None = None,
-    require_adl_rating: bool = False,
+    require_adl_rating: bool = True,
 ) -> tuple[list[RolloutRecord], NautilusExecutionProof]:
     """
     S6-5(ii): Deterministically replay chronological market events through a REAL Nautilus 1.231.0
@@ -347,7 +347,7 @@ def replay_strategy_events(
     memory_hash: str = "genesis",
     funding_overrides: Sequence[dict[str, Any]] | None = None,
     default_funding_rate: float | None = None,
-    require_adl_rating: bool = False,
+    require_adl_rating: bool = True,
 ) -> list[RolloutRecord]:
     """
     Deterministically replay chronological market events through the real Nautilus 1.231.0
@@ -382,7 +382,7 @@ def run_paired_backtest(
     n_trials: int | None = None,
     funding_overrides: Sequence[dict[str, Any]] | None = None,
     default_funding_rate: float | None = None,
-    require_adl_rating: bool = False,
+    require_adl_rating: bool = True,
 ) -> tuple[GateEvaluationOutcome, list[RolloutRecord], list[RolloutRecord]]:
     """
     Replay identical recorded market events for incumbent & candidate through real Nautilus BacktestEngine,
@@ -460,7 +460,7 @@ def evaluate_and_record_release(
     real_latency_ms: float = 250.0,
     funding_overrides: Sequence[dict[str, Any]] | None = None,
     default_funding_rate: float | None = None,
-    require_adl_rating: bool = False,
+    require_adl_rating: bool = True,
 ) -> tuple[GateEvaluationOutcome, Any]:
     """
     S3-3 production release-chain entrypoint:

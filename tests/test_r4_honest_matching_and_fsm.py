@@ -34,7 +34,7 @@ def _warmup_bar_events(base: datetime, sym: str = "WIFUSDT") -> list[ReplayEvent
     return [
         ReplayEvent(base + timedelta(minutes=i), "bar", sym, {"high": 0.2010, "low": 0.1990, "close": 0.2000})
         for i in range(14)
-    ]
+    ] + [ReplayEvent(base + timedelta(minutes=14), "adl_risk", sym, {"adl_risk": "low"})]
 
 
 def test_r4_queue_and_partial_fill_prevents_optimistic_full_fill(tmp_path: Path) -> None:

@@ -256,16 +256,15 @@ def test_decision2_hardcoded_dollar_ceilings_reject_yaml_tampering() -> None:
 def test_s1_3_order_guard_rejects_verifier_symbol_mismatch_and_verifier_from_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class _WrongSymbolVerifier(BinanceFuturesModeVerifier):
-        def __init__(self) -> None:
-            super().__init__(api_key="k", api_secret="s")
-
-        def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
-            return ExchangeAccountMode(
-                symbol="BTCUSDT",  # mismatched on purpose!
-                leverage=1,
-                margin_type="ISOLATED",
-            )
+    monkeypatch.setattr(
+        BinanceFuturesModeVerifier,
+        "verify_symbol_mode",
+        lambda self, symbol: ExchangeAccountMode(
+            symbol="BTCUSDT",  # mismatched on purpose!
+            leverage=1,
+            margin_type="ISOLATED",
+        ),
+    )
 
     db_path = tmp_path / "og.db"
     now = datetime(2026, 12, 27, 1, 0, tzinfo=timezone.utc)
@@ -274,7 +273,7 @@ def test_s1_3_order_guard_rejects_verifier_symbol_mismatch_and_verifier_from_env
         correlation_guard=CorrelationGuard(CorrelationLimits(), db_path=db_path, require_fresh_btc_feed=False),
         limits=OrderGuardLimits(live_capital_unlocked=True),
         execution_mode=ExecutionMode.LIVE_CANARY,
-        exchange_verifier=_WrongSymbolVerifier(),
+        exchange_verifier=BinanceFuturesModeVerifier(api_key="k", api_secret="s"),
     )
     intent = EntryOrderIntent(
         symbol="WIFUSDT",

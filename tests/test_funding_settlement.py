@@ -123,14 +123,18 @@ def test_calculate_funding_cashflow_long_vs_short_and_negative_rate(tmp_path: Pa
     # End-to-end via FundingTracker
     tracker = FundingTracker(tmp_path / "state.db")
     tracker.apply_funding_info([{"symbol": "FASTUSDT", "fundingIntervalHours": 1}])
-    tracker.apply_mark_price_event({"s": "FASTUSDT", "r": "0.0005", "T": t4})
+    tracker.apply_mark_price_event({"s": "FASTUSDT", "r": "0.0005", "T": t4, "E": _utc_ms(2026, 12, 1, 0, 30)})
     cf, evs = tracker.compute_position_funding(
         symbol="FASTUSDT",
         notional_usdt=20.0,
         side="BUY",
         entry_ts_ms=_utc_ms(2026, 12, 1, 0, 30),
         exit_ts_ms=_utc_ms(2026, 12, 1, 3, 15),
+        rates_by_ts_ms={
+            _utc_ms(2026, 12, 1, 2, 0): 0.0005,
+            _utc_ms(2026, 12, 1, 3, 0): 0.0005,
+        },
     )
-    # Crosses 01:00, 02:00, 03:00 => 3 * (-20 * 0.0005) = -0.03
+    # Crosses 01:00 (tracked @markPrice), 02:00, 03:00 => 3 * (-20 * 0.0005) = -0.03
     assert len(evs) == 3
     assert cf == pytest.approx(-0.03)

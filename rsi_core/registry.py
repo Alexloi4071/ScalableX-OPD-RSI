@@ -53,9 +53,11 @@ class Registry:
         path: Path | str = "rsi_core/registry.json",
         *,
         clock_fn: Callable[[], dt.datetime] | None = None,
+        hmac_key: bytes | str | None = None,
     ) -> None:
         self.path = Path(path)
         self._clock_fn: Callable[[], dt.datetime] = clock_fn or (lambda: dt.datetime.now(dt.timezone.utc))
+        self._hmac_key: bytes | str | None = hmac_key
         self.legacy_unverified_ids: set[str] = set()
         if self.path.exists():
             raw = self.path.read_text(encoding="utf-8").strip()
@@ -107,9 +109,22 @@ class Registry:
             core["gate_summary"] = row.get("gate_summary")
         return hashlib.sha256(_canonical_json(core).encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _row_integrity_hmac(row_integrity_sha256: str, *, hmac_key: bytes) -> str:
+        """Compute external-keyed HMAC-SHA256 over a row's integrity digest (#13)."""
+        import hmac as _hmac
+
+        msg = f"registry_row|{row_integrity_sha256}".encode("utf-8")
+        return _hmac.new(hmac_key, msg, hashlib.sha256).hexdigest()
+
     def _verify_rows_on_load(self, rows: Sequence[dict[str, Any]]) -> None:
+        import hmac as _hmac
+
+        from rsi_core.judge import resolve_registry_hmac_key
+
         if not isinstance(rows, list):
             raise ValueError("registry.json root must be a JSON array")
+        auth_key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=False)
         for idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 raise ValueError(f"registry.json row[{idx}] must be a JSON object")
@@ -127,6 +142,11 @@ class Registry:
                 # Legacy row locked before S3 without SHA-256 proof: allow read, mark unverified
                 self.legacy_unverified_ids.add(rid)
 
+            verdict = row.get("verdict")
+            is_selected_or_gated = row.get("gate_summary") is not None or (
+                isinstance(verdict, Mapping) and verdict.get("selected") is True
+            )
+
             stored_row_hash = row.get("row_integrity_sha256")
             if stored_row_hash is not None:
                 expected_row_hash = self._row_integrity_sha256(row)
@@ -136,13 +156,31 @@ class Registry:
                         f"(stored={stored_row_hash!r}, recomputed={expected_row_hash!r})"
                     )
             else:
-                verdict = row.get("verdict")
-                if row.get("gate_summary") is not None or (isinstance(verdict, Mapping) and verdict.get("selected") is True):
+                if is_selected_or_gated:
                     raise ValueError(
                         f"Registry tamper detected for {rid!r}: missing row_integrity_sha256 on selected/gated row "
                         "(legacy downgrade blocked)"
                     )
                 self.legacy_unverified_ids.add(rid)
+
+            # #13: Keyed HMAC authentication so recomputing unkeyed SHA-256 hashes on disk CANNOT forge a row!
+            stored_row_hmac = row.get("row_integrity_hmac")
+            if stored_row_hmac is not None:
+                if auth_key is None or not isinstance(stored_row_hmac, str) or len(stored_row_hmac.strip()) != 64:
+                    raise ValueError(
+                        f"Registry tamper detected for {rid!r}: invalid or unverifiable row_integrity_hmac "
+                        "(missing external HMAC key or malformed tag)"
+                    )
+                expected_hmac = self._row_integrity_hmac(str(stored_row_hash), hmac_key=auth_key)
+                if not _hmac.compare_digest(stored_row_hmac.strip(), expected_hmac):
+                    raise ValueError(
+                        f"Registry tamper detected for {rid!r}: row_integrity_hmac mismatch (forged disk write blocked)"
+                    )
+            elif is_selected_or_gated:
+                raise ValueError(
+                    f"Registry tamper detected for {rid!r}: missing keyed row_integrity_hmac on selected/gated row "
+                    "(unkeyed SHA-256 forgery blocked)"
+                )
 
     def _now_utc(self) -> dt.datetime:
         ts = self._clock_fn()
@@ -151,12 +189,18 @@ class Registry:
         return ts.astimezone(dt.timezone.utc)
 
     def save(self) -> None:
+        from rsi_core.judge import resolve_registry_hmac_key
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = resolve_registry_hmac_key(hmac_key=self._hmac_key, create_if_missing=True)
+        assert key is not None
         for row in self.rows:
             rid = str(row.get("id", ""))
             # Preserve legacy unverified rows untouched unless they were explicitly modified via Registry API
             if rid not in self.legacy_unverified_ids:
-                row["row_integrity_sha256"] = self._row_integrity_sha256(row)
+                row_hash = self._row_integrity_sha256(row)
+                row["row_integrity_sha256"] = row_hash
+                row["row_integrity_hmac"] = self._row_integrity_hmac(row_hash, hmac_key=key)
         tmp = self.path.with_name(f".{self.path.name}.tmp")
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(self.rows, indent=2, ensure_ascii=False) + "\n")
@@ -362,7 +406,7 @@ class Registry:
         if gate_outcome is not None:
             from rsi_core.judge import serialize_gate_summary
 
-            persisted_gate_summary = serialize_gate_summary(gate_outcome)
+            persisted_gate_summary = serialize_gate_summary(gate_outcome, hmac_key=self._hmac_key)
             if selected and persisted_gate_summary.get("selected") is not True:
                 raise ValueError(
                     f"Cannot record selected=True verdict for {rid!r}: gate_outcome.selected is False"

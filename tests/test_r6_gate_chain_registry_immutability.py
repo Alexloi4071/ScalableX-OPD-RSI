@@ -348,12 +348,12 @@ def test_r6_weak_gate_paths_blocked_1_bucket_winloss_nan_stats_and_dup_tasks() -
 def test_r6_judge_filters_unlocked_rollouts_and_breaks_each_of_four_gates_individually() -> None:
     buckets = [f"2026-12-{(i // 4) + 1:02d}_B{i % 4}" for i in range(40)]
     inc = [_make_rollout(f"I-{i}", b, b.split("_")[0], "WIFUSDT", 0.10, sv="v1.0.0", rlh="r1") for i, b in enumerate(buckets)]
-    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.20 if i % 2 == 0 else 1.40, sv="v1.1.0", rlh="r1") for i, b in enumerate(buckets)]
+    cand = [_make_rollout(f"C-{i}", b, b.split("_")[0], "WIFUSDT", 1.10 if i % 2 == 0 else 1.30, sv="v1.1.0", rlh="r1") for i, b in enumerate(buckets)]
 
     # 1. Unlocked out-of-window catastrophic rollout MUST be ignored when locked_bucket_ids excludes it
     cand_with_extra = [*cand, _make_rollout("C-OUTSIDE", "2026-12-99_B0", "2026-12-99", "WIFUSDT", -99.0, sv="v1.1.0", rlh="r1")]
     res_filtered = judge_paired_rollouts(cand_rollouts=cand_with_extra, inc_rollouts=inc, locked_bucket_ids=buckets)
-    assert res_filtered.worst_rollout_cand_usdt == pytest.approx(1.20)
+    assert res_filtered.worst_rollout_cand_usdt == pytest.approx(1.10)
     assert res_filtered.selected is True
 
     # 2. NaN net_pnl_usdt rejected fail-closed

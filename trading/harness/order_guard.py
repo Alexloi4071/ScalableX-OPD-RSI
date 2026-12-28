@@ -108,12 +108,26 @@ def _default_readonly_http_get(
         return type("_Resp", (), {"status_code": int(exc.code), "body": body})()
 
 
+ALLOWED_BINANCE_FUTURES_REST_URLS = frozenset(
+    {
+        "https://fapi.binance.com",
+        "https://testnet.binancefuture.com",
+    }
+)
+
+
 class BinanceFuturesModeVerifier:
     """
     Authoritative read-only Binance USDS-M verifier querying GET /fapi/v2/positionRisk
     to confirm live account leverage == 1 and marginType == ISOLATED before order consumption.
     Fail-closed on HTTP error, timeout, missing symbol, or missing/malformed leverage/marginType.
+    Immutable & final (#18): subclassing and post-init attribute mutation (`_transport`, etc.) are forbidden.
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        raise TypeError(
+            f"Subclassing BinanceFuturesModeVerifier is forbidden (immutable harness security; attempted {cls.__name__!r})"
+        )
 
     def __init__(
         self,
@@ -127,12 +141,36 @@ class BinanceFuturesModeVerifier:
     ) -> None:
         if not api_key.strip() or not api_secret.strip():
             raise ValueError("BinanceFuturesModeVerifier requires non-empty api_key and api_secret")
-        self.api_key = api_key.strip()
-        self.api_secret = api_secret.strip()
-        self.base_url = base_url.rstrip("/")
-        self.timeout_sec = float(timeout_sec)
-        self._transport = transport
-        self._clock_ms = clock_ms or (lambda: int(time.time() * 1000))
+        norm_url = str(base_url).rstrip("/")
+        if norm_url not in ALLOWED_BINANCE_FUTURES_REST_URLS:
+            raise ValueError(
+                f"Disallowed BinanceFuturesModeVerifier base_url={base_url!r}; "
+                f"allowed={sorted(ALLOWED_BINANCE_FUTURES_REST_URLS)}"
+            )
+        object.__setattr__(self, "api_key", api_key.strip())
+        object.__setattr__(self, "api_secret", api_secret.strip())
+        object.__setattr__(self, "base_url", norm_url)
+        object.__setattr__(self, "timeout_sec", float(timeout_sec))
+        object.__setattr__(self, "_transport", transport)
+        object.__setattr__(self, "_clock_ms", clock_ms or (lambda: int(time.time() * 1000)))
+        object.__setattr__(self, "_frozen", True)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError(
+            f"BinanceFuturesModeVerifier is immutable; cannot mutate attribute {name!r} (#18)"
+        )
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(
+            f"BinanceFuturesModeVerifier is immutable; cannot delete attribute {name!r} (#18)"
+        )
+
+    @property
+    def uses_authoritative_transport(self) -> bool:
+        return (
+            object.__getattribute__(self, "_transport") is _default_readonly_http_get
+            and object.__getattribute__(self, "base_url") in ALLOWED_BINANCE_FUTURES_REST_URLS
+        )
 
     def verify_symbol_mode(self, symbol: str) -> ExchangeAccountMode:
         sym = symbol.upper().strip()
@@ -184,6 +222,36 @@ class BinanceFuturesModeVerifier:
                 "BINANCE_API_KEY and BINANCE_API_SECRET"
             )
         return cls(api_key=api_key, api_secret=api_secret, base_url=base_url, timeout_sec=timeout_sec)
+
+
+def _validate_live_exchange_verifier(exchange_verifier: Any) -> None:
+    """
+    Fail-closed live verifier authenticity gate (#18):
+      - Exact class `BinanceFuturesModeVerifier` (no subclasses, duck stubs, None, or SandboxModeVerifier).
+      - Exact authoritative `_default_readonly_http_get` transport (no fake `transport=` or `_transport` mutation).
+      - Official Binance Futures HTTPS `base_url` allowlist.
+      - No instance-level shadowing of `verify_symbol_mode`.
+    """
+    if type(exchange_verifier) is not BinanceFuturesModeVerifier:
+        raise ValueError(
+            "Live/production OrderGuard requires an exact BinanceFuturesModeVerifier instance "
+            f"(got {type(exchange_verifier).__name__}); subclasses, None, SandboxModeVerifier, "
+            "and duck-typed stubs are forbidden."
+        )
+    inst_dict = object.__getattribute__(exchange_verifier, "__dict__")
+    if "verify_symbol_mode" in inst_dict:
+        raise ValueError(
+            "Live/production OrderGuard rejected BinanceFuturesModeVerifier with shadowed verify_symbol_mode"
+        )
+    if inst_dict.get("_transport") is not _default_readonly_http_get:
+        raise ValueError(
+            "Live/production OrderGuard requires BinanceFuturesModeVerifier using the authoritative "
+            "read-only HTTP transport (custom/fake transport is forbidden in live mode)."
+        )
+    if inst_dict.get("base_url") not in ALLOWED_BINANCE_FUTURES_REST_URLS:
+        raise ValueError(
+            f"Live/production OrderGuard rejected disallowed verifier base_url={inst_dict.get('base_url')!r}"
+        )
 
 
 BENCHMARK_ONLY_SYMBOLS = frozenset({"BTCUSDT"})
@@ -406,12 +474,7 @@ class OrderGuard:
                 "caller-supplied strings are forbidden."
             )
         if execution_mode.is_live:
-            if not isinstance(exchange_verifier, BinanceFuturesModeVerifier):
-                raise ValueError(
-                    "Live/production OrderGuard requires a real BinanceFuturesModeVerifier "
-                    f"(ExchangeModeVerifier allowlist; got {type(exchange_verifier).__name__}); "
-                    "None, SandboxModeVerifier, and duck-typed stubs are forbidden."
-                )
+            _validate_live_exchange_verifier(exchange_verifier)
         self.kelly_guard = kelly_guard
         self.correlation_guard = correlation_guard
         self.limits = limits or OrderGuardLimits()
@@ -711,16 +774,18 @@ class OrderGuard:
         if actual_hash != rec.intent_hash:
             return False, "intent_hash_mismatch_after_approval"
 
-        # S1-3 / #18: Mandatory authoritative BinanceFuturesModeVerifier in live mode (fail-closed against stubs)
-        if self.execution_mode.is_live and not isinstance(self.exchange_verifier, BinanceFuturesModeVerifier):
-            self.release_reservation(approval_token, reason="untrusted_verifier_forbidden", now_utc=now_utc)
-            return (
-                False,
-                "exchange_mode_verification_failed: real BinanceFuturesModeVerifier required in live mode "
-                f"(got {type(self.exchange_verifier).__name__})",
-            )
+        # S1-3 / #18: Mandatory authoritative BinanceFuturesModeVerifier in live mode (fail-closed against stubs/fake transport)
+        if self.execution_mode.is_live:
+            try:
+                _validate_live_exchange_verifier(self.exchange_verifier)
+            except ValueError as exc:
+                self.release_reservation(approval_token, reason="untrusted_verifier_forbidden", now_utc=now_utc)
+                return False, f"exchange_mode_verification_failed: {exc}"
         try:
-            verified = self.exchange_verifier.verify_symbol_mode(intent.symbol)
+            if self.execution_mode.is_live:
+                verified = BinanceFuturesModeVerifier.verify_symbol_mode(self.exchange_verifier, intent.symbol)
+            else:
+                verified = self.exchange_verifier.verify_symbol_mode(intent.symbol)
         except Exception as exc:
             self.release_reservation(approval_token, reason="exchange_verifier_error", now_utc=now_utc)
             return False, f"exchange_mode_verification_failed: {type(exc).__name__}: {exc}"

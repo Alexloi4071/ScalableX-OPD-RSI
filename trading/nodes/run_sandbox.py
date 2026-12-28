@@ -22,7 +22,7 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -396,6 +396,7 @@ class RemotePositionsSnapshot:
     source: str
     verified: bool
     note: str = ""
+    liquidation_prices_by_symbol: dict[str, float] = field(default_factory=dict)
 
 
 class BinanceRestPositionProvider:
@@ -427,6 +428,7 @@ class BinanceRestPositionProvider:
                 source="unverified_binance_rest_no_credentials",
                 verified=False,
                 note="未驗證：未提供 Binance 唯讀 API 金鑰，實機 REST 對帳留待實盤環境驗證。",
+                liquidation_prices_by_symbol={},
             )
         import hashlib
         import hmac
@@ -445,18 +447,23 @@ class BinanceRestPositionProvider:
         if status_code != 200 or not isinstance(body, list):
             raise RuntimeError(f"Binance REST positionRisk failed: status={status_code}, body={body!r}")
         qty_map: dict[str, float] = {}
+        liq_map: dict[str, float] = {}
         for row in body:
             if not isinstance(row, dict):
                 continue
             sym = str(row.get("symbol", "")).upper().strip()
             amt = _safe_finite_float(row.get("positionAmt"))
+            liq_px = _safe_finite_float(row.get("liquidationPrice"))
             if sym and amt is not None and abs(amt) > 1e-9:
                 qty_map[sym] = abs(amt)
+            if sym and liq_px is not None and liq_px > 0.0:
+                liq_map[sym] = liq_px
         return RemotePositionsSnapshot(
             positions_by_symbol=qty_map,
             source="binance_rest_fapi_v2_positionRisk",
             verified=True,
             note="verified_via_binance_rest",
+            liquidation_prices_by_symbol=liq_map,
         )
 
 
@@ -811,12 +818,15 @@ class SandboxWsEventHandler:
                     self._isolate(f"invalid_mark_price ({sym}): raw={rec.get('mark_price')!r}")
                     return
                 self.funding_tracker.apply_mark_price_event(rec, now_utc=received_dt)
-                mp_payload: dict[str, Any] = {"mark_price": mp}
+                mp_payload: dict[str, Any] = {"mark_price": mp, "event_time_ms": int(ev.event_time_ms)}
                 fr = _safe_finite_float(rec.get("funding_rate"))
                 if fr is not None:
                     mp_payload["funding_rate"] = fr
                 if rec.get("next_funding_time_ms") is not None:
                     mp_payload["next_funding_time_ms"] = rec.get("next_funding_time_ms")
+                liq_px = _safe_finite_float(rec.get("liquidation_price"))
+                if liq_px is not None and liq_px > 0.0:
+                    mp_payload["liquidation_price"] = liq_px
                 self.simulator.process_event(ReplayEvent(received_dt, "mark_price", sym, mp_payload))
                 return
 
@@ -1140,6 +1150,8 @@ async def run_shadow_paper_daemon(
     # Only seed independent simulator exchange ledger if remote snapshot itself was independently verified!
     if remote_boot_snap.verified:
         simulator.sync_recovered_exchange_positions(remote_boot_snap.positions_by_symbol)
+        if remote_boot_snap.liquidation_prices_by_symbol:
+            simulator.sync_liquidation_prices(remote_boot_snap.liquidation_prices_by_symbol)
 
     # S6-5(ii): Instantiate and connect REAL Nautilus StrictSandboxExecutionClient runtime
     loop = asyncio.get_running_loop()

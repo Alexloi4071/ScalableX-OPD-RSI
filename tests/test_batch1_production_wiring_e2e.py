@@ -74,7 +74,7 @@ def _build_varying_multi_bucket_events(
     num_buckets: int = 56,
     base_day: datetime = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc),
     include_funding_rate: float | None = None,
-    adl_risk: str | None = None,
+    adl_risk: str | None = "low",
     noisy_cand: bool = False,
 ) -> tuple[list[ReplayEvent], list[str]]:
     events: list[ReplayEvent] = []
@@ -98,6 +98,8 @@ def _build_varying_multi_bucket_events(
         bump = (b_idx % 4) * 0.0040
         best_bid = round(0.2000 + bump, 4)
         events.append(ReplayEvent(t, "btc_price", "BTCUSDT", {"price": 95_000.0}))
+        if adl_risk is not None:
+            events.append(ReplayEvent(t, "adl_risk", "WIFUSDT", {"adl_risk": adl_risk}))
         if include_funding_rate is not None:
             events.append(
                 ReplayEvent(
@@ -147,7 +149,7 @@ def _build_varying_multi_bucket_events(
                     {"price": stop_px, "qty": 500.0, "is_buyer_maker": True},
                 )
             )
-        else:
+        elif b_idx % 2 == 0:
             rebound_px = round(best_bid * 1.06, 4)
             events.append(
                 ReplayEvent(
@@ -155,6 +157,32 @@ def _build_varying_multi_bucket_events(
                     "agg_trade",
                     "WIFUSDT",
                     {"price": rebound_px, "qty": 500.0, "is_buyer_maker": False},
+                )
+            )
+        else:
+            moderate_px = round(best_bid * 1.008, 4)
+            events.append(
+                ReplayEvent(
+                    t + timedelta(minutes=5),
+                    "agg_trade",
+                    "WIFUSDT",
+                    {"price": moderate_px, "qty": 500.0, "is_buyer_maker": False},
+                )
+            )
+            events.append(
+                ReplayEvent(
+                    t + timedelta(minutes=31),
+                    "agg_trade",
+                    "WIFUSDT",
+                    {"price": moderate_px, "qty": 500.0, "is_buyer_maker": False},
+                )
+            )
+            events.append(
+                ReplayEvent(
+                    t + timedelta(minutes=31, milliseconds=300),
+                    "agg_trade",
+                    "WIFUSDT",
+                    {"price": moderate_px, "qty": 500.0, "is_buyer_maker": False},
                 )
             )
     return events, buckets
@@ -498,6 +526,7 @@ def test_batch1_e2e_16a_expected_funding_cost_and_no_fallback_zero(tmp_path: Pat
                     {"mark_price": 0.2000, "funding_rate": 0.001},
                 )
             )
+        evs.append(ReplayEvent(t_entry, "adl_risk", "WIFUSDT", {"adl_risk": "low"}))
         evs.append(ReplayEvent(t_entry, "depth", "WIFUSDT", {"best_bid": 0.2000, "top5_bid_notional_usdt": 150_000.0}))
         evs.append(ReplayEvent(t_entry + timedelta(milliseconds=100), "force_order", "WIFUSDT", {"side": "SELL", "notional_usdt": 80_000.0}))
         evs.append(ReplayEvent(t_entry + timedelta(milliseconds=500), "agg_trade", "WIFUSDT", {"price": 0.1935, "qty": 500.0, "is_buyer_maker": True}))
@@ -629,13 +658,7 @@ def test_batch1_e2e_18_order_guard_rejects_duck_typed_stubs_and_yaml_ceilings(tm
         )
 
     # 2. Even if mutated post-init, consume_approval rejects non-BinanceFuturesModeVerifier fail-closed!
-    real_ver = BinanceFuturesModeVerifier(
-        api_key="k",
-        api_secret="s",
-        transport=lambda m, u, h, t: type(
-            "_R", (), {"status_code": 200, "body": [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]}
-        )(),
-    )
+    real_ver = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
     og_live = OrderGuard(
         kelly_guard=KellyGuard(KellyLimits(), db_path=tmp_path / "mut.db", execution_mode="live_canary"),
         correlation_guard=CorrelationGuard(CorrelationLimits(), db_path=tmp_path / "mut.db", require_fresh_btc_feed=False),

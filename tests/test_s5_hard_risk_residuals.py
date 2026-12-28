@@ -602,6 +602,7 @@ def test_s5_4_btc_feed_stall_60s_cancels_resting_buys_and_blocks_until_fresh_rec
     t0 = base + timedelta(minutes=20)
     # Fresh BTC tick + depth + liquidation pulse -> places resting BUY order
     sim.process_event(ReplayEvent(t0, "btc_price", "BTCUSDT", {"price": 95_000.0, "received_at_utc": t0}))
+    sim.process_event(ReplayEvent(t0, "adl_risk", "WIFUSDT", {"adl_risk": "low"}))
     sim.process_event(
         ReplayEvent(t0, "depth", "WIFUSDT", {"best_bid": 0.2000, "top5_bid_notional_usdt": 150_000.0, "queue_ahead_qty_at_limit": 50.0})
     )

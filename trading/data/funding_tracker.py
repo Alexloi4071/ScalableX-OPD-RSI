@@ -23,6 +23,11 @@ import aiohttp
 DEFAULT_FUNDING_INTERVAL_HOURS = 8
 ALLOWED_FUNDING_INTERVAL_HOURS = frozenset({1, 2, 4, 8})
 MS_PER_HOUR = 3_600_000
+ALLOWED_ADL_RISK_RATINGS = frozenset({"low", "medium", "high"})
+DEFAULT_ADL_RISK_MAX_AGE_SEC: float = 3600.0  # 2x Binance 30m /fapi/v1/symbolAdlRisk cadence
+DEFAULT_ISOLATED_1X_MAINTENANCE_MARGIN_RATE: float = 0.05  # Conservative altcoin MMR tier for 1x isolated
+# 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
+PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT = 0.25
 
 
 class MissingFundingDataError(ValueError):
@@ -205,6 +210,7 @@ class FundingTracker:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._cache: dict[str, FundingSchedule] = {}
         self._adl_risk_cache: dict[str, str] = {}
+        self._adl_risk_updated_by_symbol: dict[str, datetime] = {}
         self._adl_risk_updated_utc: datetime | None = None
         self._init_db()
         self._load_cache()
@@ -459,7 +465,13 @@ class FundingTracker:
             missing_settlements = [
                 ts for ts in settlement_times if not rates_by_ts_ms or ts not in rates_by_ts_ms
             ]
-            if missing_settlements and sched.rate_event_ts_ms is not None:
+            if missing_settlements:
+                # #16a: Fail-closed on missing/NULL rate_event_ts_ms — never silently reuse an unverified rate!
+                if sched.rate_event_ts_ms is None or sched.rate_event_ts_ms <= 0:
+                    raise MissingFundingDataError(
+                        f"Tracked funding rate for {symbol} has missing/NULL rate_event_ts_ms "
+                        "(fail-closed; refusing unverified stale rate reuse)"
+                    )
                 # 1. Guard against future-rate lookahead backfill
                 if any(sched.rate_event_ts_ms > ts + 60_000 for ts in missing_settlements):
                     raise MissingFundingDataError(
@@ -529,11 +541,13 @@ class FundingTracker:
         expected_hold_minutes: int,
         explicit_rate: float | None = None,
         explicit_rate_source: str | None = None,
+        max_rate_age_ms: int | None = None,
     ) -> "ExpectedFundingEstimate":
         """
-        Compute expected funding cost snapshot for accounting at entry (Batch 1 #16a):
-          - Uses tracked `@markPrice` funding rate (`sched.last_funding_rate`) or an explicitly provided
-            audited rate — NEVER silently fabricates 0.0 when no funding rate has been observed.
+        Compute expected funding cost snapshot for accounting at entry (Batch 1 / 1b #16a):
+          - Uses fresh tracked `@markPrice` funding rate (`sched.last_funding_rate` with valid non-NULL,
+            non-stale `rate_event_ts_ms`) or an explicitly provided audited rate — NEVER silently fabricates
+            0.0 or reuses a stale / NULL-timestamp rate.
           - High-funding-rate entry rejection filtering is intentionally NOT performed here (deferred to EXP-02).
         """
         sym = symbol.upper().strip()
@@ -545,12 +559,39 @@ class FundingTracker:
             exit_ts_ms=entry_ts_ms + hold_ms,
             interval_hours=interval_hours,
         )
+        age_limit_ms = (
+            int(max_rate_age_ms)
+            if max_rate_age_ms is not None
+            else int(interval_hours * MS_PER_HOUR)
+        )
         rate: float | None
         rate_source: str
         if explicit_rate is not None and math.isfinite(explicit_rate):
             rate = float(explicit_rate)
             rate_source = str(explicit_rate_source or "explicit_rate").strip() or "explicit_rate"
         elif sched.last_funding_rate is not None and math.isfinite(sched.last_funding_rate):
+            # #16a: Enforce non-NULL timestamp & freshness on tracked rate (no silent stale reuse)
+            if sched.rate_event_ts_ms is None or sched.rate_event_ts_ms <= 0:
+                return ExpectedFundingEstimate(
+                    symbol=sym,
+                    funding_rate=None,
+                    funding_interval_hours=interval_hours,
+                    settlements_within_ttl=len(settlements),
+                    expected_settlement_funding_usdt=None,
+                    prorata_funding_usdt=None,
+                    rate_source="missing_rate_timestamp",
+                )
+            age_ms = int(entry_ts_ms) - int(sched.rate_event_ts_ms)
+            if age_ms > age_limit_ms or int(sched.rate_event_ts_ms) > int(entry_ts_ms) + 60_000:
+                return ExpectedFundingEstimate(
+                    symbol=sym,
+                    funding_rate=None,
+                    funding_interval_hours=interval_hours,
+                    settlements_within_ttl=len(settlements),
+                    expected_settlement_funding_usdt=None,
+                    prorata_funding_usdt=None,
+                    rate_source="stale_or_future_rate",
+                )
             rate = float(sched.last_funding_rate)
             rate_source = "tracked_mark_price_ws"
         else:
@@ -585,9 +626,19 @@ class FundingTracker:
         ratings: Mapping[str, str],
         *,
         updated_at_utc: datetime | None = None,
+        full_snapshot: bool = False,
     ) -> int:
-        """Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings in tracker cache."""
-        updated = 0
+        """
+        Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings with per-symbol timestamps.
+        When `full_snapshot=True` (REST refresh), evicts symbols absent from the snapshot and clears
+        the entire cache on an empty response so stale `'low'` ratings can NEVER survive (#17).
+        """
+        ts_now = updated_at_utc or datetime.now(timezone.utc)
+        if ts_now.tzinfo is None:
+            ts_now = ts_now.replace(tzinfo=timezone.utc)
+        ts_now = ts_now.astimezone(timezone.utc)
+
+        validated: dict[str, str] = {}
         for raw_sym, raw_rating in ratings.items():
             sym = str(raw_sym).upper().strip()
             if not sym:
@@ -597,13 +648,56 @@ class FundingTracker:
                 raise ValueError(
                     f"Invalid ADL rating {raw_rating!r} for {sym}; allowed={sorted(ALLOWED_ADL_RISK_RATINGS)}"
                 )
-            self._adl_risk_cache[sym] = rating
-            updated += 1
-        self._adl_risk_updated_utc = updated_at_utc or datetime.now(timezone.utc)
-        return updated
+            validated[sym] = rating
 
-    def get_adl_risk_rating(self, symbol: str) -> str | None:
-        return self._adl_risk_cache.get(symbol.upper().strip())
+        if full_snapshot:
+            self._adl_risk_cache.clear()
+            self._adl_risk_updated_by_symbol.clear()
+            if not validated:
+                self._adl_risk_updated_utc = None
+                return 0
+            self._adl_risk_cache.update(validated)
+            for sym in validated:
+                self._adl_risk_updated_by_symbol[sym] = ts_now
+            self._adl_risk_updated_utc = ts_now
+            return len(validated)
+
+        if not validated:
+            return 0
+        for sym, rating in validated.items():
+            self._adl_risk_cache[sym] = rating
+            self._adl_risk_updated_by_symbol[sym] = ts_now
+        self._adl_risk_updated_utc = ts_now
+        return len(validated)
+
+    def get_adl_risk_rating(
+        self,
+        symbol: str,
+        *,
+        now_utc: datetime | None = None,
+        max_age_sec: float = DEFAULT_ADL_RISK_MAX_AGE_SEC,
+    ) -> str | None:
+        """
+        Return cached ADL risk rating ONLY if fresh (`age <= max_age_sec`, default 3600s = 2x Binance's
+        30m `/fapi/v1/symbolAdlRisk` cadence). Expired or missing timestamps return `None` fail-closed (#17).
+        """
+        if isinstance(max_age_sec, bool) or not math.isfinite(max_age_sec) or max_age_sec <= 0.0:
+            raise ValueError(f"max_age_sec must be finite > 0, got {max_age_sec!r}")
+        sym = symbol.upper().strip()
+        rating = self._adl_risk_cache.get(sym)
+        if rating is None:
+            return None
+        updated_at = self._adl_risk_updated_by_symbol.get(sym) or self._adl_risk_updated_utc
+        if updated_at is None:
+            return None
+        ref_now = now_utc or datetime.now(timezone.utc)
+        if ref_now.tzinfo is None:
+            ref_now = ref_now.replace(tzinfo=timezone.utc)
+        ref_now = ref_now.astimezone(timezone.utc)
+        age_sec = (ref_now - updated_at).total_seconds()
+        if age_sec > float(max_age_sec) or age_sec < -300.0:
+            return None
+        return rating
 
     async def refresh_adl_risk_from_rest(
         self,
@@ -612,17 +706,50 @@ class FundingTracker:
         session: aiohttp.ClientSession | None = None,
         *,
         fetcher: Any = None,
+        now_utc: datetime | None = None,
     ) -> dict[str, str]:
-        """Production refresh calling official `GET /fapi/v1/symbolAdlRisk` via `fetch_symbol_adl_risk`."""
+        """
+        Production refresh calling official `GET /fapi/v1/symbolAdlRisk` via `fetch_symbol_adl_risk`.
+        Applies `full_snapshot=True` and fails closed on empty snapshot after clearing stale cache (#17).
+        """
         fetch_fn = fetcher or fetch_symbol_adl_risk
         ratings = await fetch_fn(rest_base_url=rest_base_url, proxy_url=proxy_url, session=session)
-        self.update_adl_risk_ratings(ratings)
-        return dict(ratings)
+        if not isinstance(ratings, Mapping):
+            self.update_adl_risk_ratings({}, updated_at_utc=now_utc, full_snapshot=True)
+            raise RuntimeError(f"Invalid /fapi/v1/symbolAdlRisk payload type: {type(ratings).__name__}")
+        count = self.update_adl_risk_ratings(ratings, updated_at_utc=now_utc, full_snapshot=True)
+        if count == 0:
+            raise RuntimeError("Empty /fapi/v1/symbolAdlRisk snapshot received (fail-closed; stale ADL cache cleared)")
+        return dict(self._adl_risk_cache)
 
 
-ALLOWED_ADL_RISK_RATINGS = frozenset({"low", "medium", "high"})
-# 暫定門檻（未經真實 L2 數據驗證，錄盤後重估；不得弱化，非最終拍板值）
-PROVISIONAL_MIN_LIQUIDATION_DISTANCE_PCT = 0.25
+def estimate_isolated_1x_liquidation_price(
+    entry_price: float,
+    *,
+    side: str = "BUY",
+    maintenance_margin_rate: float = DEFAULT_ISOLATED_1X_MAINTENANCE_MARGIN_RATE,
+) -> float:
+    """
+    Deterministic conservative 1x isolated perpetual liquidation price estimate (#17):
+    For 1x isolated LONG entered at `entry_price` with maintenance margin rate `m` (default 5% conservative tier):
+      `equity_at_liq = entry_price * qty - (entry_price - liq_px) * qty = liq_px * qty`
+      Liquidation occurs when `liq_px * qty == m * liq_px * qty`? No — in Binance isolated 1x:
+      initial margin = `entry_price * qty`, unrealized loss = `(entry_price - liq_px) * qty`,
+      remaining wallet = `liq_px * qty`, maintenance margin = `m * liq_px * qty`, so with extra fee/buffer
+      conservative 1x isolated liquidation price = `entry_price * m / (1.0 - m)` (for BUY/LONG).
+    """
+    px = float(entry_price)
+    mmr = float(maintenance_margin_rate)
+    if not math.isfinite(px) or px <= 0.0:
+        raise ValueError(f"entry_price must be finite > 0, got {entry_price!r}")
+    if not math.isfinite(mmr) or mmr <= 0.0 or mmr >= 0.5:
+        raise ValueError(f"maintenance_margin_rate must be in (0, 0.5), got {maintenance_margin_rate!r}")
+    side_norm = str(side).upper().strip()
+    if side_norm in ("BUY", "LONG"):
+        return round(px * (mmr / (1.0 - mmr)), 8)
+    if side_norm in ("SELL", "SHORT"):
+        return round(px * (2.0 - mmr) / (1.0 + mmr), 8)
+    raise ValueError(f"Unsupported side for liquidation estimate: {side!r}")
 
 
 @dataclass(frozen=True)

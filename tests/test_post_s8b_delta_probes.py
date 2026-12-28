@@ -232,14 +232,23 @@ def test_probe_4_forged_reservation_and_negative_budget_ledger_fail_closed(tmp_p
         ledger.record_usage(tokens=-100)
 
 
-def test_probe_5_execution_mode_propagates_through_base_strategy_and_log_rollout_idempotent(tmp_path: Path) -> None:
-    live_verifier = BinanceFuturesModeVerifier(
-        api_key="k",
-        api_secret="s",
-        transport=lambda m, u, h, t: type(
-            "_R", (), {"status_code": 200, "body": [{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]}
-        )(),
-    )
+def test_probe_5_execution_mode_propagates_through_base_strategy_and_log_rollout_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return json.dumps([{"symbol": "WIFUSDT", "leverage": "1", "marginType": "isolated"}]).encode("utf-8")
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda req, timeout=5.0: _FakeResp())
+    live_verifier = BinanceFuturesModeVerifier(api_key="k", api_secret="s")
 
     db_path = tmp_path / "live_exec.db"
     rollouts_dir = tmp_path / "rollouts"
