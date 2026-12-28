@@ -377,7 +377,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
     ledger_tok = BudgetLedger(
         path=tmp_path / "race_tokens.json",
         max_daily_tokens=20_000,
-        max_daily_calls=50,
+        max_daily_calls=10,
         max_output_tokens_per_call=8_000,
         clock_fn=lambda: "2026-12-26",
     )

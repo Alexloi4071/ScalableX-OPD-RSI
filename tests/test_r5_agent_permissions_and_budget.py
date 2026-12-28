@@ -245,7 +245,7 @@ def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or
     conc_ledger = BudgetLedger(
         path=tmp_path / "conc_budget.json",
         max_daily_tokens=300_000,
-        max_daily_calls=100,
+        max_daily_calls=10,
         clock_fn=lambda: "2026-12-25",
     )
     threads = [

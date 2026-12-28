@@ -499,7 +499,8 @@ def test_s2_4_and_s2_5_budget_settlement_ceiling_corrupt_ledger_and_secret_patte
         with pytest.raises(BudgetExceededError, match="Corrupt"):
             bad_ledger.load()
 
-    # 3. JWT & 64-char mixed-case Binance API credential detected, while lowercase SHA-256 hex does NOT false-positive
+    # 3. JWT & 64-char mixed-case Binance API credential detected; generic sha256= label MUST NOT
+    # bypass bare_hex_secret (#31), while exact governed JSON telemetry fields remain allowed.
     jwt_sample = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
     binance_64 = "Ab3Cd5Ef7Gh9Ij2Kl4Mn6Op8Qr1St3Uv5Wx7Yz9aB2cD4eF6gH8iJ1kL3mN5oP7q"
     assert len(binance_64) == 64
@@ -507,7 +508,8 @@ def test_s2_4_and_s2_5_budget_settlement_ceiling_corrupt_ledger_and_secret_patte
 
     assert "jwt_token" in detect_secret_categories(f"auth={jwt_sample}")
     assert "binance_api_credential" in detect_secret_categories(f'key="{binance_64}"')
-    assert detect_secret_categories(f"bundle sha256={sha256_hex}") == []
+    assert "bare_hex_secret" in detect_secret_categories(f"bundle sha256={sha256_hex}")
+    assert detect_secret_categories(json.dumps({"bundle_sha256": sha256_hex})) == []
 
 
 def test_perp_force_order_um_st_filter_and_adl_mark_last_tail_risk() -> None:

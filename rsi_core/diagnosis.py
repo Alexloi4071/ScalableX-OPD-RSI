@@ -320,7 +320,7 @@ _SENSITIVE_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
 )
 
-# S2-5: Common secret format patterns (default-on, independent of os.environ).
+# S2-5 + Batch 2b (#31): Common secret format patterns (default-on, independent of os.environ).
 # Returns category names ONLY — never returns or logs matched secret substrings.
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
@@ -331,26 +331,30 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("discord_bot_token", re.compile(r"\b[MN][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}\b")),
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
-    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{24,}")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")),
     (
         "credential_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|secret|token)["']?\s*[:=]\s*["']?[A-Za-z0-9+/=_~.-]{16,}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|private[_-]?key|password|passwd|passphrase|credential|secret|token)(?![A-Za-z0-9_])["']?\s*[:=]\s*(?:["'](?P<qval>[^"'\r\n]{12,})["']|(?P<uval>[^\s"'`,;{}()\[\]]{12,}))"""
         ),
     ),
     (
         "hex_secret_assignment",
         re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)["']?\s*[:=]\s*["']?[0-9a-fA-F]{32,128}["']?"""
+            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?(?P<hval>[0-9a-fA-F]{32,128})["']?"""
         ),
     ),
 )
 
 _HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
 _BINANCE_API_CREDENTIAL_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{64}(?![A-Za-z0-9])")
-_BARE_HEX64_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{64}(?![0-9a-fA-F])")
-_SAFE_HASH_PREFIX_RE = re.compile(
-    r"""(?i)(?:sha[_-]?256|digest|hash|commit|checksum|seal|fingerprint|etag|git_sha|head_sha|parent_sha|bundle_sha|tree_sha|row_integrity|paired_tasks)["']?\s*[:=]?\s*["']?$"""
+# #31: Catch bare hex secrets across 48..128 hex chars (covers 63, 64, 65, 96, 128-hex; excludes 40-char git SHAs)
+_BARE_HEX_SECRET_RE = re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{48,128}(?![0-9a-fA-F])")
+# #31: Strict allowlist of EXACT governed JSON telemetry hash fields ONLY (NEVER bare sha256= / hash= / digest=!)
+_STRICT_GOVERNED_JSON_HASH_PREFIX_RE = re.compile(
+    r'"(?:prompt_sha256|schema_sha256|input_sha256|payload_sha256|bundle_sha256|'
+    r'uncompressed_csv_sha256|paired_tasks_sha256|row_integrity_sha256|'
+    r'harness_hash|memory_hash|risk_limits_hash|decision_digest)"\s*:\s*"$'
 )
 _PURE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 # Safe placeholder values that should not false-positive on generic `secret=`/`token=`
@@ -362,7 +366,9 @@ _SAFE_ASSIGNMENT_PLACEHOLDERS = frozenset(
         "changeme",
         "your_secret_here",
         "your_token_here",
+        "your_api_key_here",
         "example_token_placeholder",
+        "[redacted_secret_blocked]",
     }
 )
 
@@ -377,21 +383,32 @@ def _shannon_entropy(token: str) -> float:
     return -sum((c / n) * math.log2(c / n) for c in counts.values())
 
 
-def scan_secret_patterns(text: str) -> list[str]:
+def scan_secret_patterns(
+    text: str,
+    *,
+    allow_governed_json_hashes: bool = True,
+) -> list[str]:
     """
-    Scan text for common secret formats, generic secret=/token= assignments, bare 64-hex secrets,
-    and high-entropy credential tokens.
+    Scan text for common secret formats, generic secret=/token=/mysecret= assignments (including
+    special-character & low-entropy values), bare 48-128 hex secrets, and high-entropy credentials.
+    Iterates ALL matches via `finditer()` so an earlier safe placeholder can NEVER mask a real
+    secret later in the same text (#31).
     Returns ONLY pattern category names (NEVER returns the matched secret text).
     """
     categories: list[str] = []
     for name, pattern in _SECRET_PATTERNS:
-        m = pattern.search(text)
-        if m:
-            if name in ("credential_assignment", "hex_secret_assignment"):
-                matched_val = re.split(r"[:=]", m.group(0), maxsplit=1)[-1].strip().strip("\"'").lower()
-                if matched_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+        for m in pattern.finditer(text):
+            if name == "credential_assignment":
+                raw_val = m.group("qval") if m.group("qval") is not None else (m.group("uval") or "")
+                cleaned_val = raw_val.strip().strip("\"'").lower()
+                if cleaned_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+                    continue
+            elif name == "hex_secret_assignment":
+                cleaned_val = (m.group("hval") or "").strip().lower()
+                if cleaned_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
                     continue
             categories.append(name)
+            break
 
     for match in _BINANCE_API_CREDENTIAL_RE.finditer(text):
         tok = match.group(0)
@@ -404,15 +421,19 @@ def scan_secret_patterns(text: str) -> list[str]:
             categories.append("binance_api_credential")
             break
 
-    # #31: Catch bare 64-char hex secrets when NOT explicitly labeled as a SHA-256 / digest / commit / hash
-    for match in _BARE_HEX64_RE.finditer(text):
+    # #31: Catch bare 48..128-char hex secrets (including 63/64/65/128-hex and low-entropy hex).
+    # Bare `sha256=` / `hash=` / `digest=` labels are NO LONGER exempted (blocks label-wrapping bypass).
+    # Only exact 64-char lowercase hex on strict governed JSON telemetry keys is exempted when allowed.
+    for match in _BARE_HEX_SECRET_RE.finditer(text):
         tok = match.group(0)
-        if _shannon_entropy(tok.lower()) < 3.2:
+        # Skip only degenerate single-character padding (e.g. "0"*64)
+        if len(set(tok.lower())) <= 1:
             continue
-        prefix_start = max(0, match.start() - 64)
-        prefix = text[prefix_start : match.start()]
-        if _SAFE_HASH_PREFIX_RE.search(prefix):
-            continue
+        if allow_governed_json_hashes and len(tok) == 64 and tok == tok.lower():
+            prefix_start = max(0, match.start() - 64)
+            prefix = text[prefix_start : match.start()]
+            if _STRICT_GOVERNED_JSON_HASH_PREFIX_RE.search(prefix):
+                continue
         categories.append("bare_hex_secret")
         break
 
@@ -453,7 +474,12 @@ def check_forbidden_terms(text: str, forbidden_terms: Sequence[str]) -> list[str
     return hits
 
 
-def detect_secret_categories(text: str, extra_forbidden: Sequence[str] = ()) -> list[str]:
+def detect_secret_categories(
+    text: str,
+    extra_forbidden: Sequence[str] = (),
+    *,
+    allow_governed_json_hashes: bool = True,
+) -> list[str]:
     """
     Unified default-on secret detector combining active env secrets, explicit forbidden terms,
     and pattern-based secret scanning (including NUL-interleaved / UTF-16 decoded text).
@@ -469,14 +495,22 @@ def detect_secret_categories(text: str, extra_forbidden: Sequence[str] = ()) -> 
             categories.append("env_secret")
         if extra_forbidden and check_forbidden_terms(view, extra_forbidden):
             categories.append("forbidden_term")
-        categories.extend(scan_secret_patterns(view))
+        categories.extend(
+            scan_secret_patterns(view, allow_governed_json_hashes=allow_governed_json_hashes)
+        )
     return list(dict.fromkeys(categories))
 
 
-def scan_secret_bytes(raw: bytes, extra_forbidden: Sequence[str] = ()) -> list[str]:
+def scan_secret_bytes(
+    raw: bytes,
+    extra_forbidden: Sequence[str] = (),
+    *,
+    allow_governed_json_hashes: bool = False,
+) -> list[str]:
     """
     Scan raw file bytes across UTF-8, UTF-16LE, UTF-16BE, and NUL-stripped ASCII views (#31)
     so UTF-16 (with or without BOM) can NEVER bypass secret detection.
+    Defaults to `allow_governed_json_hashes=False` for raw file/patch scans (zero label exemptions).
     """
     if not raw:
         return []
@@ -500,7 +534,13 @@ def scan_secret_bytes(raw: bytes, extra_forbidden: Sequence[str] = ()) -> list[s
 
     for view in decoded_views:
         if view:
-            categories.extend(detect_secret_categories(view, extra_forbidden=extra_forbidden))
+            categories.extend(
+                detect_secret_categories(
+                    view,
+                    extra_forbidden=extra_forbidden,
+                    allow_governed_json_hashes=allow_governed_json_hashes,
+                )
+            )
     return list(dict.fromkeys(categories))
 
 
@@ -510,10 +550,12 @@ def scan_file_for_secrets(
     *,
     chunk_bytes: int = 1_048_576,
     overlap_bytes: int = 4096,
+    allow_governed_json_hashes: bool = False,
 ) -> list[str]:
     """
     Stream-scan an ENTIRE file for secrets in overlapping chunks (#31 — NO 5 MiB truncation!).
     Handles UTF-8, UTF-16LE, and UTF-16BE across chunk boundaries by keeping even-aligned overlap.
+    Defaults to `allow_governed_json_hashes=False` so code/patch files cannot wrap secrets in hash labels.
     Returns ONLY redacted category labels.
     """
     p = Path(path)
@@ -539,7 +581,11 @@ def scan_file_for_secrets(
                 window = bom_prefix + chunk
             else:
                 window = bom_prefix + tail + chunk
-            hits = scan_secret_bytes(window, extra_forbidden=extra_forbidden)
+            hits = scan_secret_bytes(
+                window,
+                extra_forbidden=extra_forbidden,
+                allow_governed_json_hashes=allow_governed_json_hashes,
+            )
             if hits:
                 categories.extend(hits)
             # Retain an even-aligned tail for boundary-straddling secrets
@@ -586,6 +632,9 @@ class BudgetState:
 
 _BUDGET_THREAD_LOCKS: dict[str, threading.Lock] = {}
 _BUDGET_LOCKS_GUARD = threading.Lock()
+# #29: In-process monotonic high-water mark per resolved ledger path -> {day_cst: (min_calls, min_tokens)}
+# Prevents whole-file deletion + recreation from silently resetting daily budget counters to 0.
+_BUDGET_HIGH_WATER: dict[str, dict[str, tuple[int, int]]] = {}
 
 
 def _get_thread_lock(lock_key: str) -> threading.Lock:
@@ -595,6 +644,20 @@ def _get_thread_lock(lock_key: str) -> threading.Lock:
             lk = threading.Lock()
             _BUDGET_THREAD_LOCKS[lock_key] = lk
         return lk
+
+
+def _record_high_water(ledger_path: Path, day: str, total_calls: int, total_tokens: int) -> None:
+    key = str(ledger_path.resolve())
+    with _BUDGET_LOCKS_GUARD:
+        by_day = _BUDGET_HIGH_WATER.setdefault(key, {})
+        prev_c, prev_t = by_day.get(day, (0, 0))
+        by_day[day] = (max(prev_c, int(total_calls)), max(prev_t, int(total_tokens)))
+
+
+def _get_high_water(ledger_path: Path) -> dict[str, tuple[int, int]]:
+    key = str(ledger_path.resolve())
+    with _BUDGET_LOCKS_GUARD:
+        return dict(_BUDGET_HIGH_WATER.get(key, {}))
 
 
 @contextlib.contextmanager
@@ -635,18 +698,24 @@ class BudgetLedger:
     """
     Cross-restart persistent daily Codex budget hard breaker backed by storage/budget_summary.json.
 
-    R5 + S2-4 Unbypassable Hardening:
+    R5 + S2-4 + Batch 2b (#29) Unbypassable Hardening:
+      - Hardcoded ceilings (`HARD_MAX_DAILY_TOKENS=300_000`, `HARD_MAX_DAILY_CALLS=10`) enforced
+        directly in `__init__`, `from_settings`, AND every runtime check (blocks direct constructor
+        `max_daily_tokens=1e9` or post-init attribute mutation).
       - Authoritative CST date comes from system clock (`clock_fn`), NEVER spoofable by caller `date_cst`.
       - Per-date totals AND active in-flight reservations are persisted in `days` map under an exclusive
         cross-thread + cross-process file lock + fsync.
-      - Atomic check+reserve (`reserve_call`) eliminates check-then-act concurrency bypass: concurrent
-        callers' combined committed + reserved calls/tokens can NEVER exceed daily caps.
-      - Settlement (`settle_reservation` / `settle_failed_reservation`) reconciles actual usage or failure
-        penalty cleanly ONCE and releases unused reservation headroom without double-billing.
-      - Single-call token ceiling (`max_tokens_per_call`) includes BOTH prompt input tokens AND
-        `max_output_tokens_per_call` ceiling BEFORE invoking the model.
+      - Strict canonical schema verification: ALL top-level counters (`date_cst`, `total_calls`,
+        `total_tokens`, `total_usd`, `unrecorded_retries`, `reserved_calls`, `reserved_tokens`) must be
+        present and match `days[date_cst]`; NO legacy missing-field default-to-allow fallback.
+      - Companion monotonic anchor (`.<name>.anchor` + SHA-256) AND in-process monotonic high-water
+        tracker block whole-file deletion or counter rollback resets fail-closed.
       - `total_usd` is ALWAYS `"unrecorded"`.
     """
+
+    HARD_MAX_DAILY_TOKENS: int = 300_000
+    HARD_MAX_DAILY_CALLS: int = 10
+    HARD_MAX_TOKENS_PER_CALL: int = 300_000
 
     def __init__(
         self,
@@ -660,18 +729,37 @@ class BudgetLedger:
         max_settlement_multiplier: float = 2.0,
         clock_fn: Callable[[], str] | None = None,
     ) -> None:
-        if (
-            max_daily_tokens <= 0
-            or max_daily_calls <= 0
-            or max_tokens_per_call <= 0
-            or max_output_tokens_per_call <= 0
+        for fname, val in (
+            ("max_daily_tokens", max_daily_tokens),
+            ("max_daily_calls", max_daily_calls),
+            ("max_tokens_per_call", max_tokens_per_call),
+            ("max_output_tokens_per_call", max_output_tokens_per_call),
+            ("failed_call_token_penalty", failed_call_token_penalty),
         ):
-            raise ValueError("Budget limits must be positive integers")
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{fname} must be a positive integer, got {val!r}")
+        if max_daily_tokens > self.HARD_MAX_DAILY_TOKENS:
+            raise ValueError(
+                f"max_daily_tokens ({max_daily_tokens}) exceeds hardcoded ceiling ({self.HARD_MAX_DAILY_TOKENS})"
+            )
+        if max_daily_calls > self.HARD_MAX_DAILY_CALLS:
+            raise ValueError(
+                f"max_daily_calls ({max_daily_calls}) exceeds hardcoded ceiling ({self.HARD_MAX_DAILY_CALLS})"
+            )
+        if max_tokens_per_call > self.HARD_MAX_TOKENS_PER_CALL:
+            raise ValueError(
+                f"max_tokens_per_call ({max_tokens_per_call}) exceeds hardcoded ceiling ({self.HARD_MAX_TOKENS_PER_CALL})"
+            )
         if max_output_tokens_per_call >= max_tokens_per_call:
             raise ValueError(
                 f"max_output_tokens_per_call ({max_output_tokens_per_call}) must be < max_tokens_per_call ({max_tokens_per_call})"
             )
-        if not math.isfinite(float(max_settlement_multiplier)) or float(max_settlement_multiplier) < 1.0:
+        if (
+            isinstance(max_settlement_multiplier, bool)
+            or not isinstance(max_settlement_multiplier, (int, float))
+            or not math.isfinite(float(max_settlement_multiplier))
+            or float(max_settlement_multiplier) < 1.0
+        ):
             raise ValueError(f"max_settlement_multiplier must be finite and >= 1.0, got {max_settlement_multiplier!r}")
         self.path = Path(path)
         self.max_daily_tokens = int(max_daily_tokens)
@@ -682,8 +770,32 @@ class BudgetLedger:
         self.max_settlement_multiplier = float(max_settlement_multiplier)
         self._clock_fn: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
 
-    HARD_MAX_DAILY_TOKENS: int = 300_000
-    HARD_MAX_DAILY_CALLS: int = 10
+    @property
+    def _anchor_path(self) -> Path:
+        return self.path.with_name(f".{self.path.name}.anchor")
+
+    def _assert_runtime_ceilings(self) -> None:
+        """Fail-closed defense against post-init attribute mutation of budget caps (#29)."""
+        if (
+            isinstance(self.max_daily_tokens, bool)
+            or not isinstance(self.max_daily_tokens, int)
+            or self.max_daily_tokens <= 0
+            or self.max_daily_tokens > self.HARD_MAX_DAILY_TOKENS
+        ):
+            raise BudgetExceededError(
+                f"BudgetLedger.max_daily_tokens={self.max_daily_tokens!r} violates hard ceiling "
+                f"1..{self.HARD_MAX_DAILY_TOKENS} (fail-closed)"
+            )
+        if (
+            isinstance(self.max_daily_calls, bool)
+            or not isinstance(self.max_daily_calls, int)
+            or self.max_daily_calls <= 0
+            or self.max_daily_calls > self.HARD_MAX_DAILY_CALLS
+        ):
+            raise BudgetExceededError(
+                f"BudgetLedger.max_daily_calls={self.max_daily_calls!r} violates hard ceiling "
+                f"1..{self.HARD_MAX_DAILY_CALLS} (fail-closed)"
+            )
 
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "BudgetLedger":
@@ -692,11 +804,11 @@ class BudgetLedger:
         cb = raw.get("codex_bridge", {})
         raw_tokens = cb.get("max_daily_tokens", cls.HARD_MAX_DAILY_TOKENS)
         raw_calls = cb.get("max_daily_calls", cls.HARD_MAX_DAILY_CALLS)
-        if isinstance(raw_tokens, bool) or int(raw_tokens) > cls.HARD_MAX_DAILY_TOKENS:
+        if isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int) or raw_tokens > cls.HARD_MAX_DAILY_TOKENS:
             raise ValueError(
                 f"codex_bridge.max_daily_tokens ({raw_tokens}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_TOKENS})"
             )
-        if isinstance(raw_calls, bool) or int(raw_calls) > cls.HARD_MAX_DAILY_CALLS:
+        if isinstance(raw_calls, bool) or not isinstance(raw_calls, int) or raw_calls > cls.HARD_MAX_DAILY_CALLS:
             raise ValueError(
                 f"codex_bridge.max_daily_calls ({raw_calls}) exceeds hardcoded ceiling ({cls.HARD_MAX_DAILY_CALLS})"
             )
@@ -713,8 +825,109 @@ class BudgetLedger:
         """Authoritative CST date from system clock (ignores caller override to prevent date-spoofing reset)."""
         return self._clock_fn()
 
+    @staticmethod
+    def _compute_anchor_sha256(days_high_water: Mapping[str, Mapping[str, int]]) -> str:
+        body = json.dumps(dict(days_high_water), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+    def _read_anchor_unlocked(self) -> dict[str, dict[str, int]] | None:
+        if not self._anchor_path.exists():
+            return None
+        try:
+            raw = self._anchor_path.read_text(encoding="utf-8").strip()
+            obj = json.loads(raw)
+        except Exception as exc:
+            raise BudgetExceededError(
+                f"Corrupt budget monotonic anchor at {self._anchor_path}: {exc} (fail-closed)"
+            ) from None
+        if not isinstance(obj, dict) or not isinstance(obj.get("days"), dict):
+            raise BudgetExceededError(
+                f"Corrupt budget monotonic anchor at {self._anchor_path}: missing 'days' (fail-closed)"
+            )
+        stored_sha = obj.get("sha256")
+        days_hw = obj["days"]
+        parsed: dict[str, dict[str, int]] = {}
+        for day_key, rec in days_hw.items():
+            if not isinstance(day_key, str) or not isinstance(rec, dict):
+                raise BudgetExceededError(f"Corrupt budget anchor entry {day_key!r} (fail-closed)")
+            parsed[day_key] = {
+                "total_calls": self._require_present_non_neg_int(rec, "total_calls", f"anchor[{day_key}]"),
+                "total_tokens": self._require_present_non_neg_int(rec, "total_tokens", f"anchor[{day_key}]"),
+            }
+        expected_sha = self._compute_anchor_sha256(parsed)
+        if not isinstance(stored_sha, str) or stored_sha != expected_sha:
+            raise BudgetExceededError(
+                f"Corrupt budget monotonic anchor at {self._anchor_path}: sha256 mismatch (fail-closed)"
+            )
+        return parsed
+
+    def _write_anchor_unlocked(self, days_map: Mapping[str, Mapping[str, Any]]) -> None:
+        prev_anchor = self._read_anchor_unlocked() or {}
+        merged: dict[str, dict[str, int]] = {
+            k: {"total_calls": v["total_calls"], "total_tokens": v["total_tokens"]}
+            for k, v in prev_anchor.items()
+        }
+        for day_key, entry in days_map.items():
+            tc = int(entry["total_calls"])
+            tt = int(entry["total_tokens"])
+            prev = merged.get(day_key, {"total_calls": 0, "total_tokens": 0})
+            new_c = max(prev["total_calls"], tc)
+            new_t = max(prev["total_tokens"], tt)
+            merged[day_key] = {"total_calls": new_c, "total_tokens": new_t}
+            _record_high_water(self.path, day_key, new_c, new_t)
+        if len(merged) > 60:
+            for old_key in sorted(merged)[:-60]:
+                merged.pop(old_key, None)
+        payload = {
+            "days": merged,
+            "sha256": self._compute_anchor_sha256(merged),
+        }
+        tmp = self._anchor_path.with_name(f".{self._anchor_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self._anchor_path)
+
+    def _verify_against_monotonic_anchors_unlocked(self, days: Mapping[str, Any]) -> None:
+        anchor_days = self._read_anchor_unlocked() or {}
+        mem_hw = _get_high_water(self.path)
+        all_anchored_days = set(anchor_days) | set(mem_hw)
+        for day_key in all_anchored_days:
+            a_c, a_t = 0, 0
+            if day_key in anchor_days:
+                a_c = max(a_c, anchor_days[day_key]["total_calls"])
+                a_t = max(a_t, anchor_days[day_key]["total_tokens"])
+            if day_key in mem_hw:
+                a_c = max(a_c, mem_hw[day_key][0])
+                a_t = max(a_t, mem_hw[day_key][1])
+            if a_c == 0 and a_t == 0:
+                continue
+            if day_key not in days or not isinstance(days[day_key], dict):
+                raise BudgetExceededError(
+                    f"Budget ledger tamper/reset detected at {self.path}: anchored day {day_key!r} "
+                    f"was deleted (expected calls>={a_c}, tokens>={a_t}; fail-closed)"
+                )
+            cur_entry = days[day_key]
+            cur_c = self._require_present_non_neg_int(cur_entry, "total_calls", f"days[{day_key}]")
+            cur_t = self._require_present_non_neg_int(cur_entry, "total_tokens", f"days[{day_key}]")
+            if cur_c < a_c or cur_t < a_t:
+                raise BudgetExceededError(
+                    f"Budget ledger rollback/reset detected at {self.path} for {day_key!r}: "
+                    f"persisted=({cur_c},{cur_t}) < anchored=({a_c},{a_t}) (fail-closed)"
+                )
+
     def _read_raw_unlocked(self) -> dict[str, Any]:
+        self._assert_runtime_ceilings()
         if not self.path.exists():
+            # #29: Block whole-file deletion reset when monotonic anchor or in-process watermark exists!
+            anchor_days = self._read_anchor_unlocked()
+            mem_hw = _get_high_water(self.path)
+            if anchor_days is not None or bool(mem_hw):
+                raise BudgetExceededError(
+                    f"Budget ledger at {self.path} was deleted while monotonic usage anchor exists "
+                    "(tamper/reset blocked; fail-closed)"
+                )
             return {"days": {}}
         raw = self.path.read_text(encoding="utf-8").strip()
         if not raw:
@@ -731,60 +944,62 @@ class BudgetLedger:
             raise BudgetExceededError(
                 f"Corrupt non-object budget ledger at {self.path} (got {type(data).__name__}; fail-closed)"
             )
-        if "days" in data:
-            days = data["days"]
-            if not isinstance(days, dict):
+        if "days" not in data or not isinstance(data["days"], dict):
+            raise BudgetExceededError(
+                f"Corrupt budget ledger at {self.path}: missing or invalid 'days' map "
+                "(legacy missing-field fallback disabled; fail-closed)"
+            )
+
+        days = data["days"]
+        # Validate EVERY day entry inside 'days' FIRST (catches negative/non-int/missing counters)
+        for day_key in list(days.keys()):
+            if not isinstance(day_key, str) or not day_key.strip():
                 raise BudgetExceededError(
-                    f"Corrupt budget ledger at {self.path}: 'days' must be a JSON object (fail-closed)"
+                    f"Corrupt budget ledger at {self.path}: invalid day key {day_key!r} (fail-closed)"
                 )
-            top_date = data.get("date_cst")
-            if top_date is not None:
-                if not isinstance(top_date, str) or not top_date.strip():
-                    raise BudgetExceededError(
-                        f"Corrupt budget ledger at {self.path}: invalid top-level 'date_cst' (fail-closed)"
-                    )
-                top_key = top_date.strip()
-                if top_key not in days or not isinstance(days[top_key], dict):
-                    raise BudgetExceededError(
-                        f"Corrupt budget ledger at {self.path}: top-level date_cst={top_key!r} "
-                        "missing from 'days' map (tamper/reset blocked, fail-closed)"
-                    )
-                top_entry = days[top_key]
-                for counter_key in ("total_calls", "total_tokens", "unrecorded_retries"):
-                    if counter_key in data:
-                        top_val = self._require_non_neg_int_field(counter_key, data[counter_key])
-                        day_val = self._require_present_non_neg_int(top_entry, counter_key, f"days[{top_key}]")
-                        if top_val != day_val:
-                            raise BudgetExceededError(
-                                f"Corrupt budget ledger at {self.path}: top-level {counter_key}={top_val} "
-                                f"!= days[{top_key}].{counter_key}={day_val} (fail-closed)"
-                            )
-            return data
+            self._day_entry_unlocked(data, day_key)
 
-        # Legacy single-day schema permitted ONLY when ALL mandatory fields are present and valid (never silent reset!)
-        legacy_date = data.get("date_cst")
-        if (
-            isinstance(legacy_date, str)
-            and legacy_date.strip()
-            and "total_calls" in data
-            and "total_tokens" in data
-        ):
-            t_calls = self._require_non_neg_int_field("total_calls", data["total_calls"])
-            t_tokens = self._require_non_neg_int_field("total_tokens", data["total_tokens"])
-            t_retries = self._require_non_neg_int_field("unrecorded_retries", data.get("unrecorded_retries", 0))
-            data["days"] = {
-                legacy_date.strip(): {
-                    "total_calls": t_calls,
-                    "total_tokens": t_tokens,
-                    "unrecorded_retries": t_retries,
-                    "reservations": {},
-                }
-            }
-            return data
+        # #29: ALL top-level summary fields are MANDATORY when the ledger file exists
+        # (prevents deleting top-level counters or `date_cst` to hide tampering!)
+        top_date = data.get("date_cst")
+        if not isinstance(top_date, str) or not top_date.strip():
+            raise BudgetExceededError(
+                f"Corrupt budget ledger at {self.path}: missing or invalid top-level 'date_cst' (fail-closed)"
+            )
+        top_key = top_date.strip()
+        if top_key not in days or not isinstance(days[top_key], dict):
+            raise BudgetExceededError(
+                f"Corrupt budget ledger at {self.path}: top-level date_cst={top_key!r} "
+                "missing from 'days' map (tamper/reset blocked, fail-closed)"
+            )
+        if data.get("total_usd") != "unrecorded":
+            raise BudgetExceededError(
+                f"Corrupt budget ledger at {self.path}: top-level 'total_usd' must be 'unrecorded' (fail-closed)"
+            )
+        top_entry = self._day_entry_unlocked(data, top_key)
+        for counter_key in ("total_calls", "total_tokens", "unrecorded_retries"):
+            top_val = self._require_present_non_neg_int(data, counter_key, "top-level")
+            day_val = int(top_entry[counter_key])
+            if top_val != day_val:
+                raise BudgetExceededError(
+                    f"Corrupt budget ledger at {self.path}: top-level {counter_key}={top_val} "
+                    f"!= days[{top_key}].{counter_key}={day_val} (fail-closed)"
+                )
+        expected_res_calls = sum(int(v["calls"]) for v in top_entry["reservations"].values())
+        expected_res_tokens = sum(int(v["tokens"]) for v in top_entry["reservations"].values())
+        top_res_calls = self._require_present_non_neg_int(data, "reserved_calls", "top-level")
+        top_res_tokens = self._require_present_non_neg_int(data, "reserved_tokens", "top-level")
+        if top_res_calls != expected_res_calls or top_res_tokens != expected_res_tokens:
+            raise BudgetExceededError(
+                f"Corrupt budget ledger at {self.path}: top-level reserved=({top_res_calls},{top_res_tokens}) "
+                f"!= days[{top_key}] reservations=({expected_res_calls},{expected_res_tokens}) (fail-closed)"
+            )
 
-        raise BudgetExceededError(
-            f"Corrupt budget ledger at {self.path}: missing 'days' map and required legacy counters (fail-closed)"
-        )
+        # Cross-check against monotonic anchor & in-process high-water mark
+        self._verify_against_monotonic_anchors_unlocked(days)
+        for day_key, entry_val in days.items():
+            _record_high_water(self.path, day_key, int(entry_val["total_calls"]), int(entry_val["total_tokens"]))
+        return data
 
     @staticmethod
     def _require_non_neg_int_field(field_name: str, val: Any) -> int:
@@ -918,8 +1133,10 @@ class BudgetLedger:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, self.path)
+        self._write_anchor_unlocked(days)
 
     def load(self, date_cst: str | None = None) -> BudgetState:
+        self._assert_runtime_ceilings()
         today = self._today_cst(date_cst)
         with _exclusive_file_lock(self.path):
             data = self._read_raw_unlocked()
@@ -953,6 +1170,7 @@ class BudgetLedger:
         return est_total
 
     def can_call(self, date_cst: str | None = None) -> tuple[bool, str, BudgetState]:
+        self._assert_runtime_ceilings()
         state = self.load(date_cst=date_cst)
         effective_calls = state.total_calls + state.reserved_calls
         effective_tokens = state.total_tokens + state.reserved_tokens
@@ -987,6 +1205,7 @@ class BudgetLedger:
         Atomically check AND reserve budget (1 call + estimated input+output tokens) under the
         exclusive file lock BEFORE invoking Codex. Closes the check-then-act concurrency race (S2-4).
         """
+        self._assert_runtime_ceilings()
         est_input, _, est_total = self.estimate_call_tokens(prompt_text, max_output_tokens=max_output_tokens)
         today = self._today_cst(date_cst)
         with _exclusive_file_lock(self.path):
