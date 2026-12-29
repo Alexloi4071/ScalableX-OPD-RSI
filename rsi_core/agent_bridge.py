@@ -1970,7 +1970,14 @@ class CodexAgentBridge:
                         ) from None
             gd_obj_inv, _ = _snapshot_git_objects_inventory(gd_path)
             for obj_rel, obj_tuple in gd_obj_inv.items():
-                if int(obj_tuple[0]) == -1:  # symlink inside .git/objects
+                obj_size = int(obj_tuple[0])
+                obj_nlink = int(obj_tuple[5])
+                if obj_size >= 0 and obj_nlink > 1:
+                    raise CodexBridgeError(
+                        f"Refusing workspace-write: pre-existing hardlinked git object (nlink={obj_nlink}) "
+                        f"at {gd_label}/objects/{obj_rel} could cause irreversible external write-through (#28)"
+                    )
+                if obj_size == -1:  # symlink inside .git/objects
                     raw_osym = _raw_join(gd_path / "objects", obj_rel)
                     try:
                         raw_osym.resolve().relative_to(gd_resolved)

@@ -281,7 +281,12 @@ def calculate_funding_cashflow_usdt(
                     f"rates_by_ts_ms[{ts_ms}]=0.0 is forbidden without "
                     "rates_by_ts_ms_source='binance_funding_rate_verified_zero' (fail-closed, #16a)"
                 )
-            ev_rate_source = norm_map_source or "rates_by_ts_ms"
+            if not norm_map_source:
+                raise ValueError(
+                    f"rates_by_ts_ms[{ts_ms}] requires an allowlisted rates_by_ts_ms_source "
+                    f"(allowed={sorted(allowed_direct_sources)}; fail-closed, #16a)"
+                )
+            ev_rate_source = norm_map_source
         elif funding_rate is not None:
             rate = float(funding_rate)
             ev_rate_source = norm_rate_source or "explicit_funding_rate"

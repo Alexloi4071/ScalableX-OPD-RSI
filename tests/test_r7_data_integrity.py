@@ -87,6 +87,7 @@ def test_r7_funding_missing_rate_fail_closed_future_rate_blocked_and_settlement_
         exit_ts_ms=_utc_ms(2026, 12, 1, 8, 10),
         interval_hours=8,
         rates_by_ts_ms={t8: 0.001},
+        rates_by_ts_ms_source="binance_funding_rate_api",
         qty=100.0,
         mark_prices_by_ts_ms={t8: 0.25},
     )

@@ -105,6 +105,7 @@ def test_calculate_funding_cashflow_long_vs_short_and_negative_rate(tmp_path: Pa
         exit_ts_ms=exit_,
         interval_hours=4,
         rates_by_ts_ms={t4: 0.001, t8: -0.0005},
+        rates_by_ts_ms_source="binance_funding_rate_api",
     )
     assert len(events) == 2
     assert cashflow == pytest.approx(-0.05)
@@ -117,6 +118,7 @@ def test_calculate_funding_cashflow_long_vs_short_and_negative_rate(tmp_path: Pa
         exit_ts_ms=exit_,
         interval_hours=4,
         rates_by_ts_ms={t4: 0.001, t8: -0.0005},
+        rates_by_ts_ms_source="binance_funding_rate_api",
     )
     assert short_cf == pytest.approx(0.05)
 
@@ -134,6 +136,7 @@ def test_calculate_funding_cashflow_long_vs_short_and_negative_rate(tmp_path: Pa
             _utc_ms(2026, 12, 1, 2, 0): 0.0005,
             _utc_ms(2026, 12, 1, 3, 0): 0.0005,
         },
+        rates_by_ts_ms_source="binance_funding_rate_api",
     )
     # Crosses 01:00 (tracked @markPrice), 02:00, 03:00 => 3 * (-20 * 0.0005) = -0.03
     assert len(evs) == 3

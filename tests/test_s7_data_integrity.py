@@ -91,6 +91,7 @@ def test_s7_1_funding_mark_missing_rate_freshness_override_source_and_default_di
             exit_ts_ms=_utc_ms(2026, 12, 1, 8, 10),
             interval_hours=8,
             rates_by_ts_ms={t8: 0.001},
+            rates_by_ts_ms_source="binance_funding_rate_api",
             qty=100.0,
             mark_prices_by_ts_ms={},
             require_settlement_mark_price=True,
@@ -104,6 +105,7 @@ def test_s7_1_funding_mark_missing_rate_freshness_override_source_and_default_di
         exit_ts_ms=_utc_ms(2026, 12, 1, 8, 10),
         interval_hours=8,
         rates_by_ts_ms={t8: 0.001},
+        rates_by_ts_ms_source="binance_funding_rate_api",
         qty=100.0,
         mark_prices_by_ts_ms=None,
     )

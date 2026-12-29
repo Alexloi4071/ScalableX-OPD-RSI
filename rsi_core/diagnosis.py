@@ -322,21 +322,21 @@ _SENSITIVE_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
 )
 
-# S2-5 + Batch 2b/2c/2d (#31): Common secret format patterns (default-on, independent of os.environ).
+# S2-5 + Batch 2b/2c/2d/2e (#31): Common secret format patterns (default-on, independent of os.environ).
 # Returns category names ONLY — never returns or logs matched secret substrings.
 _SECRET_KEY_ASSIGNMENT_RE = re.compile(
     r"""(?i)(?:^|[^A-Za-z0-9_])(?P<key>[A-Za-z0-9_-]*"""
     r"""(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"""
     r"""signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|"""
     r"""private[_-]?key|password|passwd|passphrase|credential|secret|token)"""
-    r"""s?(?:[_-]?[A-Za-z0-9]+){0,4})["']?\s*(?P<op>:=|=>|[:=])\s*"""
+    r"""[A-Za-z0-9_-]*)["']?\s*(?P<op>:=|=>|[:=])\s*"""
 )
 _HEX_KEY_CORE_RE = re.compile(
     r"""(?i)(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"""
     r"""signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)"""
 )
-# Final suffix words that denote non-secret metadata/counters (never real secret values)
-_NON_SECRET_KEY_FINAL_WORDS = frozenset(
+# #31: RHS-checked metric/category exemptions ONLY — NEVER blindly skip a key without inspecting its RHS value!
+_NUMERIC_METRIC_FINAL_WORDS = frozenset(
     {
         "count",
         "counts",
@@ -345,28 +345,14 @@ _NON_SECRET_KEY_FINAL_WORDS = frozenset(
         "budget",
         "penalty",
         "usage",
-        "scanner",
-        "pattern",
-        "patterns",
-        "category",
-        "categories",
         "retries",
         "retry",
         "length",
         "len",
         "size",
-        "schema",
-        "regex",
-        "prompt",
-        "prompts",
-        "error",
-        "errors",
-        "reason",
-        "reasons",
-        "status",
     }
 )
-_NON_SECRET_EXACT_KEYS = frozenset(
+_NUMERIC_METRIC_EXACT_KEYS = frozenset(
     {
         "total_tokens",
         "reserved_tokens",
@@ -380,6 +366,29 @@ _NON_SECRET_EXACT_KEYS = frozenset(
         "max_tokens",
         "prompt_tokens",
         "completion_tokens",
+    }
+)
+_CATEGORY_LABEL_FINAL_WORDS = frozenset({"category", "categories"})
+_PURE_NUMERIC_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_KNOWN_SECRET_CATEGORY_ENUM = frozenset(
+    {
+        "anthropic_api_key",
+        "openai_api_key",
+        "github_token",
+        "aws_access_key",
+        "discord_webhook",
+        "discord_bot_token",
+        "private_key_block",
+        "jwt_token",
+        "bearer_token",
+        "credential_assignment",
+        "hex_secret_assignment",
+        "binance_api_credential",
+        "bare_hex_secret",
+        "high_entropy_secret",
+        "env_secret",
+        "forbidden_term",
+        "none",
     }
 )
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -423,13 +432,21 @@ _SAFE_ASSIGNMENT_PLACEHOLDERS = frozenset(
 )
 
 
-def _is_non_secret_metric_key(key: str) -> bool:
+def _is_benign_rhs_for_metric_key(key: str, cleaned_val: str) -> bool:
+    """
+    RHS-aware exemption (#31): NEVER exempt a key blindly by name alone!
+      - Numeric metric keys (`total_tokens`, `*_count`, `*_limit`, etc.) are ONLY exempted when the
+        RHS value itself is a pure finite number (e.g. `300000`); smuggling a string secret under
+        `token_count = "myrealSecretValue12345"` is CAUGHT!
+      - Category label keys (`*_category`, `*_categories`) are ONLY exempted when the RHS value is
+        an exact known scanner category enum token; smuggling a secret inside `secret_categories` is CAUGHT!
+    """
     norm = key.strip().lower().replace("-", "_")
-    if norm in _NON_SECRET_EXACT_KEYS:
-        return True
     parts = [p for p in norm.split("_") if p]
-    if len(parts) >= 2 and parts[-1] in _NON_SECRET_KEY_FINAL_WORDS:
-        return True
+    if norm in _NUMERIC_METRIC_EXACT_KEYS or (len(parts) >= 2 and parts[-1] in _NUMERIC_METRIC_FINAL_WORDS):
+        return bool(_PURE_NUMERIC_RE.fullmatch(cleaned_val))
+    if len(parts) >= 2 and parts[-1] in _CATEGORY_LABEL_FINAL_WORDS:
+        return cleaned_val.lower() in _KNOWN_SECRET_CATEGORY_ENUM
     return False
 
 
@@ -532,21 +549,18 @@ def _extract_rhs_candidate_values(text: str, pos: int) -> list[str]:
     while end < n and text[end] not in " \t\r\n":
         end += 1
     raw = text[pos:end].strip().rstrip(",;")
-    # Strip balanced outer wrappers if an unquoted token ended up wrapped cleanly
     if raw:
         return [raw]
     return []
 
 
 def _scan_key_value_secret_assignments(text: str) -> list[str]:
-    """Scan all secret/token/password key assignments across `=`, `:`, `:=`, `=>` (#31)."""
+    """Scan all secret/token/password key assignments across `=`, `:`, `:=`, `=>` with RHS-aware filtering (#31)."""
     hits: list[str] = []
     has_cred = False
     has_hex = False
     for m in _SECRET_KEY_ASSIGNMENT_RE.finditer(text):
         key = m.group("key")
-        if _is_non_secret_metric_key(key):
-            continue
         vals = _extract_rhs_candidate_values(text, m.end())
         if not vals:
             continue
@@ -557,6 +571,8 @@ def _scan_key_value_secret_assignments(text: str) -> list[str]:
                 continue
             low = cleaned.lower()
             if low in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+                continue
+            if _is_benign_rhs_for_metric_key(key, cleaned):
                 continue
             if len(cleaned) >= 12:
                 has_cred = True
@@ -940,6 +956,9 @@ def _make_ledger_seal_store() -> tuple[
 _REGISTER_LEDGER_SEAL, _GET_LEDGER_SEAL, _ADVANCE_LEDGER_LAST_DATE = _make_ledger_seal_store()
 
 
+_MAX_CLOCK_PAST_DAYS: int = 7
+
+
 def _validate_cst_date_iso(raw_date: Any, *, context: str = "clock_fn") -> str:
     if not isinstance(raw_date, str) or len(raw_date.strip()) != 10:
         raise BudgetExceededError(
@@ -952,12 +971,17 @@ def _validate_cst_date_iso(raw_date: Any, *, context: str = "clock_fn") -> str:
         raise BudgetExceededError(
             f"BudgetLedger {context} returned unparseable date {raw_date!r} (fail-closed, #29)"
         ) from None
-    # Block far-future date spoofing (e.g. "2099-01-01" to mint fresh daily buckets)
+    # Block far-future AND stale-past date spoofing (e.g. "2099-01-01" or "1999-01-01" to mint fresh daily buckets)
     real_today = dt.datetime.now(CST).date()
     if parsed > real_today + dt.timedelta(days=1):
         raise BudgetExceededError(
             f"BudgetLedger {context} date {s!r} exceeds real CST clock {real_today.isoformat()!r} + 1d "
             "(future date-bucket spoofing blocked, fail-closed, #29)"
+        )
+    if parsed < real_today - dt.timedelta(days=_MAX_CLOCK_PAST_DAYS):
+        raise BudgetExceededError(
+            f"BudgetLedger {context} date {s!r} predates real CST clock {real_today.isoformat()!r} - "
+            f"{_MAX_CLOCK_PAST_DAYS}d (past date-bucket spoofing blocked, fail-closed, #29)"
         )
     return parsed.isoformat()
 

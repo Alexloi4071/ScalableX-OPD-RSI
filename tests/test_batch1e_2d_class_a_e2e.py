@@ -632,7 +632,7 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
     l_real = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: "2026-12-28")
     r_real = l_real.reserve_call(prompt_text="hi")
     l_real.settle_reservation(r_real, actual_tokens=100)
-    l_back = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: "2026-12-20")
+    l_back = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: "2026-12-26")
     with pytest.raises(BudgetExceededError, match="predates latest anchored day"):
         l_back.load()
 
