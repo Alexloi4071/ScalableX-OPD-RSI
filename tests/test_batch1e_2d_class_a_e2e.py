@@ -506,7 +506,8 @@ def test_b2d_28_objects_content_hash_new_object_purge_logs_monitoring_and_git_pr
         target_obj.write_bytes(flipped)
         return SubprocessOutcome(0, _ok_ndjson(), "")
 
-    b_a = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_a.json", clock_fn=lambda: "2026-12-28"), subprocess_runner=_runner_corrupt_obj)
+    today_cst = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+    b_a = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_a.json", clock_fn=lambda: today_cst), subprocess_runner=_runner_corrupt_obj)
     with pytest.raises(CodexBridgeError, match="git_objects_tampered"):
         b_a.propose_patch_on_branch(branch_name="fix/obj-corrupt", repo_dir=repo_a, task_prompt="ok", schema_json_text="{}")
 
@@ -521,7 +522,7 @@ def test_b2d_28_objects_content_hash_new_object_purge_logs_monitoring_and_git_pr
         subprocess.run(["git", "add", "trading/strategies/sample.py"], cwd=str(workdir), check=True, capture_output=True)
         return SubprocessOutcome(0, _ok_ndjson(), "")
 
-    b_b = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_b.json", clock_fn=lambda: "2026-12-28"), subprocess_runner=_runner_stage_secret)
+    b_b = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_b.json", clock_fn=lambda: today_cst), subprocess_runner=_runner_stage_secret)
     with pytest.raises(CodexBridgeError, match="staged_index_modified|git_objects_created") as exc_b:
         b_b.propose_patch_on_branch(branch_name="fix/stage-secret", repo_dir=repo_b, task_prompt="ok", schema_json_text="{}")
     assert "UNRESTORED_FILES_REQUIRE_MANUAL_RECOVERY" not in str(exc_b.value)
@@ -544,7 +545,7 @@ def test_b2d_28_objects_content_hash_new_object_purge_logs_monitoring_and_git_pr
         os.chmod(workdir / ".git" / "logs", 0o777)
         return SubprocessOutcome(0, _ok_ndjson(), "")
 
-    b_c = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_c.json", clock_fn=lambda: "2026-12-28"), subprocess_runner=_runner_logs_evil)
+    b_c = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_c.json", clock_fn=lambda: today_cst), subprocess_runner=_runner_logs_evil)
     with pytest.raises(CodexBridgeError, match="git_internals_modified"):
         b_c.propose_patch_on_branch(branch_name="fix/logs-evil", repo_dir=repo_c, task_prompt="ok", schema_json_text="{}")
     assert not (repo_c / ".git" / "evil_dir").exists()
@@ -567,7 +568,7 @@ def test_b2d_28_objects_content_hash_new_object_purge_logs_monitoring_and_git_pr
         (workdir / ".git" / "description").write_text("EVILDESC", encoding="utf-8")
         return SubprocessOutcome(0, _ok_ndjson(), "")
 
-    b_d = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_d.json", clock_fn=lambda: "2026-12-28"), subprocess_runner=_runner_should_not_run)
+    b_d = CodexAgentBridge(cfg, BudgetLedger(tmp_path / "b_d.json", clock_fn=lambda: today_cst), subprocess_runner=_runner_should_not_run)
     with pytest.raises(CodexBridgeError, match="pre-existing external symlink"):
         b_d.propose_patch_on_branch(branch_name="fix/git-sym", repo_dir=repo_d, task_prompt="ok", schema_json_text="{}")
     assert ran["called"] is False
@@ -593,10 +594,14 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
       - Injecting `BudgetLedger(max_tokens_per_call=300_000)` against `CodexBridgeConfig(max_tokens_per_call=60_000)`
         is rejected fail-closed.
     """
+    cst_today = datetime.now(timezone(timedelta(hours=8))).date()
+    today_s = cst_today.isoformat()
+    minus_2d = (cst_today - timedelta(days=2)).isoformat()
+    minus_3d = (cst_today - timedelta(days=3)).isoformat()
     cfg = CodexBridgeConfig(max_tokens_per_call=60_000, max_output_tokens_per_call=8_000)
 
     # 1. Co-mutating caps + _init_caps BEFORE bridge construction fails closed!
-    l1 = BudgetLedger(tmp_path / "l1.json", max_daily_calls=2, clock_fn=lambda: "2026-12-28")
+    l1 = BudgetLedger(tmp_path / "l1.json", max_daily_calls=2, clock_fn=lambda: today_s)
     object.__setattr__(l1, "max_daily_calls", 10)
     object.__setattr__(l1, "_init_caps", (300_000, 10, 60_000, 8_000, 2_000, 2.0))
     with pytest.raises(BudgetExceededError, match="sealed birth root"):
@@ -605,7 +610,7 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
         CodexAgentBridge(cfg, l1)
 
     # 2. Co-mutating path + _init_path fails closed!
-    l2 = BudgetLedger(tmp_path / "l2.json", clock_fn=lambda: "2026-12-28")
+    l2 = BudgetLedger(tmp_path / "l2.json", clock_fn=lambda: today_s)
     new_p = tmp_path / "l2_fresh.json"
     object.__setattr__(l2, "path", new_p)
     object.__setattr__(l2, "_init_path", new_p.resolve())
@@ -613,7 +618,7 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
         l2.load()
 
     # 3. Mutating _hmac_key fails closed!
-    l3 = BudgetLedger(tmp_path / "l3.json", clock_fn=lambda: "2026-12-28")
+    l3 = BudgetLedger(tmp_path / "l3.json", clock_fn=lambda: today_s)
     object.__setattr__(l3, "_hmac_key", b"x" * 32)
     with pytest.raises(BudgetExceededError, match="_hmac_key mutated"):
         l3.load()
@@ -629,15 +634,15 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
 
     # 6. Backdated clock_fn predating an already-anchored day fails closed!
     p_back = tmp_path / "l_back.json"
-    l_real = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: "2026-12-28")
+    l_real = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: today_s)
     r_real = l_real.reserve_call(prompt_text="hi")
     l_real.settle_reservation(r_real, actual_tokens=100)
-    l_back = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: "2026-12-26")
+    l_back = BudgetLedger(p_back, max_daily_calls=2, clock_fn=lambda: minus_2d)
     with pytest.raises(BudgetExceededError, match="predates latest anchored day"):
         l_back.load()
 
     # 7. Fast-forwarding stateful clock_fn spinning days within 1 second fails closed!
-    days_iter = iter(["2026-12-25", "2026-12-28"])
+    days_iter = iter([minus_3d, today_s])
     l_spin = BudgetLedger(tmp_path / "l_spin.json", clock_fn=lambda: next(days_iter))
     with pytest.raises(BudgetExceededError, match="fast-forwarded"):
         l_spin.load()
@@ -647,7 +652,7 @@ def test_b2d_29_sealed_trust_root_blocks_init_comutation_preconstruct_tamper_fak
         tmp_path / "l_big.json",
         max_tokens_per_call=300_000,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today_s,
     )
     with pytest.raises(CodexBridgeError, match="max_tokens_per_call"):
         CodexAgentBridge(cfg, l_big_per_call)

@@ -6,6 +6,7 @@ Phase 4 單元測試：結構化診斷 Schema、重試一次判 invalid、防洩
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,12 @@ from rsi_core.diagnosis import (
     ModelReply,
     run_structured_diagnosis,
 )
+
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
 
 
 def test_answer_schema_validates_strictly():
@@ -89,6 +96,7 @@ def test_retry_once_on_schema_error_and_invalid_after_second_failure(tmp_path: P
         seen_prompts.append(prompt)
         return next(replies)
 
+    today = _cst_day(0)
     res = run_structured_diagnosis(
         episode_id="R-100",
         prompt_instruction="Diagnose the rollout.",
@@ -96,7 +104,7 @@ def test_retry_once_on_schema_error_and_invalid_after_second_failure(tmp_path: P
         invoker=invoker,
         budget=ledger,
         max_schema_retries=1,
-        date_cst="2026-12-25",
+        date_cst=today,
     )
     assert res.status == "ok"
     assert res.attempts == 2
@@ -121,7 +129,7 @@ def test_retry_once_on_schema_error_and_invalid_after_second_failure(tmp_path: P
         invoker=lambda p, s: next(bad_replies),
         budget=ledger,
         max_schema_retries=1,
-        date_cst="2026-12-25",
+        date_cst=today,
     )
     assert res_invalid.status == "invalid"
     assert res_invalid.diagnosis is None
@@ -136,6 +144,7 @@ def test_retry_once_on_schema_error_and_invalid_after_second_failure(tmp_path: P
 
 
 def test_forbidden_terms_blocks_before_spending_budget(tmp_path: Path):
+    today = _cst_day(0)
     ledger = BudgetLedger(path=tmp_path / "budget.json", max_daily_tokens=300_000, max_daily_calls=10)
     called = False
 
@@ -152,15 +161,17 @@ def test_forbidden_terms_blocks_before_spending_budget(tmp_path: Path):
             invoker=invoker,
             budget=ledger,
             forbidden_terms=("groundtruthlabel",),
-            date_cst="2026-12-25",
+            date_cst=today,
         )
     assert called is False
-    assert ledger.load("2026-12-25").total_calls == 0
+    assert ledger.load(today).total_calls == 0
 
 
 def test_budget_hard_breaker_persists_across_restarts_for_tokens_and_calls(tmp_path: Path):
     budget_file = tmp_path / "budget_summary.json"
-    day = ["2026-12-25"]
+    yesterday = _cst_day(-1)
+    today = _cst_day(0)
+    day = [yesterday]
 
     # 1. Token cap (300,000) enforced across a brand-new BudgetLedger instance (simulated restart)
     ledger1 = BudgetLedger(path=budget_file, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: day[0])
@@ -171,16 +182,16 @@ def test_budget_hard_breaker_persists_across_restarts_for_tokens_and_calls(tmp_p
         restarted_ledger.assert_within_budget()
 
     # Next UTC+8 system clock date rolls over cleanly (while preserving prior day's record)
-    day[0] = "2026-12-26"
+    day[0] = today
     assert restarted_ledger.assert_within_budget().total_tokens == 0
 
     # 2. Call cap (10) enforced across restart
     budget_file_calls = tmp_path / "budget_calls.json"
-    ledger_c1 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: "2026-12-25")
+    ledger_c1 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: today)
     for _ in range(10):
         ledger_c1.record_usage(tokens=1_000, calls=1)
 
-    ledger_c2 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: "2026-12-25")
+    ledger_c2 = BudgetLedger(path=budget_file_calls, max_daily_tokens=300_000, max_daily_calls=10, clock_fn=lambda: today)
     with pytest.raises(BudgetExceededError, match="daily_call_cap_reached"):
         ledger_c2.assert_within_budget()
     snap = ledger_c2.load()

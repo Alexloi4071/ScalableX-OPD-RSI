@@ -62,6 +62,13 @@ from trading.strategies.deep_bid_strategy import DeepBidStrategyLogic, SymbolPre
 from trading.strategies.strategy_config import DeepBidStrategyParams
 
 
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
+
+
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
@@ -86,6 +93,7 @@ def _ok_ndjson(text: str = '{"status": "ok"}', in_tok: int = 200, out_tok: int =
 
 
 def test_probe_1_settlement_overage_still_reverts_protected_file_and_restores_hooks(tmp_path: Path) -> None:
+    today = _cst_day(0)
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     orig_risk = (repo / "config/risk_limits.yaml").read_text(encoding="utf-8")
@@ -101,7 +109,7 @@ def test_probe_1_settlement_overage_still_reverts_protected_file_and_restores_ho
         max_daily_tokens=300_000,
         max_daily_calls=10,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-27",
+        clock_fn=lambda: today,
     )
 
     # Adversarial runner: edits protected file AND injects .git/hooks/post-merge AND blows settlement ceiling!
@@ -130,6 +138,7 @@ def test_probe_1_settlement_overage_still_reverts_protected_file_and_restores_ho
 
 
 def test_probe_2_patch_written_file_secret_and_prefixed_json_secret_blocked(tmp_path: Path) -> None:
+    today = _cst_day(0)
     hex64 = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
     assert "hex_secret_assignment" in detect_secret_categories(f"BINANCE_API_SECRET={hex64}")
     assert "hex_secret_assignment" in detect_secret_categories(f'{{"binance_api_secret": "{hex64}"}}')
@@ -153,7 +162,7 @@ def test_probe_2_patch_written_file_secret_and_prefixed_json_secret_blocked(tmp_
 
     bridge = CodexAgentBridge(
         config=cfg,
-        budget=BudgetLedger(path=tmp_path / "b.json", clock_fn=lambda: "2026-12-27"),
+        budget=BudgetLedger(path=tmp_path / "b.json", clock_fn=lambda: today),
         subprocess_runner=leak_to_file_runner,
     )
     with pytest.raises(DiagnosisContractError, match="Patch file .* contains secrets"):
@@ -190,11 +199,12 @@ def test_probe_3_mcp_primary_equals_project_config_never_downgrades_strict_mode(
 
 
 def test_probe_4_forged_reservation_and_negative_budget_ledger_fail_closed(tmp_path: Path) -> None:
+    today = _cst_day(0)
     ledger = BudgetLedger(
         path=tmp_path / "b.json",
         max_daily_tokens=300_000,
         max_daily_calls=10,
-        clock_fn=lambda: "2026-12-27",
+        clock_fn=lambda: today,
     )
     real_res = ledger.reserve_call(prompt_text="diagnose")
     forged_res = BudgetReservation(
@@ -213,7 +223,7 @@ def test_probe_4_forged_reservation_and_negative_budget_ledger_fail_closed(tmp_p
         json.dumps(
             {
                 "days": {
-                    "2026-12-27": {
+                    today: {
                         "total_calls": 0,
                         "total_tokens": -500_000,
                         "unrecorded_retries": 0,
@@ -224,7 +234,7 @@ def test_probe_4_forged_reservation_and_negative_budget_ledger_fail_closed(tmp_p
         ),
         encoding="utf-8",
     )
-    neg_ledger = BudgetLedger(path=neg_path, clock_fn=lambda: "2026-12-27")
+    neg_ledger = BudgetLedger(path=neg_path, clock_fn=lambda: today)
     with pytest.raises(BudgetExceededError, match="Corrupt budget ledger counter"):
         neg_ledger.load()
 
@@ -339,6 +349,117 @@ def test_probe_6_kelly_empty_inputs_initial_cap_db_clamp_and_weakening_floors(tm
         KellyGuard(KellyLimits(), initial_cap_usdt=9999.0)
     g_clamp = KellyGuard(KellyLimits(), initial_cap_usdt=50.0)
     assert g_clamp.current_cap_usdt == 20.0
+
+    # 2b. Unlocked DB cap clamping (real SQLite persistence):
+    #     (i) Unverified tampered account_state (canary_unlocked=1, equity=999999, cap=9999)
+    #         MUST revoke unlock and clamp equity/cap on boot (sandbox -> <=20, live_production -> 0.0).
+    tamper_db = tmp_path / "tamper_unverified.db"
+    KellyGuard(KellyLimits(), db_path=tamper_db)
+    with sqlite3.connect(tamper_db) as conn:
+        conn.execute(
+            "INSERT INTO account_state "
+            "(ts_utc, equity_usdt, allowed_order_cap_usdt, daily_realized_pnl, daily_kill_switch_locked, canary_unlocked) "
+            "VALUES (?, ?, ?, 0.0, 0, 1)",
+            ("2026-12-27T00:00:00+00:00", 999_999.0, 9_999.0),
+        )
+        conn.commit()
+    reloaded_sandbox = KellyGuard(KellyLimits(), db_path=tamper_db, execution_mode="sandbox")
+    assert reloaded_sandbox.canary_unlocked is False
+    assert reloaded_sandbox.current_equity_usdt == pytest.approx(1000.0)
+    assert reloaded_sandbox.current_cap_usdt <= 20.0
+
+    reloaded_live = KellyGuard(KellyLimits(), db_path=tamper_db, execution_mode="live_production")
+    assert reloaded_live.canary_unlocked is False
+    assert reloaded_live.current_cap_usdt == 0.0
+
+    #     (ii) Legitimately unlocked DB (40 audited live_canary trades across 10 distinct CST days +
+    #          authentic 4-gate Registry proof) with tampered allowed_order_cap_usdt=9999.0 in SQLite
+    #          MUST remain unlocked BUT clamp current_cap_usdt <= $80U hard ceiling AND persist clamp to DB.
+    unlocked_db = tmp_path / "unlocked_clamp.db"
+    unlocked_rl = RolloutLogger(db_path=unlocked_db, rollouts_dir=tmp_path / "unlocked_ro")
+    base_ts = datetime(2026, 12, 1, 2, 0, tzinfo=timezone.utc)
+    for i in range(40):
+        day_offset = i // 4  # 10 distinct days
+        t0 = base_ts + timedelta(days=day_offset, minutes=(i % 4) * 15)
+        is_win = (i % 5) != 0  # 80% win rate -> positive Kelly
+        unlocked_rl.log_rollout(
+            rollout_id=f"P6-UNLOCK-{i:03d}",
+            symbol="WIFUSDT",
+            side="BUY",
+            entry_price=2.0,
+            exit_price=2.06 if is_win else 1.97,
+            qty=10.0,
+            entry_ts_utc=t0,
+            exit_ts_utc=t0 + timedelta(minutes=5),
+            exit_reason="TAKE_PROFIT" if is_win else "HARD_STOP",
+            fee_usdt=0.008,
+            strategy_version="v2.0.0",
+            harness_hash="h_p6",
+            memory_hash="m_p6",
+            execution_mode="live_canary",
+        )
+    p6_buckets = [f"2026-12-{1 + (i // 4):02d}_B{i % 4}" for i in range(40)]
+    p6_cand = [
+        {
+            "rollout_id": f"P6-C-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": 1.20 if i % 2 == 0 else 0.80,
+            "strategy_version": "v2.0.0",
+            "harness_hash": "h_p6",
+            "memory_hash": "m_p6",
+        }
+        for i, bid in enumerate(p6_buckets)
+    ]
+    p6_inc = [
+        {
+            "rollout_id": f"P6-I-{i}",
+            "symbol": "WIFUSDT" if i % 2 == 0 else "PEPEUSDT",
+            "trade_date_utc": f"2026-12-{1 + (i // 4):02d}",
+            "bucket_window_id": bid,
+            "net_pnl_usdt": -0.50,
+            "strategy_version": "v1.0.0",
+            "harness_hash": "h_p6",
+            "memory_hash": "m_p6",
+        }
+        for i, bid in enumerate(p6_buckets)
+    ]
+    p6_reg_path = tmp_path / "p6_reg.json"
+    p6_reg = Registry(p6_reg_path, clock_fn=lambda: datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc))
+    p6_reg.add("EXP-P6", "c", "m", "p", "g", "w", "2027-01-15", paired_tasks=p6_buckets)
+    p6_out = judge_paired_rollouts(
+        cand_rollouts=p6_cand, inc_rollouts=p6_inc, locked_bucket_ids=p6_buckets, kind="improve"
+    )
+    assert p6_out.selected is True
+    p6_reg.verdict(
+        "EXP-P6",
+        "ok",
+        selected=True,
+        evaluation_ts_utc=datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc),
+        gate_outcome=p6_out,
+    )
+    # Seed account_state with inflated cap=9999.0 while canary_unlocked=1
+    KellyGuard(KellyLimits(), db_path=unlocked_db, registry_path=p6_reg_path, execution_mode="live_production")
+    with sqlite3.connect(unlocked_db) as conn:
+        conn.execute(
+            "INSERT INTO account_state "
+            "(ts_utc, equity_usdt, allowed_order_cap_usdt, daily_realized_pnl, daily_kill_switch_locked, canary_unlocked) "
+            "VALUES (?, ?, ?, 0.0, 0, 1)",
+            ("2026-12-27T00:00:00+00:00", 1015.0, 9_999.0),
+        )
+        conn.commit()
+    reloaded_unlocked = KellyGuard(
+        KellyLimits(), db_path=unlocked_db, registry_path=p6_reg_path, execution_mode="live_production"
+    )
+    assert reloaded_unlocked.canary_unlocked is True
+    assert 0.0 < reloaded_unlocked.current_cap_usdt <= 80.0
+    with sqlite3.connect(unlocked_db) as conn:
+        persisted_cap = conn.execute(
+            "SELECT allowed_order_cap_usdt FROM account_state ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+    assert persisted_cap == pytest.approx(reloaded_unlocked.current_cap_usdt)
+    assert persisted_cap <= 80.0
 
     # 3. Anti-weakening YAML bounds reject weakening on ALL thresholds including 1R
     with pytest.raises(ValueError, match="canary_min_trades"):

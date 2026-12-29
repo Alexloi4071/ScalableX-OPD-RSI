@@ -1,7 +1,7 @@
 [project]
 name = "nautilus-binance-rsi"
 version = "0.1.0"
-description = "Binance USDS-M Perpetual Futures Quant System with Nautilus Trader & OPD x RSI Dual-Loop"
+description = "Binance USDS-M Perpetual Futures Quant System with Nautilus Trader & Evidence-Gated Memory / RSI Governance"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "nautilus_trader==1.231.0",

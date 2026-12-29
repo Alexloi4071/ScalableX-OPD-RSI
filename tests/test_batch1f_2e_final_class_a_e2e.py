@@ -151,9 +151,10 @@ def test_b2e_28_preflight_refuses_preexisting_hardlink_inside_git_objects(tmp_pa
         ran["called"] = True
         return SubprocessOutcome(0, "", "")
 
+    today_cst = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     bridge = CodexAgentBridge(
         cfg,
-        BudgetLedger(tmp_path / "b_hl.json", clock_fn=lambda: "2026-12-28"),
+        BudgetLedger(tmp_path / "b_hl.json", clock_fn=lambda: today_cst),
         subprocess_runner=_runner,
     )
     with pytest.raises(CodexBridgeError, match="pre-existing hardlinked git object"):

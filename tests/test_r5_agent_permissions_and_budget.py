@@ -15,10 +15,17 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import pytest
+
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
 
 from rsi_core.agent_bridge import (
     CodexAgentBridge,
@@ -201,12 +208,14 @@ def test_r5_subprocess_env_allowlist_blocks_all_secrets(tmp_path: Path) -> None:
 
 
 def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or_concurrency(tmp_path: Path) -> None:
+    yesterday = _cst_day(-1)
+    today = _cst_day(0)
     # 1. Repeated failing calls MUST still bill calls & trip max_daily_calls=2
     ledger = BudgetLedger(
         path=tmp_path / "fail_budget.json",
         max_daily_tokens=300_000,
         max_daily_calls=2,
-        clock_fn=lambda: "2026-12-25",
+        clock_fn=lambda: today,
     )
 
     def failing_runner(*args, **kwargs) -> SubprocessOutcome:
@@ -226,12 +235,12 @@ def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or
         path=tmp_path / "spoof_budget.json",
         max_daily_tokens=300_000,
         max_daily_calls=1,
-        clock_fn=lambda: "2026-12-25",
+        clock_fn=lambda: yesterday,
     )
     ledger_dt.record_usage(tokens=1000, calls=1)
-    # Even if caller passes a fake tomorrow date_cst, authoritative system clock still blocks!
+    # Even if caller passes a fake next-day date_cst, authoritative system clock still blocks!
     with pytest.raises(BudgetExceededError):
-        ledger_dt.assert_within_budget(date_cst="2026-12-26")
+        ledger_dt.assert_within_budget(date_cst=today)
 
     # 3. Missing/zero token usage in turn.completed MUST fail closed (not bill 0!)
     zero_usage_ndjson = "\n".join([
@@ -246,7 +255,7 @@ def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or
         path=tmp_path / "conc_budget.json",
         max_daily_tokens=300_000,
         max_daily_calls=10,
-        clock_fn=lambda: "2026-12-25",
+        clock_fn=lambda: today,
     )
     threads = [
         threading.Thread(target=lambda: conc_ledger.record_usage(tokens=100, calls=1))
@@ -266,7 +275,7 @@ def test_r5_budget_cannot_be_bypassed_by_failures_date_spoofing_missing_usage_or
         max_daily_tokens=500,
         max_daily_calls=10,
         max_output_tokens_per_call=200,
-        clock_fn=lambda: "2026-12-25",
+        clock_fn=lambda: today,
     )
     invoked = {"n": 0}
 
@@ -320,7 +329,8 @@ def test_r5_diagnosis_contract_uncertain_no_memory_rule_low_confidence_and_split
 
     # 3. Default secret leak detection blocks env secret in rollout payload automatically
     monkeypatch.setenv("BINANCE_API_SECRET", "my_super_secret_binance_key_999")
-    ledger = BudgetLedger(path=tmp_path / "sec_budget.json", clock_fn=lambda: "2026-12-25")
+    today = _cst_day(0)
+    ledger = BudgetLedger(path=tmp_path / "sec_budget.json", clock_fn=lambda: today)
     bridge = CodexAgentBridge(config=CodexBridgeConfig(), budget=ledger)
     with pytest.raises(DiagnosisContractError, match="forbidden"):
         bridge.diagnose_bad_rollout(

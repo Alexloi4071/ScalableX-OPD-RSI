@@ -16,10 +16,17 @@ import logging
 import subprocess
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Mapping, Sequence
 
 import pytest
+
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
 
 import rsi_core.agent_bridge as agent_bridge_mod
 from rsi_core.agent_bridge import (
@@ -121,7 +128,7 @@ def test_s2_1_invoke_exec_is_private_and_unimportable_while_wrappers_work(tmp_pa
 
     bridge = CodexAgentBridge(
         config=CodexBridgeConfig(),
-        budget=BudgetLedger(path=tmp_path / "budget.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "budget.json", clock_fn=lambda: _cst_day(0)),
         subprocess_runner=mock_runner,
     )
     assert not hasattr(bridge, "invoke_exec")
@@ -170,7 +177,7 @@ def test_s2_2_extra_args_positive_allowlist_and_config_level_mcp_ban(
     )
     bridge = CodexAgentBridge(
         config=safe_cfg,
-        budget=BudgetLedger(path=tmp_path / "b.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "b.json", clock_fn=lambda: _cst_day(0)),
     )
     cmd = bridge.build_exec_command(schema_path=tmp_path / "s.json", workdir=tmp_path)
     assert "--ephemeral" in cmd
@@ -189,7 +196,7 @@ def test_s2_2_extra_args_positive_allowlist_and_config_level_mcp_ban(
             project_codex_home=str(bad_home),
             mcp_disable_args=("-c", "mcp_servers={}"),
         ),
-        budget=BudgetLedger(path=tmp_path / "b2.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "b2.json", clock_fn=lambda: _cst_day(0)),
     )
     with pytest.raises(CodexBridgeError, match="MCP"):
         bad_home_bridge.build_subprocess_env(base_env={"PATH": "/usr/bin"})
@@ -203,7 +210,7 @@ def test_s2_2_extra_args_positive_allowlist_and_config_level_mcp_ban(
     )
     user_cfg_bridge = CodexAgentBridge(
         config=CodexBridgeConfig(isolation_mode="preserve_user_config", mcp_disable_args=()),
-        budget=BudgetLedger(path=tmp_path / "b3.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "b3.json", clock_fn=lambda: _cst_day(0)),
     )
     with pytest.raises(CodexBridgeError, match="MCP"):
         user_cfg_bridge.build_subprocess_env(base_env={"PATH": "/usr/bin", "HOME": str(fake_user_home)})
@@ -250,7 +257,7 @@ def test_s2_3_codex_patch_positive_allowlist_protected_paths_and_ignored_file_de
 
         bridge = CodexAgentBridge(
             config=CodexBridgeConfig(),
-            budget=BudgetLedger(path=tmp_path / f"b_{idx}.json", clock_fn=lambda: "2026-12-26"),
+            budget=BudgetLedger(path=tmp_path / f"b_{idx}.json", clock_fn=lambda: _cst_day(0)),
             subprocess_runner=_make_rogue(rel),
         )
         with pytest.raises(CodexBridgeError, match="policy violation|forbidden|not_allowed"):
@@ -274,7 +281,7 @@ def test_s2_3_codex_patch_positive_allowlist_protected_paths_and_ignored_file_de
 
     bridge_ign = CodexAgentBridge(
         config=CodexBridgeConfig(),
-        budget=BudgetLedger(path=tmp_path / "b_ign.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "b_ign.json", clock_fn=lambda: _cst_day(0)),
         subprocess_runner=ignored_tamper_runner,
     )
     with pytest.raises(CodexBridgeError, match="ignored"):
@@ -295,7 +302,7 @@ def test_s2_3_codex_patch_positive_allowlist_protected_paths_and_ignored_file_de
 
     bridge_ok = CodexAgentBridge(
         config=CodexBridgeConfig(),
-        budget=BudgetLedger(path=tmp_path / "b_ok.json", clock_fn=lambda: "2026-12-26"),
+        budget=BudgetLedger(path=tmp_path / "b_ok.json", clock_fn=lambda: _cst_day(0)),
         subprocess_runner=allowed_runner,
     )
     reply = bridge_ok.propose_patch_on_branch(
@@ -321,7 +328,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         max_daily_tokens=300_000,
         max_daily_calls=5,
         max_output_tokens_per_call=4_000,
-        clock_fn=lambda: "2026-12-26",
+        clock_fn=lambda: _cst_day(0),
     )
     invoked_count = 0
     invoked_lock = threading.Lock()
@@ -379,7 +386,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         max_daily_tokens=20_000,
         max_daily_calls=10,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-26",
+        clock_fn=lambda: _cst_day(0),
     )
     tok_invoked = 0
     in_flight = 0
@@ -444,7 +451,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         max_daily_calls=10,
         max_output_tokens_per_call=8_000,
         failed_call_token_penalty=2_000,
-        clock_fn=lambda: "2026-12-26",
+        clock_fn=lambda: _cst_day(0),
     )
 
     def boom_invoker(prompt: str, schema_text: str) -> ModelReply:
@@ -472,7 +479,7 @@ def test_s2_4_budget_atomic_reservation_concurrency_failure_settlement_and_outpu
         max_daily_calls=10,
         max_tokens_per_call=15_000,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-26",
+        clock_fn=lambda: _cst_day(0),
     )
     called = False
 
@@ -521,7 +528,7 @@ def test_s2_5_min_confidence_floor_and_pattern_secret_scan_without_logging_raw_s
         "ghp_1234567890abcdefghijKLMNOPQRSTUV",
         "AKIAIOSFODNN7EXAMPLE",
     ]
-    ledger = BudgetLedger(path=tmp_path / "sec_out.json", clock_fn=lambda: "2026-12-26")
+    ledger = BudgetLedger(path=tmp_path / "sec_out.json", clock_fn=lambda: _cst_day(0))
 
     for idx, fake_key in enumerate(fake_secrets):
         caplog.clear()

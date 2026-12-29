@@ -41,9 +41,16 @@ import json
 import os
 import stat
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
 
 from rsi_core.agent_bridge import (
     CodexAgentBridge,
@@ -122,7 +129,7 @@ def _make_bridge(
         path=tmp_path / budget_name,
         max_daily_tokens=max_daily_tokens,
         max_daily_calls=max_daily_calls,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: _cst_day(0),
     )
     return CodexAgentBridge(config=cfg, budget=ledger, subprocess_runner=runner)
 
@@ -153,7 +160,7 @@ def test_b2b_28_ignore_rule_transition_removes_env_and_restores_gitignore(tmp_pa
             repo_dir=repo,
             task_prompt="Update strategy parameter",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
 
     assert not (repo / ".env").exists(), ".env survived ignore-rule transition rollback!"
@@ -189,7 +196,7 @@ def test_b2b_28_hardlink_alias_and_hardlink_write_through_blocked_atomically(tmp
             repo_dir=repo_a,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo_a / "trading" / "strategies" / "alias_risk.py").exists()
     assert (repo_a / "config" / "risk_limits.yaml").read_text(encoding="utf-8") == orig_risk
@@ -214,7 +221,7 @@ def test_b2b_28_hardlink_alias_and_hardlink_write_through_blocked_atomically(tmp
             repo_dir=repo_b,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert (repo_b / ".env").read_text(encoding="utf-8") == "ORIGINAL_ENV=safe_value\n"
     assert victim.read_text(encoding="utf-8") == "VICTIM_ORIGINAL_CONTENT\n"
@@ -241,7 +248,7 @@ def test_b2b_28_hardlink_alias_and_hardlink_write_through_blocked_atomically(tmp
             repo_dir=repo_c,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert (repo_c / "trading" / "strategies" / "ok.py").read_text(encoding="utf-8") == "X = 1\n"
     assert victim2.read_text(encoding="utf-8") == "VICTIM2_UNTOUCHED\n"
@@ -296,7 +303,7 @@ def test_b2b_28_git_internals_refs_alternates_grafts_and_head_detected_and_rever
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (git_dir / git_rel).exists()
     assert (git_dir / "HEAD").read_text(encoding="utf-8") == orig_head_ref
@@ -326,7 +333,7 @@ def test_b2b_28_index_lock_detected_cleared_and_reset_failure_never_silent(tmp_p
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo / ".git" / "index.lock").exists()
     assert (repo / "README.md").read_text(encoding="utf-8") == "# repo\n"
@@ -366,7 +373,7 @@ def test_b2b_28_corrupted_git_config_rolls_back_config_and_worktree(tmp_path: Pa
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert (repo / ".git" / "config").read_text(encoding="utf-8") == orig_config
     assert (repo / "README.md").read_text(encoding="utf-8") == "# repo\n"
@@ -416,7 +423,7 @@ def test_b2b_28_symlink_parent_restore_stays_inside_repo_and_never_writes_outsid
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo / "secrets_dir").is_symlink()
     assert (repo / "secrets_dir" / "local.env").read_text(encoding="utf-8") == "SAFE_LOCAL=1\n"
@@ -440,7 +447,7 @@ def test_b2b_28_quoted_non_ascii_filenames_detected_and_removed_cleanly(tmp_path
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo / evil_name).exists()
     assert _git(repo, "status", "--porcelain", "-z").stdout == ""
@@ -469,7 +476,7 @@ def test_b2b_28_fifo_empty_dir_and_mode_only_chmod_all_detected_and_reverted(tmp
             repo_dir=repo_fifo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo_fifo / "trading" / "strategies" / "hang.fifo").exists()
 
@@ -488,7 +495,7 @@ def test_b2b_28_fifo_empty_dir_and_mode_only_chmod_all_detected_and_reverted(tmp
             repo_dir=repo_dir,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo_dir / "rogue_empty_dir").exists()
 
@@ -515,7 +522,7 @@ def test_b2b_28_fifo_empty_dir_and_mode_only_chmod_all_detected_and_reverted(tmp
             repo_dir=repo_chmod,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert stat.S_IMODE(os.lstat(repo_chmod / "README.md").st_mode) == orig_readme_mode
     assert stat.S_IMODE(os.lstat(repo_chmod / ".env").st_mode) == 0o600
@@ -530,6 +537,7 @@ def test_b2b_28_fifo_empty_dir_and_mode_only_chmod_all_detected_and_reverted(tmp
 
 def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(tmp_path: Path) -> None:
     """Direct BudgetLedger constructor caps, post-init mutation guard, and bridge cross-check."""
+    today = _cst_day(0)
     with pytest.raises(ValueError, match="hardcoded ceiling"):
         BudgetLedger(path=tmp_path / "b1.json", max_daily_tokens=10**9)
     with pytest.raises(ValueError, match="hardcoded ceiling"):
@@ -545,7 +553,7 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
         path=tmp_path / "mut.json",
         max_daily_tokens=50_000,
         max_daily_calls=5,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     with pytest.raises(AttributeError, match="immutable"):
         mut_ledger.max_daily_calls = 999  # type: ignore[misc]
@@ -571,7 +579,7 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
         path=tmp_path / "loose.json",
         max_daily_tokens=300_000,
         max_daily_calls=10,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     with pytest.raises(CodexBridgeError, match="exceeds CodexBridgeConfig"):
         CodexAgentBridge(config=tight_cfg, budget=loose_ledger)
@@ -581,7 +589,7 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
         path=tmp_path / "ok29.json",
         max_daily_tokens=50_000,
         max_daily_calls=3,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     called = False
 
@@ -595,7 +603,7 @@ def test_b2b_29_constructor_hard_caps_post_init_mutation_and_bridge_crosscheck(t
         bridge.budget.max_daily_calls = 10  # type: ignore[misc]
     object.__setattr__(bridge.budget, "max_daily_calls", 10)
     with pytest.raises(CodexBridgeError, match="exceeds CodexBridgeConfig"):
-        bridge.generate_daily_report_summary(daily_metrics_payload={"date": "2026-12-28"}, date_cst="2026-12-28")
+        bridge.generate_daily_report_summary(daily_metrics_payload={"date": today}, date_cst=today)
     assert called is False
 
 
@@ -609,14 +617,15 @@ def test_b2b_29_top_counter_deletion_whole_file_deletion_rollback_and_legacy_fai
     (c) Overwriting budget_summary.json with lower counters fails closed (monotonic check).
     (d) Legacy single-day JSON missing `"days"` or counters fails closed (no default-to-allow).
     """
+    today = _cst_day(0)
     bpath = tmp_path / "budget_summary.json"
     ledger = BudgetLedger(
         path=bpath,
         max_daily_tokens=300_000,
         max_daily_calls=10,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
-    ledger.record_usage(tokens=4_500, calls=2, date_cst="2026-12-28")
+    ledger.record_usage(tokens=4_500, calls=2, date_cst=today)
     valid_raw = json.loads(bpath.read_text(encoding="utf-8"))
 
     # (a) Deleting each top-level key MUST fail closed
@@ -636,11 +645,11 @@ def test_b2b_29_top_counter_deletion_whole_file_deletion_rollback_and_legacy_fai
             BudgetExceededError,
             match="missing or invalid top-level|missing required field|top-level 'total_usd' must be 'unrecorded'",
         ):
-            ledger.load(date_cst="2026-12-28")
+            ledger.load(date_cst=today)
 
     # (c) Rolling back counters to lower values MUST fail closed
     rolled_back = {
-        "date_cst": "2026-12-28",
+        "date_cst": today,
         "total_calls": 0,
         "total_tokens": 0,
         "total_usd": "unrecorded",
@@ -648,7 +657,7 @@ def test_b2b_29_top_counter_deletion_whole_file_deletion_rollback_and_legacy_fai
         "reserved_calls": 0,
         "reserved_tokens": 0,
         "days": {
-            "2026-12-28": {
+            today: {
                 "total_calls": 0,
                 "total_tokens": 0,
                 "unrecorded_retries": 0,
@@ -660,29 +669,29 @@ def test_b2b_29_top_counter_deletion_whole_file_deletion_rollback_and_legacy_fai
     }
     bpath.write_text(json.dumps(rolled_back), encoding="utf-8")
     with pytest.raises(BudgetExceededError, match="rollback/reset detected"):
-        ledger.load(date_cst="2026-12-28")
+        ledger.load(date_cst=today)
 
     # (b1) Deleting entire budget_summary.json (with .anchor intact) fails closed
     bpath.unlink()
     with pytest.raises(BudgetExceededError, match="was deleted while monotonic usage anchor exists"):
-        ledger.load(date_cst="2026-12-28")
+        ledger.load(date_cst=today)
 
     # (b2) Even deleting BOTH budget_summary.json AND .anchor in-process still fails closed!
     anchor_path = bpath.parent / f".{bpath.name}.anchor"
     assert anchor_path.exists()
     anchor_path.unlink()
     with pytest.raises(BudgetExceededError, match="was deleted while monotonic usage anchor exists"):
-        ledger.load(date_cst="2026-12-28")
+        ledger.load(date_cst=today)
 
     # (d) Legacy single-day JSON missing "days" or required fields MUST fail closed
     legacy_path = tmp_path / "legacy_budget.json"
     legacy_path.write_text(
-        json.dumps({"date_cst": "2026-12-28", "total_calls": 1, "total_tokens": 100}),
+        json.dumps({"date_cst": today, "total_calls": 1, "total_tokens": 100}),
         encoding="utf-8",
     )
-    legacy_ledger = BudgetLedger(path=legacy_path, clock_fn=lambda: "2026-12-28")
+    legacy_ledger = BudgetLedger(path=legacy_path, clock_fn=lambda: today)
     with pytest.raises(BudgetExceededError, match="missing or invalid 'days'"):
-        legacy_ledger.load(date_cst="2026-12-28")
+        legacy_ledger.load(date_cst=today)
 
 
 # ---------------------------------------------------------------------------
@@ -726,7 +735,7 @@ def test_b2b_31_placeholder_never_masks_real_secret_and_special_chars_and_mysecr
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo / "trading" / "strategies" / "masked_leak.py").exists()
 
@@ -796,6 +805,6 @@ def test_b2b_31_sha256_label_bypass_63_65_128_hex_and_low_entropy_hex_caught(tmp
             repo_dir=repo,
             task_prompt="Update strategy",
             schema_json_text="{}",
-            date_cst="2026-12-28",
+            date_cst=_cst_day(0),
         )
     assert not (repo / "trading" / "strategies" / "labeled_hex.py").exists()

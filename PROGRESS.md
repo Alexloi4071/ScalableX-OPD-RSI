@@ -81,7 +81,12 @@
 
 1. **Stage 1（頭 2–4 週，主網真實 L2 ＋ 刻薄版 Shadow Paper `$1,000U`）**：採做法 A 嚴格撮合，磨合整個證據門＋記憶演化迴路、23h 重連、動態 Funding 與 Discord 控制面。
 2. **Stage 2（臨轉真錢前 1 天，Binance Testnet 驗收）**：僅跑 `trading/nodes/run_testnet_check.py` 驗證 1x 逐倉、GTX 拒單重試、撤單與 `/kill` API 流程（絕不把 Testnet 數據用於策略研究）。
-3. **Stage 3（主網微額金絲雀實盤）**：投入 `$100–$200U`（單筆 `$10–$15U`）跑滿 40 筆，實測對比「實盤 vs 同時段 L2 離線重播」的滑點偏差後，再依四道門檻放量。
+3. **Stage 3（主網微額金絲雀實盤）**：維持鎖定原值硬上限——單筆金絲雀 **`$20U`**（跑滿 **40 筆真實 `live_canary` 成交且橫跨 ≥ 10 日**，並通過 4 道統計門檻方得解鎖 `1/4` 凱利單筆最高 **`$80U`／8% 權益**，同時最多 3 隻幣、總名義 `<= $250U`、單日虧損熔斷 `-$30U`、單筆 `1R = $0.50U`），實測對比「實盤 vs 同時段 L2 離線重播」的滑點偏差後，再依四道門檻放量。
+   * **金額與門檻口徑拍板紀實（2026-12-27 Alex 明確裁決）**：
+     * 上述風控硬上限（`$20U` 金絲雀 / `$80U` 封頂 / `0.25` 凱利 / `8%` / `40 筆` / `10 日` / `3 幣` / `$250U` 總曝險 / `-$30U` 日虧 / `1R = $0.50U`）由 Alex 於 2026-12-27 拍板（`2.原值`）確認沿用原值並硬編碼防弱化；
+     * 兩個新收緊門檻（`min_liquidation_distance_pct = 25%`、`min_dsr = 0.95`）依 Alex 2026-12-27 三題拍板第 1 題：**維持現行原值且標記為 `[暫定，未經數據驗證，錄盤後重估]`，嚴禁弱化，亦絕不宣稱已獲數據驗證或核准定版**；
+     * Funding 拆兩半（Alex 第 2 題）：預期 funding 成本計入估算已落地（Batch 1 消除 fallback `0.0`），高費率過濾列 `EXP-02` 待 14 日自錄主網 L2 後研究；
+     * 零成交分模式（Alex 第 3 題）：`shadow`/`live_canary` 起步 `$20U`，`live_production` 一律 fail-closed `$0U`。
 
 ---
 
@@ -134,9 +139,21 @@
 * `ops/scheduler.py`：跨平台純 Python 排程守護（統一管 00:05 UTC / 03:10 / 07:40 / 07:53 / 08:05 CST 及每 5 分鐘掃 Bad 桶，含例外隔離、持久去重、補跑與並發鎖）。
 * `jobs/job_0310_recalc_size.py` / `job_0740_nudge.py` / `job_0753_daily_report.py` / `job_bad_rollout_review.py` / `job_infra_watch.py`：五項定時任務腳本。
 
+### 3.4 `docs/` 與 `tests/`（前置安全清單與防回歸對抗測試樹）
+
+* `docs/PRE_LIVE_SECURITY_PREREQUISITES.md`：Class B（同 UID／同檔案系統權限邊界）5 項真錢部署安全前置清單（`B-1 #38`、`B-2 #13`、`B-3 #12`、`B-4 #28`、`B-5 #29`），全數維持 **OPEN（未關閉）**。
+* `tests/` 完整測試檔清冊（區分基礎模組測試、R1–R10 初審修復、S1–S8 二次修復、Post-S8/Post-S8b 探針，以及 Batch 1–Batch 3 端到端對抗測試）：
+  * **基礎模組測試（17 檔）**：`test_agent_bridge_mock.py`、`test_chain_recovery.py`、`test_correlation_guard.py`、`test_deep_bid_and_backtest.py`、`test_diagnosis_budget.py`、`test_funding_settlement.py`、`test_hist_downloader.py`、`test_kelly_ratchet.py`、`test_live_recorder.py`、`test_notifier_discord.py`、`test_ops_control.py`、`test_paired_gate.py`、`test_phase5_ops_and_backup.py`、`test_rollout_bucketing.py`、`test_sandbox_mode_a.py`、`test_universe_selector.py`、`test_whip_and_rsi_loop.py`。
+  * **R1–R10 審計修復測試（10 檔）**：`test_r1_emergency_paths.py` ～ `test_r10_ops_hardening.py`。
+  * **S1–S8 與 Post-S8 測試（10 檔）**：`test_s1_live_lock_canary_and_verifier.py` ～ `test_s8_honesty_and_anchors.py`、`test_post_s8_residuals_and_perp_risk.py`、`test_post_s8b_delta_probes.py`。
+  * **Batch 1–Batch 3 接線、防偽封版與文件誠實化測試（10 檔）**：`test_batch1_production_wiring_e2e.py`、`test_batch1b_residuals_e2e.py`、`test_batch1c_residuals_e2e.py`、`test_batch1d_residuals_e2e.py`、`test_batch2_agent_security_e2e.py`、`test_batch2b_residuals_e2e.py`、`test_batch2c_residuals_e2e.py`、`test_batch1e_2d_class_a_e2e.py`、`test_batch1f_2e_final_class_a_e2e.py`、`test_batch3_docs_honesty_and_relative_clocks.py`。
+  * *誠實口徑註記*：AST `def test_*` 函數數與 `pytest` collected 測試數因 `@pytest.mark.parametrize` 展開而不同，每次驗收報告須分別明確列出兩者；且在 Alex 於本機 Windows 獨立執行 `uv run pytest -v` 留存完整 log 前，Devbox 測試通過數一律視為待本機覆核。
+
 ---
 
 ## 4. 完整工程開發順序（預估 15–18 個開發日）與目前進度
+
+> **雙軌分計鐵律**：工程／防偽線進度與策略邊際進度**嚴格分開計算**——工程防偽線已於 `ab56094` 封版，但**策略邊際線（`#1–#5` / `EXP-02`）目前仍為 0 進展**（`EXP-20261224-01` 於 1m K 線盲測已誠實淘汰），絕不用工程進度掩蓋策略邊際未驗證的事實。
 
 | 階段 | 核心交付內容 | 預估工期 | 目前狀態 |
 | :--- | :--- | :--- | :--- |
@@ -147,10 +164,12 @@
 | **Phase 3** | `rsi_core/` 統計與版本鏈（1:1 移植 `statistics`/`selectors`、四道門檻＋6h 雙尺度 `judge`、自寫恢復與原子回滾 `chain`、`rules`）、`run_backtest.py`、`deep_bid_strategy.py`、第一份 `rsi_core/PLAN.md`（`EXP-20261224-01`）與 `rsi_core/templates/PLAN.md` | 3–4 天 | **已完成並已提交** |
 | **Phase 4** | `rsi_core/` 雙迴圈（`registry`/`whip`/`postmortem`/`memory`/`distill`/`diagnosis`/`agent_bridge` 含 Mock 測試/`infra_watch`/`reef_client` 23 行）、`AGENTS.md`、5 個 `jobs/job_*.py`、`ops/scheduler.py` | 3–4 天 | **已完成並已提交** |
 | **Phase 5** | `run_testnet_check.py`、`backup_state.py`、`ops/systemd/*.service`、`README.md` 基礎落地 | 2 天 | **程式碼交付完成** |
-| **審計修復 R0–R10（`138e9d1`）** | 針對第三方初審（`AUDIT_b571d3d_2026-12-25`）分階段修復，後經複審（`REPAIR_SPEC_138e9d1_2026-12-26`）發現 27 項 PARTIAL 與 10 項新增缺口，轉入 S1–S8 二次修復 | — | **初版已提交（`138e9d1`），缺口由 S1–S8 接續收斂** |
-| **二次修復 S1–S8（`REPAIR_SPEC_138e9d1`）** | S1 真錢硬鎖＋階段解鎖＋實盤模式驗證器；S2 Agent 沙盒/分支/env/並發預留原子鎖/診斷；S3 Judge 50% 桶覆蓋＋`PairedInterval` 必過＋HMAC/digest 封簽＋Chain 兩階段回滾＋Registry 防回溯＋離線盲測證據鏈；S4 緊急控制真平倉＋Supervisor 遠端/分岔保護＋Discord commit-SHA 綁定＋polkit 範例＋Scheduler 並發/補跑；S5 Harness 曝險預留事件帳本/日虧帳本/時鐘防偽/BTC 持續風控；S6 Mode A 延遲下限與單筆不重用＋FSM 冪等＋對帳異常真停機＋Nautilus `BacktestEngine`/`StrictSandboxExecutionClient` 選項 (ii) 實線接通；S7 Funding/Recorder 排空交接/Rollout 歸桶/Universe 快取過期拒用/未改檔組 P1/Restore 簽名與鎖；S8 測試與文件誠實化 | — | **已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`（`bdfcffd`）；本機 Windows 獨立 pytest 與實機項目待驗收** |
-| **Post-S8 殘餘加固＋永續尾險＋EXP-02 統計底座（`a9ee3a9`）** | 依 Alex 五項決策（`1.A / 2.原值 / 3.同意 / 4.A / 5.1`）初步修補 S1/S2 殘餘、新增 UM `st==1`/ADL/DSR/trials 並同步更名與凍結清單；後經第三方 Delta 驗收（`VERIFICATION_a9ee3a9`）指出結算迴歸與 caller 斷線，轉入 Post-S8b 補齊 | — | **已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`（`a9ee3a9`）；缺口由 Post-S8b 接續收斂** |
-| **Post-S8b 驗收迴歸修復＋真實 Caller 接線（2026-12-27）** | 關閉 `VERIFICATION_a9ee3a9` 全數實證缺口：(1) `agent_bridge` 結算超額必先全量回滾、`touched` 檔案內容密鑰掃描、`.git/hooks`＋symlink 自動還原、MCP 同檔去重 `strict_mode` OR-merge；(2) `diagnosis` 負數帳本 fail-closed、鎖定磁碟真實 reservation 防偽造、`BINANCE_API_SECRET=`＋JSON 密鑰正則；(3) `execution_mode` 貫穿 `base_strategy` → `log_rollout_idempotent` → `get_rollout` 並嚴格驗證；(4) `KellyLimits`/`CorrelationLimits`/`RolloutLogger` 補齊全部防弱化上下限（含 `1R<=0.50`、`40筆/10日/pct/BTC crash/feed age`）、`initial_cap` 與解鎖後 cap 硬夾緊；(5) `assess_perpetual_tail_risk`（含 `require_adl_rating`＋強平距離）實線接入 `DeepBidStrategyLogic.evaluate_entry`、`compute_deflated_sharpe_ratio`（含 `1/sqrt(n-1)` 雜訊下界）實線接入 `judge_paired_rollouts`、`BinanceFuturesModeVerifier.from_env()` 實線接入 `OrderGuard.from_config`、`st=1.9` float 拒收、`gate_summary` 納入 `row_integrity_sha256` | — | **Devbox 本地提交待 Alex 審閱與決定推送（絕不未授權推送）；S3–S8 與本機 Windows `uv run pytest -v` 仍屬未獨立補驗債務** |
+| **審計修復 R0–R10（`138e9d1`）** | 針對第三方初審（`AUDIT_b571d3d_2026-12-25`）分階段修復，後經複審（`REPAIR_SPEC_138e9d1_2026-12-26`）發現 27 項 PARTIAL 與 10 項新增缺口，轉入 S1–S8 二次修復 | — | **已推送（`138e9d1`），缺口由後續批次收斂** |
+| **二次修復 S1–S8（`bdfcffd`）** | S1 真錢硬鎖＋階段解鎖＋實盤模式驗證器；S2 Agent 沙盒/分支/env/並發預留原子鎖/診斷；S3 Judge/Chain/Registry/盲測證據鏈；S4 緊急控制/Supervisor/Discord/Scheduler；S5 Harness 曝險與日虧帳本；S6 Mode A＋Nautilus 選項 (ii)；S7 數據完整性與備份還原；S8 文件誠實化 | — | **已推送（`bdfcffd`）；S3–S8 獨立補驗債（`#34`）與實機項目仍 OPEN** |
+| **Post-S8（`a9ee3a9`）與 Post-S8b（`a185a29`）** | 依 Alex 2026-12-27 拍板修補 S1/S2 殘餘、新增 UM `st==1`/ADL/DSR/trials 與硬編碼上限；第三方複驗 `VERIFICATION_a185a29` 核定 `1 FIXED (#30) / 16 PARTIAL / 1 NOT FIXED (#16)`（指出 production caller 斷線、防偽殘口與文件口徑問題），遂分批進入 Batch 1–Batch 3 逐批推進 | — | **均已推送至 `origin/main`（`a9ee3a9`、`a185a29`）；缺口移交 Batch 1–3 收斂** |
+| **Batch 1–1d 與 Batch 2–2c（`83a3f79`..`3a5622e`）** | 逐批推送、逐批經第三方覆驗：完成 production caller 真實接線（DSR / ADL / Funding 預期成本與消除 fallback 0.0 / UM `st=1` / Kelly 零成交分模式 / OrderGuard 驗證器白名單）及 `#11/#12/#13/#14/#16a/#17/#18/#21/#28/#29/#31/#38` 應用層反篡改加固 | — | **均已推送並逐批有條件通過覆驗** |
+| **Batch 1e+2d（`6bfb42e`）與 Batch 1f+2e（`ab56094`）** | 依威脅模型拍板：清完 8+4 項 Class A 應用層邏輯缺陷（`#38/#13/#12/#16a/#17/#28/#29/#31`），並獨立建立 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) 記錄 Class B 五項真錢部署前置（未關閉） | — | **已推送至 `origin/main`（`ab56094`）並通過覆驗；防偽線正式封版，不再開新防偽批次** |
+| **Batch 3（文件誠實化＋相對日期 Fixture）** | 修正 `#15`（金額口徑一致與拍板紀實）、`#32`（真實推送與階段門紀錄）、`#33`（移除 `pyproject.toml` OPD 過大宣稱、補齊測試樹、修補 Probe 6 DB clamp 真實斷言、建立第 7 節未關閉總帳），並將 `tests/` 內全部 50+ 處 `BudgetLedger` 固定日期 fixture 改為 CST 相對日期（解除 `#29` 7 天時鐘下限時間炸彈）；`#29/#31` 殘口與 Class B 五項維持 **OPEN** 不寫關閉 | — | **已推送至 `origin/main` 等覆驗；隨後進入本地 Windows 獨立 pytest 與影子實機錄盤** |
 
 ---
 
@@ -209,16 +228,37 @@
 
 ### 6.2 下一步操作（嚴格順序）
 
-S1–S8（`bdfcffd`）與 Post-S8（`a9ee3a9`）已於 2026-12-27 經 Alex 核准推送至 GitHub `origin/main`；本次 **Post-S8b 驗收迴歸修復＋真實 Caller 接線** 修補提交於 devbox 本地（尚未推送至遠端），R9 產品決策維持選項 A（`1x` 逐倉 USDS-M 永續）。**真錢仍維持硬鎖（`live_capital_unlocked: false`）**，且 **S3–S8 獨立驗收債（`#34`）與全部實機項目（A2/C2/F1/F2）尚未於本機 Windows／GCP 補驗**；後續順序嚴格為：
+截至 2026-12-29，**S1–S8（`bdfcffd`）、Post-S8（`a9ee3a9`）、Post-S8b（`a185a29`）、Batch 1–1d、Batch 2–2c、Batch 1e+2d（`6bfb42e`）與 Batch 1f+2e（`ab56094`）均已經 Alex 核准推送至 GitHub `origin/main`**；其中 **Batch 1f+2e（`ab56094`）已通過第三方覆驗，防偽安全線正式封版（不再開新防偽批次）**。本次 **Batch 3（`#15/#32/#33` 文件誠實化＋全部 `BudgetLedger` 相對日期 Fixture 轉換）** 依核准推送至 `origin/main` 後停下等待覆驗。R9 產品決策維持選項 A（`1x` 逐倉 USDS-M 永續），**真錢仍維持硬鎖（`live_capital_unlocked: false`）**；後續順序嚴格為：
 
-1. **Alex 審查本次 Post-S8b 報告並決定是否推送**：本機 Post-S8b commit 停留於 devbox 本地，待 Alex 核准後才執行推送（絕不擅自 `git push`）。
-2. **Alex 於本地 Windows 10/11 獨立執行全套測試（清償本機獨立 pytest 驗證債）並啟動主網 L2 錄製（A2）**：執行 `uv sync` 後跑 `uv run pytest -v` 留存完整 log，確認 `config/risk_limits.yaml` 中 `live_capital_unlocked: false`；同時實測 `.\init_project.ps1`、`codex exec --help`、`probe_env.py --test-codex-exec` 並於非受限環境啟動 `live_recorder.py` 開始自錄 14 日主網真實 L2＋UM 強平流（`st==1`）。
-3. **遷移至 GCP 東京（`asia-northeast1`）完成實機前置（A2 / C2 / F1 / F2）**：依服務拆分 `.env.engine`/`.env.discord`/`.env.watchdog`/`.env.scheduler`（移除總 `.env`），安裝 5 份 `ops/systemd/nautilus-rsi-*.service` 與 `50-nautilus-rsi-discord.rules.example` 並實測 Discord 非互動 `systemctl restart`、完成 A2 48h/14d 主網真實 L2 錄盤、C2 實盤 vs 離線回放對拍與 F2 連續 7 日全自動。
+1. **Batch 3 覆驗通過（文件誠實化＋相對日期 Fixture 結案）**：確認 `#15/#32/#33`、Probe 6 實測與全部相對日期 Fixture 覆驗過關，不再回頭開新防偽批次。
+2. **Alex 於本地 Windows 10/11 獨立執行全套測試（清償本機獨立 `pytest` 驗證債）並啟動影子實機與主網 L2 錄製（A2）**：拉取最新 `origin/main`、執行 `uv sync` 後跑 `uv run pytest -v` 留存完整 log，確認 `config/risk_limits.yaml` 中 `live_capital_unlocked: false`；同時實測 `.\init_project.ps1`、`codex exec --help`、`probe_env.py --test-codex-exec` 並於非受限環境啟動 `live_recorder.py` 與 `run_sandbox.py` 開始自錄 14 日主網真實 L2＋UM 強平流（`st==1`）。
+3. **遷移至 GCP 東京（`asia-northeast1`）完成實機前置（A2 / C2 / F1 / F2）與 Class B 五項前置驗收**：依服務拆分 `.env.engine`/`.env.discord`/`.env.watchdog`/`.env.scheduler`（移除總 `.env`），安裝 5 份 `ops/systemd/nautilus-rsi-*.service` 與 `50-nautilus-rsi-discord.rules.example` 並實測 Discord 非互動 `systemctl restart`、完成 A2 48h/14d 主網真實 L2 錄盤、C2 實盤 vs 離線回放對拍與 F2 連續 7 日全自動；**任何真錢放行前必須逐項完成 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) 之 B-1 至 B-5 全部基礎設施隔離**。
 4. **策略邊際驗證（`EXP-02`：先研究後實盤）**：
-   * 基於自錄 14 日主網真實 L2，先進行 **BTC/ETH vs 山寨幣 Markout（微觀逆向選擇）分析**，再評估候選分支（如 2A ATR 自適應深度／2B Funding Carry 濾網）；
+   * 基於自錄 14 日主網真實 L2，先進行 **BTC/ETH vs 山寨幣 Markout（微觀逆向選擇）分析**，再評估候選分支（如 2A ATR 自適應深度／2B Funding Carry 高費率過濾）；
+   * 同步以真實錄盤數據重估兩項 `[暫定，未經數據驗證，錄盤後重估]` 門檻（`min_liquidation_distance_pct = 25%`、`min_dsr = 0.95`）；
    * 每次嘗試必須呼叫 `Registry.record_trial()` 累計全域 `trials_count`，並以 `compute_deflated_sharpe_ratio()` 檢核多重檢定膨脹；
    * **統計檢定力誠實揭露（由 `PairedIntervalSelector.rounds_needed()` 確定性算出）**：在 `judge_bucket_scale_usdt = 3.00` 下，14 日（56 個 6h 桶）僅對 `+$1.00/6h` 等級之大效應具 80% 檢定力；若真實效應為較務實的 `+$0.25/6h`（配對標準差 `$0.50–$1.00`），需累計約 **150–214 個 6h 桶（37.5–53.5 天）** 才具足夠檢定力，切勿在樣本不足時強行放量。
-5. **微額金絲雀驗證**：通過 `run_testnet_check.py` 後，方可以 `\$20U` 單筆跑滿 40 筆真實 `live_canary` 成交／橫跨 ≥ 10 日驗證，絕不跳步。
+5. **微額金絲雀驗證（Stage 2 → Stage 3）**：通過 `run_testnet_check.py` 且完成 B-1 至 B-5 真錢安全前置後，方可以 `$20U` 單筆跑滿 40 筆真實 `live_canary` 成交／橫跨 ≥ 10 日驗證，絕不跳步。
+
+---
+
+## 7. 未關閉項目總帳（Open Master Ledger — 嚴禁標記關閉）
+
+> **誠實總帳鐵律**：防偽線已於 `ab56094`（Batch 1f+2e）封版，不再開新防偽批次；以下項目皆為**明確未關閉（OPEN）項目**，保留於總帳持續追蹤，嚴禁於任何文件或 commit 訊息宣稱已關閉。
+
+| 編號 / 類別 | 項目說明 | 目前狀態 | 後續關閉條件 / 承接路徑 |
+| :--- | :--- | :--- | :--- |
+| **`#29` 殘口（預算帳本）** | 除 Class B `B-5` 同 UID 跨重啟三檔全刪外，本機檔案帳本於中轉 API 伺服器端未設硬配額前仍受單機時間邊界（±7 天窗）與進程內邊界約束；防偽線已封版，不再追加純 Python 補丁 | **OPEN（未關閉）** | 於中轉 API 供應商後台設定獨立硬配額（`<= 300,000 tokens/day`、`<= 10 calls/day`）＋ OS 隔離外部錨點 |
+| **`#31` 殘口（密鑰掃描）** | 多編碼／前綴／RHS 掃描屬防禦縱深（defense-in-depth），無法窮盡任意客製混淆、非賦值高熵隨機字串或超長結構化變體；防偽線已封版，不再追加正則軍備競賽 | **OPEN（未關閉）** | 以最小權限隔離環境（不將真錢 API Secret 掛載至 Agent 沙盒與讀模式服務）作為根本邊界 |
+| **Class B — `B-1 (#38)`** | Rollout SQLite 與外部單調錨點跨重啟同 UID 全清／快照回滾 | **OPEN（未關閉 / 真錢前置）** | 詳見 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) `B-1`（獨立權限錨點＋WORM 遠端備份） |
+| **Class B — `B-2 (#13)`** | 外部 HMAC 密鑰檔與 ReleaseChain WAL 外部頭錨點跨重啟雙刪 | **OPEN（未關閉 / 真錢前置）** | 詳見 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) `B-2`（`systemd LoadCredential=` / Secret Manager ＋ 遠端 WORM 摘要對帳） |
+| **Class B — `B-3 (#12)`** | `registry.json` 與路徑／譜系雙外部錨點跨重啟全清 | **OPEN（未關閉 / 真錢前置）** | 詳見 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) `B-3`（GitHub Branch Protection ＋ CI 驗證 `total_trials` 單調不減） |
+| **Class B — `B-4 (#28)`** | Codex 寫模式沙盒對 `.git` 外移至 sibling 與 `.git/objects` 不可逆刪除 | **OPEN（未關閉 / 真錢前置）** | 詳見 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) `B-4`（寫模式僅限一次性隔離 clone／容器／低權限帳號，生產目錄唯讀掛載） |
+| **Class B — `B-5 (#29)`** | Codex 每日預算帳本＋雙錨點跨重啟三檔全刪 | **OPEN（未關閉 / 真錢前置）** | 詳見 [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](./docs/PRE_LIVE_SECURITY_PREREQUISITES.md) `B-5`（伺服器端 API 硬上限＋獨立 OS 權限錨點） |
+| **`#34`（S3–S8 與本機驗證債）** | S3–S8 尚未於獨立覆核清償；Alex 本機 Windows `uv run pytest -v` 完整 log 尚未產出 | **OPEN（未關閉）** | Alex 於本地 Windows 執行 `uv run pytest -v` 留存完整 log，並按需分批覆核 S3–S8 |
+| **策略邊際（`#1–#5` / `EXP-02`）** | `EXP-20261224-01` 於 1m K 線盲測已淘汰；目前策略邊際仍為 **0 進展**；高費率過濾（Funding Carry）與兩項 `[暫定]` 門檻待實盤數據重估 | **OPEN（未關閉 — 0 進展）** | 完成 14 日自錄主網真實 L2 錄盤 → 事前登記 `EXP-02` → 通過 70/30 盲測、DSR 與四道加量門檻 |
+| **實機驗收（`A2`/`C2`/`F1`/`F2` / Stage 2 / Stage 3）** | 48h/14d 主網 L2 錄盤、24h 實盤 vs 回放對拍、Windows `codex exec` 實測、GCP `systemd`＋`polkit`、7 日全自動、Testnet API 驗收與 `$20U` 40 筆/10 日金絲雀均未於實機執行 | **OPEN（未關閉）** | Batch 3 過關後即切入本地 Windows 影子實機與主網 L2 錄盤 |
+
 
 
 

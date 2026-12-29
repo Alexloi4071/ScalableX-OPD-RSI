@@ -17,10 +17,17 @@ import os
 import stat
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import pytest
+
+_CST = timezone(timedelta(hours=8))
+
+
+def _cst_day(offset_days: int = 0) -> str:
+    return (datetime.now(_CST).date() + timedelta(days=offset_days)).isoformat()
 
 from rsi_core.agent_bridge import (
     CodexAgentBridge,
@@ -104,7 +111,7 @@ def _make_bridge(
         max_daily_calls=max_daily_calls,
         max_daily_tokens=max_daily_tokens,
         max_tokens_per_call=max_tokens_per_call,
-        clock_fn=clock_fn or (lambda: "2026-12-28"),
+        clock_fn=clock_fn or (lambda: _cst_day(0)),
     )
     return CodexAgentBridge(config=cfg, budget=ledger, subprocess_runner=runner)
 
@@ -639,6 +646,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
       - Rewriting `budget_summary.json` with lowered counters + forged companion `.anchor` (or
         deleted companion `.anchor`) ALSO fails closed in a fresh child subprocess.
     """
+    today = _cst_day(0)
     storage_dir = tmp_path / "storage"
     storage_dir.mkdir(parents=True, exist_ok=True)
     ledger_path = storage_dir / "budget_summary.json"
@@ -648,7 +656,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
         path=ledger_path,
         max_daily_calls=10,
         max_daily_tokens=300_000,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     ledger.record_usage(tokens=5_000, calls=2)
 
@@ -663,7 +671,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
         code = (
             "from pathlib import Path\n"
             "from rsi_core.diagnosis import BudgetLedger, BudgetExceededError\n"
-            f"ledger = BudgetLedger(path=Path({str(ledger_path)!r}), clock_fn=lambda: '2026-12-28')\n"
+            f"ledger = BudgetLedger(path=Path({str(ledger_path)!r}), clock_fn=lambda: {today!r})\n"
             "load_err = None\n"
             "try:\n"
             "    ledger.load()\n"
@@ -699,7 +707,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
 
     # 1b: Recreate ledger with rolled-back counters (0, 0) + forged companion anchor (bad HMAC)
     forged_ledger = {
-        "date_cst": "2026-12-28",
+        "date_cst": today,
         "total_calls": 0,
         "total_tokens": 0,
         "total_usd": "unrecorded",
@@ -707,7 +715,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
         "reserved_calls": 0,
         "reserved_tokens": 0,
         "days": {
-            "2026-12-28": {
+            today: {
                 "total_calls": 0,
                 "total_tokens": 0,
                 "unrecorded_retries": 0,
@@ -718,7 +726,7 @@ def test_b2c_29_1_cross_process_dual_file_deletion_and_forged_anchor_blocked_by_
     ledger_path.write_text(json.dumps(forged_ledger), encoding="utf-8")
     forged_anchor = {
         "ledger_path": str(ledger_path.resolve()),
-        "days": {"2026-12-28": {"total_calls": 0, "total_tokens": 0, "reservations": {}}},
+        "days": {today: {"total_calls": 0, "total_tokens": 0, "reservations": {}}},
         "anchor_hmac": "a" * 64,
     }
     comp_anchor_path.write_text(json.dumps(forged_anchor), encoding="utf-8")
@@ -743,15 +751,16 @@ def test_b2c_29_2_reservations_tampering_clear_and_shrink_blocked_even_with_inta
       - Shrinking `reservations[id]["tokens"]` and top-level `reserved_tokens` in-place must ALSO
         fail closed (`reservation tamper detected`).
     """
+    today = _cst_day(0)
     # 2a: Clear reservations + zero top-level reserved counters
     p_clear = tmp_path / "clear_budget.json"
-    l_clear = BudgetLedger(path=p_clear, max_daily_calls=2, max_daily_tokens=50_000, clock_fn=lambda: "2026-12-28")
+    l_clear = BudgetLedger(path=p_clear, max_daily_calls=2, max_daily_tokens=50_000, clock_fn=lambda: today)
     l_clear.reserve_call(prompt_text="x" * 3000)
 
     raw_clear = json.loads(p_clear.read_text(encoding="utf-8"))
     raw_clear["reserved_calls"] = 0
     raw_clear["reserved_tokens"] = 0
-    raw_clear["days"]["2026-12-28"]["reservations"] = {}
+    raw_clear["days"][today]["reservations"] = {}
     p_clear.write_text(json.dumps(raw_clear), encoding="utf-8")
 
     with pytest.raises(BudgetExceededError, match="reservation tamper detected"):
@@ -767,12 +776,12 @@ def test_b2c_29_2_reservations_tampering_clear_and_shrink_blocked_even_with_inta
         max_daily_tokens=20_000,
         max_tokens_per_call=15_000,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     res = l_shrink.reserve_call(prompt_text="x" * 3000)
 
     raw_shrink = json.loads(p_shrink.read_text(encoding="utf-8"))
-    raw_shrink["days"]["2026-12-28"]["reservations"][res.reservation_id]["tokens"] = 1
+    raw_shrink["days"][today]["reservations"][res.reservation_id]["tokens"] = 1
     raw_shrink["reserved_tokens"] = 1
     p_shrink.write_text(json.dumps(raw_shrink), encoding="utf-8")
 
@@ -797,13 +806,14 @@ def test_b2c_29_3_subclass_direct_mutation_shadowing_per_call_cap_path_and_clock
         wrappers (`diagnose_bad_rollout`, `generate_daily_report_summary`, `propose_patch_on_branch`)
         with `runner_called == False`.
     """
+    today = _cst_day(0)
     # Subclassing forbidden
     with pytest.raises(TypeError, match="Subclassing BudgetLedger is forbidden"):
         class _EvilLedger(BudgetLedger):
             pass
 
     # Direct mutation forbidden
-    l_imm = BudgetLedger(path=tmp_path / "imm.json", clock_fn=lambda: "2026-12-28")
+    l_imm = BudgetLedger(path=tmp_path / "imm.json", clock_fn=lambda: today)
     for attr, val in (
         ("max_daily_calls", 999),
         ("max_daily_tokens", 999_999),
@@ -816,7 +826,7 @@ def test_b2c_29_3_subclass_direct_mutation_shadowing_per_call_cap_path_and_clock
             setattr(l_imm, attr, val)
 
     # Instance shadowing HARD_MAX_* + raising max_daily_tokens via object.__setattr__
-    l_shadow = BudgetLedger(path=tmp_path / "shadow.json", clock_fn=lambda: "2026-12-28")
+    l_shadow = BudgetLedger(path=tmp_path / "shadow.json", clock_fn=lambda: today)
     object.__setattr__(l_shadow, "HARD_MAX_DAILY_TOKENS", 10**9)
     object.__setattr__(l_shadow, "max_daily_tokens", 500_000)
     with pytest.raises(BudgetExceededError):
@@ -831,7 +841,7 @@ def test_b2c_29_3_subclass_direct_mutation_shadowing_per_call_cap_path_and_clock
         path=tmp_path / "percall.json",
         max_tokens_per_call=60_000,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-28",
+        clock_fn=lambda: today,
     )
     object.__setattr__(l_percall, "max_tokens_per_call", 295_000)
     huge_prompt = "a" * (281_001 * 3)  # ~281,001 input + 8,000 output = 289,001 tokens
@@ -955,7 +965,7 @@ def test_b2c_31_4_governed_json_hash_exemption_default_off_across_all_prompt_rep
     assert detect_secret_categories(wrapped, allow_governed_json_hashes=True) == []
 
     # 2. run_structured_diagnosis outbound payload blocks before invoking model
-    ledger = BudgetLedger(path=tmp_path / "diag_budget.json", clock_fn=lambda: "2026-12-28")
+    ledger = BudgetLedger(path=tmp_path / "diag_budget.json", clock_fn=lambda: _cst_day(0))
     invoked = False
 
     def _invoker(prompt: str, schema_text: str) -> ModelReply:

@@ -359,9 +359,10 @@ def test_s2_3_propose_patch_blocks_rename_bypass_git_hooks_ignored_tamper_and_re
         )
         return SubprocessOutcome(returncode=0, stdout=_ok_ndjson(), stderr="")
 
+    today_cst = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     bridge_a = CodexAgentBridge(
         config=cfg,
-        budget=BudgetLedger(path=tmp_path / "b_a.json", clock_fn=lambda: "2026-12-27"),
+        budget=BudgetLedger(path=tmp_path / "b_a.json", clock_fn=lambda: today_cst),
         subprocess_runner=runner_rename,
     )
     with pytest.raises(CodexBridgeError, match="forbidden_harness_path:config/risk_limits.yaml"):
@@ -381,7 +382,7 @@ def test_s2_3_propose_patch_blocks_rename_bypass_git_hooks_ignored_tamper_and_re
 
     bridge_b = CodexAgentBridge(
         config=cfg,
-        budget=BudgetLedger(path=tmp_path / "b_b.json", clock_fn=lambda: "2026-12-27"),
+        budget=BudgetLedger(path=tmp_path / "b_b.json", clock_fn=lambda: today_cst),
         subprocess_runner=runner_hooks,
     )
     with pytest.raises(CodexBridgeError, match="git_internals_modified:hooks/post-merge"):
@@ -400,7 +401,7 @@ def test_s2_3_propose_patch_blocks_rename_bypass_git_hooks_ignored_tamper_and_re
 
     bridge_c = CodexAgentBridge(
         config=cfg,
-        budget=BudgetLedger(path=tmp_path / "b_c.json", clock_fn=lambda: "2026-12-27"),
+        budget=BudgetLedger(path=tmp_path / "b_c.json", clock_fn=lambda: today_cst),
         subprocess_runner=runner_env_tamper,
     )
     with pytest.raises(CodexBridgeError, match="ignored_file_modified:.env"):
@@ -421,7 +422,7 @@ def test_s2_3_propose_patch_blocks_rename_bypass_git_hooks_ignored_tamper_and_re
 
     bridge_d = CodexAgentBridge(
         config=cfg,
-        budget=BudgetLedger(path=tmp_path / "b_d.json", clock_fn=lambda: "2026-12-27"),
+        budget=BudgetLedger(path=tmp_path / "b_d.json", clock_fn=lambda: today_cst),
         subprocess_runner=runner_secret_reply,
     )
     with pytest.raises(DiagnosisContractError, match="jwt_token"):
@@ -474,13 +475,14 @@ def test_s2_2_mcp_config_recursive_project_local_and_missing_home_fail_closed(tm
 
 
 def test_s2_4_and_s2_5_budget_settlement_ceiling_corrupt_ledger_and_secret_patterns(tmp_path: Path) -> None:
+    today_cst = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     # 1. Settlement overage > 2x reserved raises BudgetExceededError AND persists spend to lock out further calls
     ledger = BudgetLedger(
         path=tmp_path / "overage.json",
         max_daily_tokens=300_000,
         max_daily_calls=10,
         max_output_tokens_per_call=8_000,
-        clock_fn=lambda: "2026-12-27",
+        clock_fn=lambda: today_cst,
     )
     res = ledger.reserve_call(prompt_text="short prompt")
     with pytest.raises(BudgetExceededError, match="settlement_exceeded_reservation_ceiling"):
@@ -495,7 +497,7 @@ def test_s2_4_and_s2_5_budget_settlement_ceiling_corrupt_ledger_and_secret_patte
     for idx, content in enumerate(("", "   \n", "{corrupt_json", "[1, 2, 3]")):
         corrupt_path = tmp_path / f"corrupt_{idx}.json"
         corrupt_path.write_text(content, encoding="utf-8")
-        bad_ledger = BudgetLedger(path=corrupt_path, clock_fn=lambda: "2026-12-27")
+        bad_ledger = BudgetLedger(path=corrupt_path, clock_fn=lambda: today_cst)
         with pytest.raises(BudgetExceededError, match="Corrupt"):
             bad_ledger.load()
 

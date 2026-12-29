@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -44,7 +45,8 @@ from rsi_core.diagnosis import (
     scan_secret_bytes,
 )
 
-FIXED_DATE = "2026-12-27"
+_CST = timezone(timedelta(hours=8))
+FIXED_DATE = datetime.now(_CST).date().isoformat()
 PATCH_SCHEMA = json.dumps({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
 
 
