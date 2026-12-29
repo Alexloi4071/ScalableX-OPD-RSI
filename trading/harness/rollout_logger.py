@@ -1044,6 +1044,16 @@ class RolloutLogger:
                     """,
                     (new_count, new_seq, row_hmac, new_cum_pnl, new_anchor_hmac),
                 )
+                # #38: Anchor-FIRST inside BEGIN IMMEDIATE before SQLite COMMIT so an external anchor
+                # write/replace failure rolls back SQLite cleanly and NEVER leaves an unanchored row!
+                write_rollout_external_anchor(
+                    self.db_path,
+                    row_count=new_count,
+                    last_row_seq=new_seq,
+                    tail_row_hmac=row_hmac,
+                    cumulative_net_pnl_usdt=new_cum_pnl,
+                    hmac_key=hmac_key,
+                )
                 conn.execute("COMMIT;")
             except Exception:
                 if conn.in_transaction:
@@ -1051,15 +1061,6 @@ class RolloutLogger:
                 raise
             finally:
                 conn.close()
-
-            write_rollout_external_anchor(
-                self.db_path,
-                row_count=new_count,
-                last_row_seq=new_seq,
-                tail_row_hmac=row_hmac,
-                cumulative_net_pnl_usdt=new_cum_pnl,
-                hmac_key=hmac_key,
-            )
         except sqlite3.IntegrityError as exc:
             tmp_json.unlink(missing_ok=True)
             raise ValueError(
@@ -1277,45 +1278,31 @@ class RolloutLogger:
         if db_seq != exp_seq - 1 or not _hmac.compare_digest(db_tail, exp_prev) or abs(db_cum_pnl - verified_cum) > 1e-3:
             raise ValueError("Refusing external rollout anchor recovery: DB anchor tail mismatch (#38)")
 
-        mem_hw = get_rollout_high_water(self.db_path)
         if ext_anchor is None:
-            row1_closing = False
-            if db_rc == 1 and mem_hw is None:
-                with self._connect() as conn:
-                    has_pos = conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='positions'"
-                    ).fetchone()
-                    if has_pos is not None:
-                        pos_row = conn.execute(
-                            "SELECT state FROM positions WHERE rollout_id = ?",
-                            (str(rows[0]["rollout_id"]),),
-                        ).fetchone()
-                        row1_closing = pos_row is not None and str(pos_row[0]).upper().strip() == "CLOSING"
-            if not (db_rc == 1 and mem_hw is None and row1_closing):
+            raise ValueError(
+                "Refusing external rollout anchor recovery: external rollout anchor missing "
+                "(no unsigned CLOSING bypass allowed, fail-closed, #38)"
+            )
+        ext_rc = int(ext_anchor["row_count"])
+        ext_seq = int(ext_anchor["last_row_seq"])
+        ext_tail = str(ext_anchor["tail_row_hmac"])
+        ext_pnl = float(ext_anchor["cumulative_net_pnl_usdt"])
+        if ext_rc > db_rc or ext_seq > db_seq:
+            raise ValueError(
+                "Refusing external rollout anchor recovery: external anchor ahead of DB (#38)"
+            )
+        if ext_rc > 0:
+            prefix_rec = verified_by_seq.get(ext_seq)
+            if (
+                prefix_rec is None
+                or not _hmac.compare_digest(ext_tail, prefix_rec[0])
+                or abs(ext_pnl - prefix_rec[1]) > 1e-3
+            ):
                 raise ValueError(
-                    "Refusing external rollout anchor recovery: external rollout anchor missing (#38)"
+                    "Refusing external rollout anchor recovery: DB chain forked from external anchor (#38)"
                 )
-        else:
-            ext_rc = int(ext_anchor["row_count"])
-            ext_seq = int(ext_anchor["last_row_seq"])
-            ext_tail = str(ext_anchor["tail_row_hmac"])
-            ext_pnl = float(ext_anchor["cumulative_net_pnl_usdt"])
-            if ext_rc > db_rc or ext_seq > db_seq:
-                raise ValueError(
-                    "Refusing external rollout anchor recovery: external anchor ahead of DB (#38)"
-                )
-            if ext_rc > 0:
-                prefix_rec = verified_by_seq.get(ext_seq)
-                if (
-                    prefix_rec is None
-                    or not _hmac.compare_digest(ext_tail, prefix_rec[0])
-                    or abs(ext_pnl - prefix_rec[1]) > 1e-3
-                ):
-                    raise ValueError(
-                        "Refusing external rollout anchor recovery: DB chain forked from external anchor (#38)"
-                    )
-            if ext_rc == db_rc:
-                return rollout_external_anchor_path(self.db_path)
+        if ext_rc == db_rc:
+            return rollout_external_anchor_path(self.db_path)
 
         return write_rollout_external_anchor(
             self.db_path,

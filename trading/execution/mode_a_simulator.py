@@ -683,6 +683,7 @@ class ModeAExecutionSimulator:
                 for k_sym, k_val in ratings_map.items():
                     k_norm = str(k_sym).upper().strip()
                     if not k_norm:
+                        invalid_items.append(("<blank_symbol>", k_val))
                         continue
                     norm_r = str(k_val).strip().lower()
                     if norm_r in ALLOWED_ADL_RISK_RATINGS:
@@ -690,7 +691,7 @@ class ModeAExecutionSimulator:
                     else:
                         invalid_items.append((k_norm, k_val))
                 if invalid_items:
-                    if is_full:
+                    if is_full or any(bs == "<blank_symbol>" for bs, _ in invalid_items):
                         self._adl_risk_by_symbol.clear()
                         self._adl_risk_ts_by_symbol.clear()
                         if self.funding_tracker is not None and hasattr(
@@ -723,6 +724,17 @@ class ModeAExecutionSimulator:
                     bad_sym, bad_val = invalid_items[0]
                     raise ValueError(
                         f"Invalid adl_risk batch value {bad_val!r} for {bad_sym} (stale rating evicted fail-closed, #17)"
+                    )
+                if not is_full and not validated_batch:
+                    # #17: Empty non-full ratings={} payload MUST clear stale 'low' cache fail-closed!
+                    self._adl_risk_by_symbol.clear()
+                    self._adl_risk_ts_by_symbol.clear()
+                    if self.funding_tracker is not None and hasattr(self.funding_tracker, "update_adl_risk_ratings"):
+                        self.funding_tracker.update_adl_risk_ratings({}, updated_at_utc=ts, full_snapshot=True)
+                        self._seen_adl_generation = int(getattr(self.funding_tracker, "adl_snapshot_generation", 0))
+                    raise ValueError(
+                        "Empty non-full adl_risk 'ratings' payload is malformed "
+                        "(stale ADL cache cleared fail-closed, #17)"
                     )
                 for k_norm, norm_r in validated_batch.items():
                     self._adl_risk_by_symbol[k_norm] = norm_r

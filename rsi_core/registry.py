@@ -266,24 +266,35 @@ class Registry:
 
         # #12(1): Path-independent lineage anchor check — copying trimmed valid HMAC rows to a brand-new
         # path still matches their immutable `exp_identity_sha256` -> lineage floor and FAILS CLOSED!
+        # Also checks `canonical_repo_registry` even when `rows == []` (deleted/emptied canonical registry!).
+        from rsi_core.judge import DEFAULT_REGISTRY_PATH
+
+        is_default_repo_reg = self.path.resolve() == Path(DEFAULT_REGISTRY_PATH).resolve()
         matched_lineage = False
-        if rows:
-            lineage_doc = self._read_lineage_anchor(auth_key)
-            if lineage_doc is not None:
-                exp_to_lineage = lineage_doc.get("exp_to_lineage") or {}
-                lineages = lineage_doc.get("lineages") or {}
-                checked_lids: set[str] = set()
-                for r in rows:
-                    eid = self._exp_identity_sha256(r)
-                    lid = exp_to_lineage.get(eid)
-                    if lid and lid in lineages and lid not in checked_lids:
-                        checked_lids.add(lid)
-                        matched_lineage = True
-                        self._check_rows_against_anchor_entry(
-                            rows,
-                            lineages[lid],
-                            context=f"lineage_anchor:{lid[:12]}",
-                        )
+        lineage_doc = self._read_lineage_anchor(auth_key) if (rows or is_default_repo_reg) else None
+        if lineage_doc is not None:
+            exp_to_lineage = lineage_doc.get("exp_to_lineage") or {}
+            lineages = lineage_doc.get("lineages") or {}
+            checked_lids: set[str] = set()
+            if is_default_repo_reg and "canonical_repo_registry" in lineages:
+                checked_lids.add("canonical_repo_registry")
+                matched_lineage = True
+                self._check_rows_against_anchor_entry(
+                    rows,
+                    lineages["canonical_repo_registry"],
+                    context="lineage_anchor:canonical_repo_registry",
+                )
+            for r in rows:
+                eid = self._exp_identity_sha256(r)
+                lid = exp_to_lineage.get(eid)
+                if lid and lid in lineages and lid not in checked_lids:
+                    checked_lids.add(lid)
+                    matched_lineage = True
+                    self._check_rows_against_anchor_entry(
+                        rows,
+                        lineages[lid],
+                        context=f"lineage_anchor:{lid[:12]}",
+                    )
 
         # #12(3): Any registry containing HMAC-signed rows (created via Registry.save()) MUST have an
         # existing external anchor — deleting the external anchor + trimming rows fails closed!
@@ -309,15 +320,62 @@ class Registry:
             prev_row_count = int(prev.get("row_count", 0))
             prev_total = int(prev.get("total_trials", 0))
             prev_per_row = {str(k): int(v) for k, v in (prev.get("per_row_min_trials") or {}).items()}
+
+        # #12: Read external lineage anchor BEFORE mutating any anchor so saving a trimmed copy
+        # of an already-anchored experiment to a brand-new path fails closed AND NEVER remaps
+        # `exp_to_lineage[eid]` to a lower-floor lineage!
+        lineage_path = self._lineage_anchor_path(hmac_key)
+        lineage_doc = self._read_lineage_anchor(hmac_key) or {"lineages": {}, "exp_to_lineage": {}}
+        lineages: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (lineage_doc.get("lineages") or {}).items()
+        }
+        exp_to_lineage: dict[str, str] = {
+            str(k): str(v) for k, v in (lineage_doc.get("exp_to_lineage") or {}).items()
+        }
+
+        is_default_repo_reg = self.path.resolve() == Path(DEFAULT_REGISTRY_PATH).resolve()
+        path_key = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:24]
+        lineage_id = "canonical_repo_registry" if is_default_repo_reg else path_key
+
+        matched_existing_lids: set[str] = set()
+        if is_default_repo_reg and "canonical_repo_registry" in lineages:
+            self._check_rows_against_anchor_entry(
+                rows,
+                lineages["canonical_repo_registry"],
+                context="save_lineage_check:canonical_repo_registry",
+            )
+            matched_existing_lids.add("canonical_repo_registry")
+        for r in rows:
+            rid = str(r.get("id", ""))
+            if rid in PINNED_LEGACY_GENESIS_ROWS and not is_default_repo_reg:
+                continue
+            eid = self._exp_identity_sha256(r)
+            existing_lid = exp_to_lineage.get(eid)
+            if existing_lid and existing_lid in lineages and existing_lid not in matched_existing_lids:
+                self._check_rows_against_anchor_entry(
+                    rows,
+                    lineages[existing_lid],
+                    context=f"save_lineage_remap_check:{existing_lid[:12]}",
+                )
+                matched_existing_lids.add(existing_lid)
+
         cur_per_row = dict(prev_per_row)
+        inherited_row_count = prev_row_count
+        inherited_total = prev_total
+        for lid in matched_existing_lids:
+            lin_ent = lineages[lid]
+            inherited_row_count = max(inherited_row_count, int(lin_ent.get("row_count", 0)))
+            inherited_total = max(inherited_total, int(lin_ent.get("total_trials", 0)))
+            for rid, cval in (lin_ent.get("per_row_min_trials") or {}).items():
+                cur_per_row[str(rid)] = max(cur_per_row.get(str(rid), 0), int(cval))
+
         for r in rows:
             rid = str(r.get("id", ""))
             contrib = self._row_trial_contribution(r)
             cur_per_row[rid] = max(cur_per_row.get(rid, 0), contrib)
         cur_total = sum(self._row_trial_contribution(r) for r in rows)
-        new_row_count = max(prev_row_count, len(rows))
-        new_total_trials = max(prev_total, cur_total)
-        path_key = hashlib.sha256(str(self.path.resolve()).encode("utf-8")).hexdigest()[:24]
+        new_row_count = max(inherited_row_count, len(rows))
+        new_total_trials = max(inherited_total, cur_total)
 
         payload: dict[str, Any] = {
             "registry_path": str(self.path.resolve()),
@@ -332,30 +390,27 @@ class Registry:
             mode=0o600,
         )
 
-        # #12(1): Update path-independent external lineage anchor so trimmed copies to new paths cannot reset trials!
-        lineage_path = self._lineage_anchor_path(hmac_key)
-        lineage_doc = self._read_lineage_anchor(hmac_key) or {"lineages": {}, "exp_to_lineage": {}}
-        lineages: dict[str, dict[str, Any]] = dict(lineage_doc.get("lineages") or {})
-        exp_to_lineage: dict[str, str] = dict(lineage_doc.get("exp_to_lineage") or {})
+        # Update own lineage AND monotonically advance every matched existing lineage (NEVER remap!)
+        for target_lid in (lineage_id, *sorted(matched_existing_lids)):
+            prev_lin = lineages.get(target_lid) or {"row_count": 0, "total_trials": 0, "per_row_min_trials": {}}
+            merged_lin_per_row = {str(k): int(v) for k, v in (prev_lin.get("per_row_min_trials") or {}).items()}
+            for rid, cval in cur_per_row.items():
+                merged_lin_per_row[rid] = max(merged_lin_per_row.get(rid, 0), int(cval))
+            lineages[target_lid] = {
+                "row_count": max(int(prev_lin.get("row_count", 0)), new_row_count),
+                "total_trials": max(int(prev_lin.get("total_trials", 0)), new_total_trials),
+                "per_row_min_trials": merged_lin_per_row,
+            }
 
-        is_default_repo_reg = self.path.resolve() == Path(DEFAULT_REGISTRY_PATH).resolve()
-        lineage_id = "canonical_repo_registry" if is_default_repo_reg else path_key
-        prev_lin = lineages.get(lineage_id) or {"row_count": 0, "total_trials": 0, "per_row_min_trials": {}}
-        merged_lin_per_row = {str(k): int(v) for k, v in (prev_lin.get("per_row_min_trials") or {}).items()}
-        for rid, cval in cur_per_row.items():
-            merged_lin_per_row[rid] = max(merged_lin_per_row.get(rid, 0), int(cval))
-        lineages[lineage_id] = {
-            "row_count": max(int(prev_lin.get("row_count", 0)), new_row_count),
-            "total_trials": max(int(prev_lin.get("total_trials", 0)), new_total_trials),
-            "per_row_min_trials": merged_lin_per_row,
-        }
         for r in rows:
             rid = str(r.get("id", ""))
             # Bind pinned legacy genesis ONLY when saving the canonical repo registry itself
             if rid in PINNED_LEGACY_GENESIS_ROWS and not is_default_repo_reg:
                 continue
             eid = self._exp_identity_sha256(r)
-            exp_to_lineage[eid] = lineage_id
+            # #12: Immutable lineage binding — NEVER remap an existing eid to a different lineage_id!
+            if eid not in exp_to_lineage:
+                exp_to_lineage[eid] = lineage_id
 
         lin_payload: dict[str, Any] = {
             "lineages": lineages,

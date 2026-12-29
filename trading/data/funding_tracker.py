@@ -254,6 +254,11 @@ def calculate_funding_cashflow_usdt(
                 "funding_rate=0.0 is forbidden without rate_source='binance_funding_rate_verified_zero' "
                 "or 'tracked_mark_price_ws' (fail-closed, #16a)"
             )
+        if not norm_rate_source:
+            raise ValueError(
+                "Explicit funding_rate (zero or non-zero) requires an allowlisted rate_source "
+                f"(allowed={sorted(allowed_direct_sources)}; fail-closed, #16a)"
+            )
 
     settlement_times = list_funding_timestamps_ms(entry_ts_ms, exit_ts_ms, interval_hours)
     events: list[dict[str, Any]] = []
@@ -676,6 +681,13 @@ class FundingTracker:
             provided allowlisted non-zero rate (`binance_funding_rate_verified_zero` required for 0.0).
           - High-funding-rate entry rejection filtering is intentionally NOT performed here (deferred to EXP-02).
         """
+        if isinstance(notional_usdt, bool) or not isinstance(notional_usdt, (int, float)) or not math.isfinite(float(notional_usdt)) or float(notional_usdt) < 0.0:
+            raise ValueError(f"notional_usdt must be finite and non-negative, got {notional_usdt!r} (#16a)")
+        if isinstance(expected_hold_minutes, bool) or not isinstance(expected_hold_minutes, (int, float)) or not math.isfinite(float(expected_hold_minutes)) or float(expected_hold_minutes) < 0.0:
+            raise ValueError(f"expected_hold_minutes must be finite and non-negative, got {expected_hold_minutes!r} (#16a)")
+        side_norm = str(side).upper().strip()
+        if side_norm not in ("BUY", "LONG", "SELL", "SHORT"):
+            raise ValueError(f"Unsupported side for estimate_expected_funding: {side!r} (#16a)")
         sym = symbol.upper().strip()
         sched = self.get_schedule(sym)
         interval_hours = sched.funding_interval_hours or DEFAULT_FUNDING_INTERVAL_HOURS
@@ -690,7 +702,12 @@ class FundingTracker:
         rate_source: str
         if explicit_rate is not None:
             rate, rate_source = validate_explicit_funding_rate(explicit_rate, explicit_rate_source)
-        elif sched.last_funding_rate is not None and math.isfinite(sched.last_funding_rate):
+        elif sched.last_funding_rate is not None:
+            if isinstance(sched.last_funding_rate, bool) or not math.isfinite(float(sched.last_funding_rate)) or abs(float(sched.last_funding_rate)) > HARD_MAX_FUNDING_RATE_ABS:
+                raise ValueError(
+                    f"Tracked funding rate ({sched.last_funding_rate!r}) for {sym} violates finite "
+                    f"|rate| <= {HARD_MAX_FUNDING_RATE_ABS} (fail-closed, #16a)"
+                )
             # #16a: Enforce non-NULL timestamp & freshness on tracked rate (no silent stale reuse)
             if sched.rate_event_ts_ms is None or sched.rate_event_ts_ms <= 0:
                 return ExpectedFundingEstimate(
@@ -726,7 +743,7 @@ class FundingTracker:
                 rate_source="missing",
             )
 
-        sign = 1.0 if side.upper().strip() in ("BUY", "LONG") else -1.0
+        sign = 1.0 if side_norm in ("BUY", "LONG") else -1.0
         # Signed cashflow convention matching calculate_funding_cashflow_usdt:
         # LONG pays positive funding rate -> negative cashflow (-notional * rate)
         settlement_cf = -sign * float(notional_usdt) * rate * float(len(settlements))
@@ -760,8 +777,9 @@ class FundingTracker:
         """
         Store validated `{SYMBOL: 'low'|'medium'|'high'}` ADL risk ratings with per-symbol timestamps.
         #17 Fail-Closed Guarantees:
-          - Malformed non-Mapping `ratings` immediately clears the entire ADL cache, bumps
-            `adl_snapshot_generation`, and raises ValueError (stale `'low'` NEVER survives!).
+          - Malformed non-Mapping `ratings`, blank symbol keys, or empty non-full `{}` updates
+            immediately clear the entire ADL cache, bump `adl_snapshot_generation`, and raise ValueError
+            (stale `'low'` NEVER survives!).
           - When `full_snapshot=True` (REST refresh), evicts absent symbols and clears the entire cache on
             empty response or invalid entry, bumping `adl_snapshot_generation`.
           - On a mixed non-full batch (`valid` + `invalid`), IMMEDIATELY applies ALL valid ratings (e.g.
@@ -790,6 +808,7 @@ class FundingTracker:
         for raw_sym, raw_rating in ratings.items():
             sym = str(raw_sym).upper().strip()
             if not sym:
+                invalid_syms.append(("<blank_symbol>", raw_rating))
                 continue
             rating = str(raw_rating).strip().lower()
             if rating not in ALLOWED_ADL_RISK_RATINGS:
@@ -798,7 +817,7 @@ class FundingTracker:
                 validated[sym] = rating
 
         if invalid_syms:
-            if full_snapshot:
+            if full_snapshot or any(bs == "<blank_symbol>" for bs, _ in invalid_syms):
                 self._adl_risk_cache.clear()
                 self._adl_risk_updated_by_symbol.clear()
                 self._adl_risk_updated_utc = None
@@ -834,7 +853,14 @@ class FundingTracker:
             return len(validated)
 
         if not validated:
-            return 0
+            # #17: Empty non-full update `{}` MUST clear stale cache & bump generation fail-closed!
+            self._adl_risk_cache.clear()
+            self._adl_risk_updated_by_symbol.clear()
+            self._adl_risk_updated_utc = None
+            self._adl_snapshot_generation += 1
+            raise ValueError(
+                "Empty non-full ADL ratings update is malformed (stale ADL cache cleared fail-closed, #17)"
+            )
         for sym, rating in validated.items():
             self._adl_risk_cache[sym] = rating
             self._adl_risk_updated_by_symbol[sym] = ts_now

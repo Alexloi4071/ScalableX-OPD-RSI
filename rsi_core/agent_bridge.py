@@ -1014,40 +1014,65 @@ def _snapshot_git_index(repo: Path) -> dict[str, tuple[str, str, str]]:
     return out
 
 
-def _snapshot_git_objects_inventory(objects_root_git_dir: Path) -> dict[str, tuple[int, int, int]]:
+def _snapshot_git_objects_inventory(
+    objects_root_git_dir: Path,
+) -> tuple[dict[str, tuple[int, str, int, int, int, int]], dict[str, int]]:
     """
-    Snapshot all existing `.git/objects` loose objects and packfiles (`rel -> (size, dev, ino)`)
-    so deleting or tampering existing Git objects is immediately detected (#28).
+    Snapshot ALL existing `.git/objects` loose objects and packfiles with full SHA-256 content hash
+    and lstat metadata (`rel -> (size, sha256, mode, dev, ino, nlink)`) PLUS subdirectory modes (#28(1)/(2)):
+      - Catches same-size in-place corruption of loose objects or packfiles.
+      - Tracks newly created objects & fanout directories so rollback purges staged/dangling secret blobs!
     """
     obj_dir = objects_root_git_dir / "objects"
-    inv: dict[str, tuple[int, int, int]] = {}
-    if not obj_dir.is_dir() or obj_dir.is_symlink():
-        return inv
+    inv: dict[str, tuple[int, str, int, int, int, int]] = {}
+    obj_dirs: dict[str, int] = {}
+    try:
+        st_obj = os.lstat(obj_dir)
+    except OSError:
+        return inv, obj_dirs
+    if not stat.S_ISDIR(st_obj.st_mode) or stat.S_ISLNK(st_obj.st_mode):
+        return inv, obj_dirs
+    obj_dirs["."] = stat.S_IMODE(st_obj.st_mode)
     for dirpath, dirnames, filenames in os.walk(str(obj_dir), topdown=True, followlinks=False):
         dp = Path(dirpath)
         rel_dp = "" if dp == obj_dir else _raw_rel_path(dp, obj_dir)
-        # `objects/info` is already monitored & backed up in full by _collect_monitored_git_entries
+        # `objects/info` is monitored & backed up in full by _collect_monitored_git_entries
         if rel_dp == "" and "info" in dirnames:
             dirnames.remove("info")
+        real_subdirs: list[str] = []
+        for dname in list(dirnames):
+            full_d = dp / dname
+            rel_d = dname if not rel_dp else f"{rel_dp}/{dname}"
+            try:
+                st_d = os.lstat(full_d)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
+                inv[rel_d] = _lstat_entry_meta(full_d).as_tuple()
+            else:
+                obj_dirs[rel_d] = stat.S_IMODE(st_d.st_mode)
+                real_subdirs.append(dname)
+        dirnames[:] = real_subdirs
         for fname in filenames:
             full_f = dp / fname
             rel_f = fname if not rel_dp else f"{rel_dp}/{fname}"
             try:
-                st = os.lstat(full_f)
-                inv[rel_f] = (int(st.st_size), int(st.st_dev), int(st.st_ino))
+                inv[rel_f] = _lstat_entry_meta(full_f).as_tuple()
             except OSError:
-                inv[rel_f] = (-1, 0, 0)
-    return inv
+                inv[rel_f] = (-2, "unreadable", 0, 0, 0, 0)
+    return inv, obj_dirs
 
 
 def _collect_monitored_git_entries(git_dir: Path) -> tuple[dict[str, _FsEntryMeta], dict[str, int]]:
     """
-    Collect lstat metadata for ALL security-critical `.git/` entries (#28):
+    Collect lstat metadata for ALL `.git/` entries (#28(3)):
       - Root dir mode (`"."`) + ALL direct root files/symlinks/specials EXCEPT volatile `index`
         (covers `config`, `HEAD`, `packed-refs`, `shallow`, `FETCH_HEAD`, `ORIG_HEAD`, `description`,
         `commondir`, `*.lock`, and any rogue dropped root file!)
-      - Recursive subtrees: `hooks/`, `info/` (exclude/attributes/grafts), `refs/`, `objects/info/`
-        (alternates/packs), `modules/`, `worktrees/` (including EVERY directory's permission mode!).
+      - EVERY subdirectory inside `git_dir` EXCEPT `objects` (which is content-hashed via
+        `_snapshot_git_objects_inventory`), PLUS `objects/info/**`!
+        Covers `hooks/`, `info/`, `refs/`, `logs/` (`logs/HEAD`, etc.), `modules/`, `worktrees/`,
+        `objects/info/`, AND ANY newly created rogue subdirectory (e.g. `.git/evil_dir`) + chmod modes!
     Pure Python os.walk/os.lstat — works even if `.git/config` is corrupted!
     """
     entries: dict[str, _FsEntryMeta] = {}
@@ -1060,7 +1085,8 @@ def _collect_monitored_git_entries(git_dir: Path) -> tuple[dict[str, _FsEntryMet
     except OSError:
         return entries, dirs
 
-    # Monitor ALL direct root files/symlinks/specials in git_dir (except `index`, audited via --stage)
+    # Discover ALL direct children of git_dir: root files/symlinks/specials AND ALL subdirs
+    subdirs_to_walk: list[str] = []
     try:
         for child in os.scandir(git_dir):
             name = child.name
@@ -1073,12 +1099,16 @@ def _collect_monitored_git_entries(git_dir: Path) -> tuple[dict[str, _FsEntryMet
                 entries[name] = _FsEntryMeta("special", -2, "unreadable", 0, 0, 0, 0)
                 continue
             if stat.S_ISDIR(st_c.st_mode) and not stat.S_ISLNK(st_c.st_mode):
-                continue
-            entries[name] = _lstat_entry_meta(p)
+                if name == "objects":
+                    subdirs_to_walk.append("objects/info")
+                else:
+                    subdirs_to_walk.append(name)
+            else:
+                entries[name] = _lstat_entry_meta(p)
     except OSError:
         pass
 
-    for sub in MONITORED_GIT_SUBDIRS:
+    for sub in sorted(set(subdirs_to_walk)):
         sub_path = _raw_join(git_dir, sub)
         try:
             st_sub = os.lstat(sub_path)
@@ -1124,9 +1154,9 @@ def _snapshot_git_internals(
     git_dir: Path | None = None,
 ) -> dict[str, tuple[int, str, int, int, int, int]]:
     """
-    Snapshot security-critical Git metadata (all direct root files except volatile `index`,
-    plus `hooks/**`, `info/**`, `refs/**`, `objects/info/**`, `modules/**`, `worktrees/**`)
-    including mode & hardlink nlink (#28).
+    Snapshot ALL security-critical Git metadata (all direct root files except volatile `index`,
+    plus EVERY subdirectory other than loose objects — including `hooks/**`, `info/**`, `refs/**`,
+    `logs/**`, `objects/info/**`, `modules/**`, `worktrees/**`, and any rogue subdir) (#28).
     """
     resolved_git_dir = git_dir if git_dir is not None else _locate_git_dir(repo)
     entries, _ = _collect_monitored_git_entries(resolved_git_dir)
@@ -1242,6 +1272,8 @@ class CodexBridgeConfig:
     usd_cost_mode: str = "unrecorded"
     max_daily_tokens: int = BudgetLedger.HARD_MAX_DAILY_TOKENS
     max_daily_calls: int = BudgetLedger.HARD_MAX_DAILY_CALLS
+    max_tokens_per_call: int = 60_000
+    max_output_tokens_per_call: int = 8_000
     max_schema_retries: int = 1
     min_actionable_confidence: float = MIN_ACTIONABLE_CONFIDENCE_FLOOR
     model: str | None = None
@@ -1283,6 +1315,25 @@ class CodexBridgeConfig:
                 f"max_daily_calls={self.max_daily_calls!r} must be in 1..{BudgetLedger.HARD_MAX_DAILY_CALLS} "
                 "(AGENTS.md §5 hard ceiling)"
             )
+        if (
+            isinstance(self.max_tokens_per_call, bool)
+            or not isinstance(self.max_tokens_per_call, int)
+            or self.max_tokens_per_call <= 0
+            or self.max_tokens_per_call > BudgetLedger.HARD_MAX_TOKENS_PER_CALL
+        ):
+            raise CodexBridgeError(
+                f"max_tokens_per_call={self.max_tokens_per_call!r} must be in 1..{BudgetLedger.HARD_MAX_TOKENS_PER_CALL} (#29)"
+            )
+        if (
+            isinstance(self.max_output_tokens_per_call, bool)
+            or not isinstance(self.max_output_tokens_per_call, int)
+            or self.max_output_tokens_per_call <= 0
+            or self.max_output_tokens_per_call >= self.max_tokens_per_call
+        ):
+            raise CodexBridgeError(
+                f"max_output_tokens_per_call={self.max_output_tokens_per_call!r} must be in "
+                f"1..{self.max_tokens_per_call - 1} (#29)"
+            )
         try:
             validate_min_actionable_confidence(self.min_actionable_confidence)
         except DiagnosisContractError as exc:
@@ -1307,6 +1358,8 @@ class CodexBridgeConfig:
             usd_cost_mode=str(cb.get("usd_cost_mode", "unrecorded")),
             max_daily_tokens=int(cb.get("max_daily_tokens", BudgetLedger.HARD_MAX_DAILY_TOKENS)),
             max_daily_calls=int(cb.get("max_daily_calls", BudgetLedger.HARD_MAX_DAILY_CALLS)),
+            max_tokens_per_call=int(cb.get("max_tokens_per_call", 60_000)),
+            max_output_tokens_per_call=int(cb.get("max_output_tokens_per_call", 8_000)),
             max_schema_retries=int(cb.get("max_schema_retries", 1)),
             min_actionable_confidence=cb.get("min_actionable_confidence", MIN_ACTIONABLE_CONFIDENCE_FLOOR),
             model=model_env,
@@ -1458,6 +1511,13 @@ class CodexAgentBridge:
             raise CodexBridgeError(f"config must be exact CodexBridgeConfig, got {type(config).__name__!r}")
         if type(budget) is not BudgetLedger:
             raise CodexBridgeError(f"budget must be exact BudgetLedger (subclasses forbidden), got {type(budget).__name__!r}")
+        # #29: Verify closure-sealed birth trust root & clock BEFORE pinning so pre-construction
+        # `object.__setattr__` mutation of caps/_init_caps/path/_init_path/_clock_fn/_hmac_key is blocked!
+        try:
+            budget._assert_runtime_ceilings()
+            budget._today_cst()
+        except Exception as exc:
+            raise CodexBridgeError(f"Injected BudgetLedger failed birth trust-root validation: {exc}") from None
         self.config = config
         self.budget = budget
         self._pinned_budget_path = Path(budget.path).resolve()
@@ -1472,13 +1532,15 @@ class CodexAgentBridge:
         self._validate_budget_policy()
 
     def _validate_budget_policy(self) -> None:
-        """Cross-check injected BudgetLedger against CodexBridgeConfig, pinned path/clock/caps, and hard ceilings (#29)."""
+        """Cross-check injected BudgetLedger against CodexBridgeConfig (daily + per-call caps), pinned state, and sealed trust root (#29)."""
         if type(self.budget) is not BudgetLedger:
             raise CodexBridgeError(
                 f"BudgetLedger subclass/replacement detected ({type(self.budget).__name__!r}; fail-closed)"
             )
         cur_dt = object.__getattribute__(self.budget, "max_daily_tokens")
         cur_dc = object.__getattribute__(self.budget, "max_daily_calls")
+        cur_tpc = object.__getattribute__(self.budget, "max_tokens_per_call")
+        cur_out = object.__getattribute__(self.budget, "max_output_tokens_per_call")
         if isinstance(cur_dt, int) and not isinstance(cur_dt, bool) and cur_dt > self.config.max_daily_tokens:
             raise CodexBridgeError(
                 f"Injected BudgetLedger.max_daily_tokens ({cur_dt}) "
@@ -1489,10 +1551,21 @@ class CodexAgentBridge:
                 f"Injected BudgetLedger.max_daily_calls ({cur_dc}) "
                 f"exceeds CodexBridgeConfig.max_daily_calls ({self.config.max_daily_calls})"
             )
+        if isinstance(cur_tpc, int) and not isinstance(cur_tpc, bool) and cur_tpc > self.config.max_tokens_per_call:
+            raise CodexBridgeError(
+                f"Injected BudgetLedger.max_tokens_per_call ({cur_tpc}) "
+                f"exceeds CodexBridgeConfig.max_tokens_per_call ({self.config.max_tokens_per_call}; #29)"
+            )
+        if isinstance(cur_out, int) and not isinstance(cur_out, bool) and cur_out > self.config.max_output_tokens_per_call:
+            raise CodexBridgeError(
+                f"Injected BudgetLedger.max_output_tokens_per_call ({cur_out}) "
+                f"exceeds CodexBridgeConfig.max_output_tokens_per_call ({self.config.max_output_tokens_per_call}; #29)"
+            )
         try:
             self.budget._assert_runtime_ceilings()
+            self.budget._today_cst()
         except Exception as exc:
-            raise CodexBridgeError(f"Injected BudgetLedger violates hard ceiling: {exc}") from None
+            raise CodexBridgeError(f"Injected BudgetLedger violates hard ceiling or clock policy: {exc}") from None
         if Path(self.budget.path).resolve() != self._pinned_budget_path:
             raise CodexBridgeError(
                 f"BudgetLedger.path mutated post-init ({self.budget.path} != {self._pinned_budget_path}; fail-closed)"
@@ -1524,6 +1597,8 @@ class CodexAgentBridge:
                 path=budget_path,
                 max_daily_tokens=cfg.max_daily_tokens,
                 max_daily_calls=cfg.max_daily_calls,
+                max_tokens_per_call=cfg.max_tokens_per_call,
+                max_output_tokens_per_call=cfg.max_output_tokens_per_call,
             )
             if budget_path is not None
             else BudgetLedger.from_settings(settings_path)
@@ -1851,8 +1926,8 @@ class CodexAgentBridge:
                 return ""
             return f" | UNRESTORED_FILES_REQUIRE_MANUAL_RECOVERY={unrestored}"
 
-        # #28(6): Refuse workspace-write BEFORE switching branches if pre-existing worktree contains
-        # hardlinks (nlink > 1) or symlinks resolving outside `repo` (in-place write-through is irreversible!).
+        # #28(4)/(6): Refuse workspace-write BEFORE switching branches if pre-existing worktree OR `.git`
+        # contains hardlinks (nlink > 1) or symlinks resolving outside `repo` / `git_dir` (external write-through!).
         pre_check_entries, _ = _snapshot_worktree_fs(repo)
         for pre_rel, pre_meta in pre_check_entries.items():
             if pre_meta.kind == "file" and pre_meta.nlink > 1:
@@ -1870,6 +1945,39 @@ class CodexAgentBridge:
                         f"Refusing workspace-write: pre-existing external symlink at {pre_rel!r} "
                         "could cause irreversible external write-through (#28)"
                     ) from None
+
+        git_dirs_to_preflight: list[tuple[str, Path]] = [(".git", pre_git_dir)]
+        if pre_common_git_dir is not None:
+            git_dirs_to_preflight.append((".git-common", pre_common_git_dir))
+        for gd_label, gd_path in git_dirs_to_preflight:
+            gd_resolved = gd_path.resolve()
+            gd_entries, _ = _collect_monitored_git_entries(gd_path)
+            for gd_rel, gd_meta in gd_entries.items():
+                if gd_meta.kind == "file" and gd_meta.nlink > 1:
+                    raise CodexBridgeError(
+                        f"Refusing workspace-write: pre-existing hardlinked file (nlink={gd_meta.nlink}) "
+                        f"at {gd_label}/{gd_rel} could cause irreversible external write-through (#28)"
+                    )
+                if gd_meta.kind == "symlink":
+                    raw_gsym = _raw_join(gd_path, gd_rel)
+                    try:
+                        resolved_gsym = raw_gsym.resolve()
+                        resolved_gsym.relative_to(gd_resolved)
+                    except (OSError, ValueError):
+                        raise CodexBridgeError(
+                            f"Refusing workspace-write: pre-existing external symlink at {gd_label}/{gd_rel} "
+                            "could cause irreversible external write-through (#28)"
+                        ) from None
+            gd_obj_inv, _ = _snapshot_git_objects_inventory(gd_path)
+            for obj_rel, obj_tuple in gd_obj_inv.items():
+                if int(obj_tuple[0]) == -1:  # symlink inside .git/objects
+                    raw_osym = _raw_join(gd_path / "objects", obj_rel)
+                    try:
+                        raw_osym.resolve().relative_to(gd_resolved)
+                    except (OSError, ValueError):
+                        raise CodexBridgeError(
+                            f"Refusing workspace-write: pre-existing external symlink at {gd_label}/objects/{obj_rel} (#28)"
+                        ) from None
 
         # 2. Switch/create isolated patch branch BEFORE snapshotting post-checkout .git refs & launching Codex
         if orig_branch != clean_branch:
@@ -1903,7 +2011,7 @@ class CodexAgentBridge:
             protected_git_inodes.add(pre_common_git_dir_ino)
 
         objects_root_git_dir = pre_common_git_dir if pre_common_git_dir is not None else pre_git_dir
-        pre_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+        pre_objects_inv, pre_objects_dirs = _snapshot_git_objects_inventory(objects_root_git_dir)
         pre_index = _snapshot_git_index(repo)
         _, pre_tracked_list, _ = _run_git_nul_paths(repo, "ls-files", "-z")
         pre_tracked = set(pre_tracked_list)
@@ -2179,11 +2287,46 @@ class CodexAgentBridge:
                     if final_dirs.get(d_rel) != pre_d_mode:
                         unrestored.append(d_rel)
 
-                # Verify .git/objects & pre_head commit & index integrity after rollback
-                final_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+                # Step D2 (#28(2)): Purge ANY newly created `.git/objects` loose objects / secret blobs
+                # & empty fanout subdirs created during the rejected run, and restore objects dir modes!
+                obj_root_dir = objects_root_git_dir / "objects"
+                if obj_root_dir.is_dir() and not obj_root_dir.is_symlink():
+                    cur_obj_inv, cur_obj_dirs = _snapshot_git_objects_inventory(objects_root_git_dir)
+                    for new_obj_rel in sorted(set(cur_obj_inv) - set(pre_objects_inv), reverse=True):
+                        if not _safe_unlink_entry(obj_root_dir, new_obj_rel):
+                            unrestored.append(f".git/objects/{new_obj_rel}")
+                    _, cur_obj_dirs_post = _snapshot_git_objects_inventory(objects_root_git_dir)
+                    for new_od in sorted(
+                        set(cur_obj_dirs_post) - set(pre_objects_dirs),
+                        key=lambda x: x.count("/"),
+                        reverse=True,
+                    ):
+                        if new_od == ".":
+                            continue
+                        try:
+                            _raw_join(obj_root_dir, new_od).rmdir()
+                        except OSError:
+                            unrestored.append(f".git/objects/{new_od}")
+                    for od_rel, pre_od_mode in sorted(pre_objects_dirs.items(), key=lambda kv: kv[0].count("/")):
+                        od_p = obj_root_dir if od_rel == "." else _raw_join(obj_root_dir, od_rel)
+                        try:
+                            if stat.S_IMODE(os.lstat(od_p).st_mode) != pre_od_mode:
+                                os.chmod(od_p, pre_od_mode)
+                        except OSError:
+                            unrestored.append(f".git/objects/{od_rel}")
+
+                # Verify .git/objects & pre_head commit & index integrity after rollback (#28(1)/(2))
+                final_objects_inv, final_objects_dirs = _snapshot_git_objects_inventory(objects_root_git_dir)
                 for obj_rel, obj_meta in pre_objects_inv.items():
                     if final_objects_inv.get(obj_rel) != obj_meta:
                         unrestored.append(f".git/objects/{obj_rel}")
+                for leftover_obj in sorted(set(final_objects_inv) - set(pre_objects_inv)):
+                    unrestored.append(f".git/objects/{leftover_obj}")
+                for od_rel, pre_od_mode in pre_objects_dirs.items():
+                    if final_objects_dirs.get(od_rel) != pre_od_mode:
+                        unrestored.append(f".git/objects/{od_rel}")
+                for extra_od in sorted(set(final_objects_dirs) - set(pre_objects_dirs)):
+                    unrestored.append(f".git/objects/{extra_od}")
                 head_chk = _run_git(repo, "cat-file", "-e", f"{pre_head}^{{commit}}", check=False)
                 if head_chk.returncode != 0:
                     unrestored.append("__git_pre_head_object_missing__")
@@ -2314,19 +2457,27 @@ class CodexAgentBridge:
                     if pre_common_dirs.get(d_rel) != post_common_dirs.get(d_rel):
                         violations.append(f"git_common_dir_mode_or_structure_modified:{d_rel}")
 
-            # 4c. Check existing `.git/objects` inventory (#28(5))
+            # 4c. Check `.git/objects` content hash (same-size in-place tamper!), created blobs, & dir modes (#28(1)/(2))
             if git_dir_intact and common_git_dir_intact:
-                post_objects_inv = _snapshot_git_objects_inventory(objects_root_git_dir)
+                post_objects_inv, post_objects_dirs = _snapshot_git_objects_inventory(objects_root_git_dir)
                 for obj_rel, obj_meta in pre_objects_inv.items():
                     if post_objects_inv.get(obj_rel) != obj_meta:
                         violations.append(f"git_objects_tampered:{obj_rel}")
+                for new_obj_rel in sorted(set(post_objects_inv) - set(pre_objects_inv)):
+                    violations.append(f"git_objects_created:{new_obj_rel}")
+                for od_rel in sorted(set(pre_objects_dirs) | set(post_objects_dirs)):
+                    if pre_objects_dirs.get(od_rel) != post_objects_dirs.get(od_rel):
+                        violations.append(f"git_objects_dir_modified:{od_rel}")
 
             git_metadata_corrupt = (
                 not git_dir_intact
                 or not common_git_dir_intact
                 or bool(git_internals_changed)
                 or bool(common_internals_changed)
-                or any(v.startswith(("git_objects_tampered:", "git_pointer_file_")) for v in violations)
+                or any(
+                    v.startswith(("git_objects_tampered:", "git_pointer_file_"))
+                    for v in violations
+                )
             )
 
             post_fs_entries, post_fs_dirs = _snapshot_worktree_fs(repo)

@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence, get_args
@@ -321,18 +322,65 @@ _SENSITIVE_ENV_VARS = (
     "AWS_SECRET_ACCESS_KEY",
 )
 
-# S2-5 + Batch 2b/2c (#31): Common secret format patterns (default-on, independent of os.environ).
+# S2-5 + Batch 2b/2c/2d (#31): Common secret format patterns (default-on, independent of os.environ).
 # Returns category names ONLY — never returns or logs matched secret substrings.
-_SECRET_KEY_STEM = (
-    r"(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"
-    r"signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|"
-    r"private[_-]?key|password|passwd|passphrase|credential|secret|token)"
-    r"(?:[_-]?(?:v?\d+))?(?![A-Za-z0-9_])"
+_SECRET_KEY_ASSIGNMENT_RE = re.compile(
+    r"""(?i)(?:^|[^A-Za-z0-9_])(?P<key>[A-Za-z0-9_-]*"""
+    r"""(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"""
+    r"""signing[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|bot[_-]?token|"""
+    r"""private[_-]?key|password|passwd|passphrase|credential|secret|token)"""
+    r"""s?(?:[_-]?[A-Za-z0-9]+){0,4})["']?\s*(?P<op>:=|=>|[:=])\s*"""
 )
-_HEX_KEY_STEM = (
-    r"(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"
-    r"signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)"
-    r"(?:[_-]?(?:v?\d+))?(?![A-Za-z0-9_])"
+_HEX_KEY_CORE_RE = re.compile(
+    r"""(?i)(?:api[_-]?key|api[_-]?secret|secret[_-]?key|client[_-]?secret|hmac[_-]?secret|"""
+    r"""signing[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|secret|token)"""
+)
+# Final suffix words that denote non-secret metadata/counters (never real secret values)
+_NON_SECRET_KEY_FINAL_WORDS = frozenset(
+    {
+        "count",
+        "counts",
+        "limit",
+        "limits",
+        "budget",
+        "penalty",
+        "usage",
+        "scanner",
+        "pattern",
+        "patterns",
+        "category",
+        "categories",
+        "retries",
+        "retry",
+        "length",
+        "len",
+        "size",
+        "schema",
+        "regex",
+        "prompt",
+        "prompts",
+        "error",
+        "errors",
+        "reason",
+        "reasons",
+        "status",
+    }
+)
+_NON_SECRET_EXACT_KEYS = frozenset(
+    {
+        "total_tokens",
+        "reserved_tokens",
+        "est_input_tokens",
+        "actual_tokens",
+        "input_tokens",
+        "output_tokens",
+        "max_daily_tokens",
+        "max_tokens_per_call",
+        "max_output_tokens_per_call",
+        "max_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+    }
 )
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("anthropic_api_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
@@ -344,31 +392,6 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private_key_block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}")),
-    (
-        "credential_assignment",
-        re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*"""
-            + _SECRET_KEY_STEM
-            + r"""["']?\s*[:=]\s*(?:"""
-            + r'''"""(?P<tdqval>(?:(?!"{3})[\s\S]){12,1024})"""|'''
-            + r"""'''(?P<tsqval>(?:(?!'{3})[\s\S]){12,1024})'''|"""
-            + r'''"(?P<dqval>[^"]{12,1024})"|'''
-            + r"""'(?P<sqval>[^']{12,1024})'|"""
-            + r"""\(\s*["']?(?P<pval>[^\s"'()\r\n]{12,})["']?\s*\)|"""
-            + r"""\[\s*["']?(?P<bval>[^\s"'\[\]\r\n]{12,})["']?\s*\]|"""
-            + r"""\{\s*["']?(?P<cval>[^\s"'{}\r\n]{12,})["']?\s*\}|"""
-            + r"""(?P<uval>[^\s"'(){}\[\]\r\n]{12,})"""
-            + r""")"""
-        ),
-    ),
-    (
-        "hex_secret_assignment",
-        re.compile(
-            r"""(?i)(?:^|[^A-Za-z0-9_])[A-Za-z0-9_]*"""
-            + _HEX_KEY_STEM
-            + r"""["']?\s*[:=]\s*["'(\[\{]?\s*(?P<hval>[0-9a-fA-F]{32,})\s*["')\]\}]?"""
-        ),
-    ),
 )
 
 _HIGH_ENTROPY_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9_./:-])[A-Za-z0-9+/=_-]{36,}(?![A-Za-z0-9_./:-])")
@@ -400,6 +423,154 @@ _SAFE_ASSIGNMENT_PLACEHOLDERS = frozenset(
 )
 
 
+def _is_non_secret_metric_key(key: str) -> bool:
+    norm = key.strip().lower().replace("-", "_")
+    if norm in _NON_SECRET_EXACT_KEYS:
+        return True
+    parts = [p for p in norm.split("_") if p]
+    if len(parts) >= 2 and parts[-1] in _NON_SECRET_KEY_FINAL_WORDS:
+        return True
+    return False
+
+
+def _read_quoted_literal(text: str, pos: int) -> tuple[str | None, int]:
+    """Read a single/double/triple quoted string of UNBOUNDED length starting at `pos` (#31(3))."""
+    n = len(text)
+    if pos >= n or text[pos] not in ("'", '"'):
+        return None, pos
+    q = text[pos]
+    if text[pos : pos + 3] == q * 3:
+        end = text.find(q * 3, pos + 3)
+        if end < 0:
+            return text[pos + 3 :], n
+        return text[pos + 3 : end], end + 3
+    i = pos + 1
+    out: list[str] = []
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == q:
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    return None, pos
+
+
+def _extract_rhs_candidate_values(text: str, pos: int) -> list[str]:
+    """
+    Linear-time RHS value extractor supporting (#31):
+      - Unbounded single/double/triple quoted literals (`"..."`, `'...'`, `\"\"\"...\"\"\"`, `'''...'''`)
+      - Arbitrarily nested parens/lists/dicts (`(("..."))`, `["a", "secret..."]`, `{"k": "secret..."}`)
+      - Unquoted tokens including internal parens/semicolons/commas (`abc(def)ghijklm`, `foo;bar,baz`)
+    """
+    n = len(text)
+    if pos >= n:
+        return []
+    ch = text[pos]
+    if ch in ("'", '"'):
+        val, _ = _read_quoted_literal(text, pos)
+        return [val] if val is not None else []
+
+    if ch in ("(", "[", "{"):
+        close_map = {"(": ")", "[": "]", "{": "}"}
+        stack: list[str] = [close_map[ch]]
+        i = pos + 1
+        vals: list[str] = []
+        tok_buf: list[str] = []
+
+        def _flush_tok() -> None:
+            if tok_buf:
+                tok = "".join(tok_buf).strip().rstrip(",;")
+                if tok:
+                    vals.append(tok)
+                tok_buf.clear()
+
+        while i < n and stack:
+            c = text[i]
+            if c in ("'", '"'):
+                _flush_tok()
+                lit, next_i = _read_quoted_literal(text, i)
+                if lit is not None:
+                    # In dict `{k: v}`, skip short dict keys followed by `:` while keeping values
+                    j = next_i
+                    while j < n and text[j] in " \t":
+                        j += 1
+                    is_dict_key = stack[-1] == "}" and j < n and text[j] == ":"
+                    if not is_dict_key:
+                        vals.append(lit)
+                    i = next_i
+                    continue
+            if c in close_map:
+                _flush_tok()
+                stack.append(close_map[c])
+                i += 1
+                continue
+            if c == stack[-1]:
+                _flush_tok()
+                stack.pop()
+                i += 1
+                continue
+            if c in (",", ";", " ", "\t", "\r", "\n"):
+                _flush_tok()
+                i += 1
+                continue
+            if c == ":" and stack[-1] == "}":
+                # Dict key separator: discard unquoted key token
+                tok_buf.clear()
+                i += 1
+                continue
+            tok_buf.append(c)
+            i += 1
+        _flush_tok()
+        return vals
+
+    # Unquoted RHS: read until whitespace/newline (preserving mid-value parens like `abc(def)ghijklm`!)
+    end = pos
+    while end < n and text[end] not in " \t\r\n":
+        end += 1
+    raw = text[pos:end].strip().rstrip(",;")
+    # Strip balanced outer wrappers if an unquoted token ended up wrapped cleanly
+    if raw:
+        return [raw]
+    return []
+
+
+def _scan_key_value_secret_assignments(text: str) -> list[str]:
+    """Scan all secret/token/password key assignments across `=`, `:`, `:=`, `=>` (#31)."""
+    hits: list[str] = []
+    has_cred = False
+    has_hex = False
+    for m in _SECRET_KEY_ASSIGNMENT_RE.finditer(text):
+        key = m.group("key")
+        if _is_non_secret_metric_key(key):
+            continue
+        vals = _extract_rhs_candidate_values(text, m.end())
+        if not vals:
+            continue
+        is_hex_key = bool(_HEX_KEY_CORE_RE.search(key))
+        for raw_v in vals:
+            cleaned = raw_v.strip().strip("\"'").rstrip(",;")
+            if not cleaned:
+                continue
+            low = cleaned.lower()
+            if low in _SAFE_ASSIGNMENT_PLACEHOLDERS:
+                continue
+            if len(cleaned) >= 12:
+                has_cred = True
+            if is_hex_key and len(cleaned) >= 32 and _PURE_HEX_RE.match(cleaned):
+                has_hex = True
+        if has_cred and has_hex:
+            break
+    if has_cred:
+        hits.append("credential_assignment")
+    if has_hex:
+        hits.append("hex_secret_assignment")
+    return hits
+
+
 def _shannon_entropy(token: str) -> float:
     if not token:
         return 0.0
@@ -416,40 +587,21 @@ def scan_secret_patterns(
     allow_governed_json_hashes: bool = False,
 ) -> list[str]:
     """
-    Scan text for common secret formats, generic secret/token/mysecret/secret2 assignments
-    (including multiline quoted, bracketed ()/[]/{}, internal `;`/`,`, special-character & low-entropy
-    values), bare >=48-char hex secrets (unbounded length), and high-entropy credentials.
+    Scan text for common secret formats, generic secret/token/secrets/tokens/secret2_backup assignments
+    (across `=`, `:`, `:=`, `=>`, unbounded-length quoted strings, nested parens `((...))`, lists,
+    dicts, mid-value parens, internal `;`/`,`, special-character & low-entropy values), bare >=48-char
+    hex secrets (unbounded length), and high-entropy credentials.
     Defaults to `allow_governed_json_hashes=False` (ZERO label exemptions on prompt/reply/payload/patch
     paths; governed JSON hash exemption is strictly explicit opt-in only, #31).
-    Iterates ALL matches via `finditer()` so an earlier safe placeholder can NEVER mask a real
-    secret later in the same text.
+    Iterates ALL matches so an earlier safe placeholder can NEVER mask a real secret later in the text.
     Returns ONLY pattern category names (NEVER returns the matched secret text).
     """
     categories: list[str] = []
     for name, pattern in _SECRET_PATTERNS:
-        for m in pattern.finditer(text):
-            if name == "credential_assignment":
-                raw_val = ""
-                is_unquoted = False
-                for gname in ("tdqval", "tsqval", "dqval", "sqval", "pval", "bval", "cval", "uval"):
-                    gv = m.group(gname)
-                    if gv is not None:
-                        raw_val = gv
-                        is_unquoted = gname == "uval"
-                        break
-                cleaned_val = raw_val.strip().strip("\"'")
-                if is_unquoted:
-                    cleaned_val = cleaned_val.rstrip(",;")
-                    if len(cleaned_val) < 12:
-                        continue
-                if cleaned_val.lower() in _SAFE_ASSIGNMENT_PLACEHOLDERS:
-                    continue
-            elif name == "hex_secret_assignment":
-                cleaned_val = (m.group("hval") or "").strip().lower()
-                if cleaned_val in _SAFE_ASSIGNMENT_PLACEHOLDERS:
-                    continue
+        if pattern.search(text):
             categories.append(name)
-            break
+
+    categories.extend(_scan_key_value_secret_assignments(text))
 
     for match in _BINANCE_API_CREDENTIAL_RE.finditer(text):
         tok = match.group(0)
@@ -742,6 +894,78 @@ _HARD_MAX_DAILY_CALLS: int = 10
 _HARD_MAX_TOKENS_PER_CALL: int = 300_000
 
 
+def _hmac_key_fingerprint(hmac_key: bytes | str | None) -> str | None:
+    if hmac_key is None:
+        return None
+    raw = hmac_key if isinstance(hmac_key, bytes) else str(hmac_key).encode("utf-8")
+    return hashlib.sha256(b"budget_hmac_fp|" + raw).hexdigest()
+
+
+def _make_ledger_seal_store() -> tuple[
+    Callable[[Any, dict[str, Any]], None],
+    Callable[[Any], dict[str, Any] | None],
+    Callable[[Any, str], None],
+]:
+    """
+    Closure-private trust root for BudgetLedger birth state (#29):
+    Lives strictly outside `BudgetLedger.__dict__` so simultaneous `object.__setattr__`
+    mutation of `(caps, _init_caps)`, `(path, _init_path)`, `(_clock_fn, _init_clock_fn)`,
+    or `_hmac_key` (before OR after `CodexAgentBridge` construction) is deterministically caught!
+    """
+    store: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
+    guard = threading.Lock()
+
+    def _register(inst: Any, record: dict[str, Any]) -> None:
+        with guard:
+            if inst in store:
+                raise BudgetExceededError("BudgetLedger birth seal already registered (re-init blocked, #29)")
+            store[inst] = dict(record)
+
+    def _get(inst: Any) -> dict[str, Any] | None:
+        with guard:
+            rec = store.get(inst)
+            return dict(rec) if rec is not None else None
+
+    def _advance_last_date(inst: Any, day_iso: str) -> None:
+        with guard:
+            rec = store.get(inst)
+            if rec is not None:
+                prev = str(rec.get("last_seen_date", ""))
+                if not prev or day_iso > prev:
+                    rec["last_seen_date"] = day_iso
+
+    return _register, _get, _advance_last_date
+
+
+_REGISTER_LEDGER_SEAL, _GET_LEDGER_SEAL, _ADVANCE_LEDGER_LAST_DATE = _make_ledger_seal_store()
+
+
+def _validate_cst_date_iso(raw_date: Any, *, context: str = "clock_fn") -> str:
+    if not isinstance(raw_date, str) or len(raw_date.strip()) != 10:
+        raise BudgetExceededError(
+            f"BudgetLedger {context} returned invalid date {raw_date!r} (expected YYYY-MM-DD; fail-closed, #29)"
+        )
+    s = raw_date.strip()
+    try:
+        parsed = dt.date.fromisoformat(s)
+    except ValueError:
+        raise BudgetExceededError(
+            f"BudgetLedger {context} returned unparseable date {raw_date!r} (fail-closed, #29)"
+        ) from None
+    # Block far-future date spoofing (e.g. "2099-01-01" to mint fresh daily buckets)
+    real_today = dt.datetime.now(CST).date()
+    if parsed > real_today + dt.timedelta(days=1):
+        raise BudgetExceededError(
+            f"BudgetLedger {context} date {s!r} exceeds real CST clock {real_today.isoformat()!r} + 1d "
+            "(future date-bucket spoofing blocked, fail-closed, #29)"
+        )
+    return parsed.isoformat()
+
+
+def _default_cst_clock() -> str:
+    return dt.datetime.now(CST).date().isoformat()
+
+
 def _atomic_write_json_file(target: Path, payload: Mapping[str, Any]) -> None:
     """Atomically persist JSON using O_EXCL unique temp file + fsync + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -777,19 +1001,21 @@ class BudgetLedger:
     """
     Cross-restart persistent daily Codex budget hard breaker backed by storage/budget_summary.json.
 
-    R5 + S2-4 + Batch 2b/2c (#29) Unbypassable Hardening:
+    R5 + S2-4 + Batch 2b/2c/2d (#29) Unbypassable Hardening:
       - FINAL & IMMUTABLE: `__init_subclass__` forbids subclassing, and `__setattr__`/`__delattr__`
-        forbid post-init mutation of caps, `path`, `_clock_fn`, or `HARD_MAX_*` shadowing.
+        forbid post-init mutation of caps, `path`, `_clock_fn`, `_hmac_key`, or `HARD_MAX_*` shadowing.
+      - CLOSURE-SEALED BIRTH TRUST ROOT: Immutable `(init_path, init_caps, init_clock_fn, init_hmac_key_fp,
+        birth_date_iso, birth_mono_sec)` is stored in a closure-private `WeakKeyDictionary` strictly
+        outside `self.__dict__`. Simultaneously mutating `(caps, _init_caps)` or `(path, _init_path)`
+        via `object.__setattr__` (even BEFORE constructing `CodexAgentBridge`) fails closed!
+      - Anti-spoofing `clock_fn`: rejects non-ISO dates, far-future dates (`> real CST + 1d`), backwards
+        date jumps, dates predating latest anchored day, and fast-forward date spinning.
       - Module-level hardcoded ceilings (`_HARD_MAX_DAILY_TOKENS=300_000`, `_HARD_MAX_DAILY_CALLS=10`,
         `_HARD_MAX_TOKENS_PER_CALL=300_000`) enforced in `__init__`, `from_settings`, AND every
-        runtime entrypoint (`_assert_runtime_ceilings()` also checks per-call caps, path, and clock).
+        runtime entrypoint.
       - External-keyed HMAC-SHA256 monotonic anchor stored STRICTLY OUTSIDE the repository workspace
-        (`default_registry_anchors_dir()`) PLUS keyed companion `.anchor` file:
-          * Blocks cross-process deletion of BOTH `budget_summary.json` and `.anchor` in `storage/`.
-          * Anchors BOTH monotonic `(total_calls, total_tokens)` AND the EXACT active `reservations`
-            map (`res_id -> calls, tokens, est_input_tokens`), blocking in-place clearing or shrinking
-            of `reservations`!
-      - Authoritative CST date comes from system clock (`clock_fn`), NEVER spoofable by caller `date_cst`.
+        (`default_registry_anchors_dir()`) PLUS keyed companion `.anchor` file anchoring BOTH monotonic
+        `(total_calls, total_tokens)` AND exact active `reservations`.
       - `total_usd` is ALWAYS `"unrecorded"`.
     """
 
@@ -847,32 +1073,47 @@ class BudgetLedger:
             or float(max_settlement_multiplier) < 1.0
         ):
             raise ValueError(f"max_settlement_multiplier must be finite and >= 1.0, got {max_settlement_multiplier!r}")
+        if clock_fn is not None and not callable(clock_fn):
+            raise ValueError("clock_fn must be callable when provided")
         resolved_path = Path(path)
-        resolved_clock: Callable[[], str] = clock_fn or (lambda: dt.datetime.now(CST).date().isoformat())
+        resolved_clock: Callable[[], str] = clock_fn if clock_fn is not None else _default_cst_clock
+        birth_date_iso = _validate_cst_date_iso(resolved_clock(), context="init_clock_fn")
+        init_caps = (
+            int(max_daily_tokens),
+            int(max_daily_calls),
+            int(max_tokens_per_call),
+            int(max_output_tokens_per_call),
+            max(1, int(failed_call_token_penalty)),
+            float(max_settlement_multiplier),
+        )
+        init_path = resolved_path.resolve()
         object.__setattr__(self, "path", resolved_path)
-        object.__setattr__(self, "_init_path", resolved_path.resolve())
+        object.__setattr__(self, "_init_path", init_path)
         object.__setattr__(self, "max_daily_tokens", int(max_daily_tokens))
         object.__setattr__(self, "max_daily_calls", int(max_daily_calls))
         object.__setattr__(self, "max_tokens_per_call", int(max_tokens_per_call))
         object.__setattr__(self, "max_output_tokens_per_call", int(max_output_tokens_per_call))
         object.__setattr__(self, "failed_call_token_penalty", max(1, int(failed_call_token_penalty)))
         object.__setattr__(self, "max_settlement_multiplier", float(max_settlement_multiplier))
-        object.__setattr__(
-            self,
-            "_init_caps",
-            (
-                int(max_daily_tokens),
-                int(max_daily_calls),
-                int(max_tokens_per_call),
-                int(max_output_tokens_per_call),
-                max(1, int(failed_call_token_penalty)),
-                float(max_settlement_multiplier),
-            ),
-        )
+        object.__setattr__(self, "_init_caps", init_caps)
         object.__setattr__(self, "_clock_fn", resolved_clock)
         object.__setattr__(self, "_init_clock_fn", resolved_clock)
         object.__setattr__(self, "_hmac_key", hmac_key)
         object.__setattr__(self, "_frozen", True)
+        # Register immutable birth state in closure-sealed store OUTSIDE self.__dict__ (#29)
+        _REGISTER_LEDGER_SEAL(
+            self,
+            {
+                "init_path": init_path,
+                "init_caps": init_caps,
+                "init_clock_fn": resolved_clock,
+                "init_hmac_key_fp": _hmac_key_fingerprint(hmac_key),
+                "is_default_clock": clock_fn is None,
+                "birth_date": birth_date_iso,
+                "last_seen_date": birth_date_iso,
+                "birth_mono_sec": time.monotonic(),
+            },
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"BudgetLedger is immutable; cannot mutate attribute {name!r} (#29)")
@@ -882,21 +1123,36 @@ class BudgetLedger:
 
     @property
     def _anchor_path(self) -> Path:
-        return self.path.with_name(f".{self.path.name}.anchor")
+        seal = _GET_LEDGER_SEAL(self)
+        base_path = seal["init_path"] if seal is not None else self.path.resolve()
+        return base_path.with_name(f".{base_path.name}.anchor")
 
     @property
     def _external_anchor_path(self) -> Path:
         from rsi_core.judge import default_registry_anchors_dir
 
-        path_key = hashlib.sha256(str(self._init_path).encode("utf-8")).hexdigest()[:24]
+        seal = _GET_LEDGER_SEAL(self)
+        base_path = seal["init_path"] if seal is not None else self._init_path
+        path_key = hashlib.sha256(str(base_path).encode("utf-8")).hexdigest()[:24]
         return default_registry_anchors_dir() / f"budget_anchor_{path_key}.json"
 
     def _assert_runtime_ceilings(self) -> None:
         """
         Fail-closed defense against `object.__setattr__` mutation of daily caps, per-call caps,
-        HARD_MAX_* shadowing, path swap, or clock swap (#29).
+        HARD_MAX_* shadowing, path swap, clock swap, `_hmac_key` swap, or simultaneous `_init_*`
+        co-mutation — ALWAYS verifies against closure-sealed birth trust root outside `__dict__` (#29).
         """
-        # Always compare against module-level constants (ignores any instance-shadowed HARD_MAX_*)
+        seal = _GET_LEDGER_SEAL(self)
+        if seal is None:
+            raise BudgetExceededError(
+                "BudgetLedger missing closure-sealed birth trust root (forged instance blocked, fail-closed, #29)"
+            )
+        sealed_caps = seal["init_caps"]
+        sealed_path = seal["init_path"]
+        sealed_clock = seal["init_clock_fn"]
+        sealed_hmac_fp = seal["init_hmac_key_fp"]
+
+        # Always compare against module-level constants AND closure-sealed birth state
         max_dt = object.__getattribute__(self, "max_daily_tokens")
         max_dc = object.__getattribute__(self, "max_daily_calls")
         max_tpc = object.__getattribute__(self, "max_tokens_per_call")
@@ -908,6 +1164,7 @@ class BudgetLedger:
         init_path = object.__getattribute__(self, "_init_path")
         cur_clock = object.__getattribute__(self, "_clock_fn")
         init_clock = object.__getattribute__(self, "_init_clock_fn")
+        cur_hmac_key = object.__getattribute__(self, "_hmac_key")
 
         if isinstance(max_dt, bool) or not isinstance(max_dt, int) or max_dt <= 0 or max_dt > _HARD_MAX_DAILY_TOKENS:
             raise BudgetExceededError(
@@ -941,16 +1198,24 @@ class BudgetLedger:
             raise BudgetExceededError(
                 f"BudgetLedger.max_settlement_multiplier={max_mult!r} must be finite >= 1.0 (fail-closed)"
             )
-        if (max_dt, max_dc, max_tpc, max_out, fail_pen, float(max_mult)) != init_caps:
+        cur_caps = (max_dt, max_dc, max_tpc, max_out, fail_pen, float(max_mult))
+        if cur_caps != sealed_caps or init_caps != sealed_caps:
             raise BudgetExceededError(
-                "BudgetLedger caps mutated post-init (fail-closed, #29)"
+                "BudgetLedger caps or _init_caps mutated post-init against sealed birth root (fail-closed, #29)"
             )
-        if not isinstance(cur_path, Path) or cur_path.resolve() != init_path:
+        if not isinstance(cur_path, Path) or cur_path.resolve() != sealed_path or init_path != sealed_path:
             raise BudgetExceededError(
-                f"BudgetLedger.path mutated post-init ({cur_path!r} != {init_path!r}; fail-closed)"
+                f"BudgetLedger.path or _init_path mutated post-init against sealed birth root "
+                f"({cur_path!r} != {sealed_path!r}; fail-closed, #29)"
             )
-        if cur_clock is not init_clock:
-            raise BudgetExceededError("BudgetLedger._clock_fn mutated post-init (fail-closed)")
+        if cur_clock is not sealed_clock or init_clock is not sealed_clock:
+            raise BudgetExceededError(
+                "BudgetLedger._clock_fn or _init_clock_fn mutated post-init against sealed birth root (fail-closed, #29)"
+            )
+        if _hmac_key_fingerprint(cur_hmac_key) != sealed_hmac_fp:
+            raise BudgetExceededError(
+                "BudgetLedger._hmac_key mutated post-init against sealed birth root (fail-closed, #29)"
+            )
 
     @classmethod
     def from_settings(cls, settings_path: Path | str = "config/settings.yaml") -> "BudgetLedger":
@@ -977,8 +1242,31 @@ class BudgetLedger:
         )
 
     def _today_cst(self, _ignored_caller_date_cst: str | None = None) -> str:
-        """Authoritative CST date from system clock (ignores caller override to prevent date-spoofing reset)."""
-        return self._clock_fn()
+        """
+        Authoritative CST date from sealed `clock_fn` (ignores caller override to prevent date-spoofing reset).
+        Validates ISO date, blocks far-future dates (`> real CST + 1d`), blocks backwards clock jumps,
+        and blocks fast-forwarding multiple days faster than real wall-clock time (#29).
+        """
+        self._assert_runtime_ceilings()
+        seal = _GET_LEDGER_SEAL(self)
+        assert seal is not None
+        day_iso = _validate_cst_date_iso(self._clock_fn(), context="clock_fn")
+        cur_date = dt.date.fromisoformat(day_iso)
+        birth_date = dt.date.fromisoformat(str(seal["birth_date"]))
+        last_seen = dt.date.fromisoformat(str(seal["last_seen_date"]))
+        if cur_date < last_seen:
+            raise BudgetExceededError(
+                f"BudgetLedger clock moved backwards ({day_iso!r} < {last_seen.isoformat()!r}; fail-closed, #29)"
+            )
+        elapsed_sec = max(0.0, time.monotonic() - float(seal["birth_mono_sec"]))
+        max_allowed_advance_days = int(elapsed_sec // 86400.0) + 1
+        if (cur_date - birth_date).days > max_allowed_advance_days:
+            raise BudgetExceededError(
+                f"BudgetLedger clock fast-forwarded ({day_iso!r} vs birth {birth_date.isoformat()!r} "
+                f"in {elapsed_sec:.1f}s; date-bucket spinning blocked, fail-closed, #29)"
+            )
+        _ADVANCE_LEDGER_LAST_DATE(self, day_iso)
+        return day_iso
 
     @staticmethod
     def _compute_anchor_hmac(
@@ -1146,6 +1434,14 @@ class BudgetLedger:
         auth_anchor = ext_anchor if ext_anchor is not None else (comp_anchor or {})
         mem_hw = _get_high_water(self.path)
         all_anchored_days = set(auth_anchor) | set(mem_hw)
+        if all_anchored_days:
+            cur_today = self._today_cst()
+            latest_anchored = max(all_anchored_days)
+            if cur_today < latest_anchored:
+                raise BudgetExceededError(
+                    f"Budget clock date {cur_today!r} predates latest anchored day {latest_anchored!r} "
+                    "(backdated clock_fn bucket spoofing blocked, fail-closed, #29)"
+                )
         for day_key in all_anchored_days:
             a_c, a_t = 0, 0
             a_res: dict[str, dict[str, int]] | None = None

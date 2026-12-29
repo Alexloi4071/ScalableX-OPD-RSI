@@ -220,7 +220,11 @@ def default_registry_anchors_dir() -> "Path":
     return root_anchors
 
 
-DEFAULT_REGISTRY_HMAC_KEY_PATH = str(default_registry_hmac_key_path())
+def __getattr__(name: str) -> Any:
+    """Lazy module attribute lookup so `DEFAULT_REGISTRY_HMAC_KEY_PATH` is never eagerly evaluated at import time (#13)."""
+    if name == "DEFAULT_REGISTRY_HMAC_KEY_PATH":
+        return str(default_registry_hmac_key_path())
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 REQUIRED_GATE_NAMES: tuple[str, ...] = (
     "selector_passed",
@@ -956,21 +960,29 @@ def judge_paired_rollouts(
         raise ValueError(f"n_trials must be a positive integer >= 1, got {n_trials!r}")
 
     # #12: Fail-closed registry_path resolution (default binds to rsi_core/registry.json; NEVER silently falls back to 1!)
+    # Deleting the canonical repo registry MUST fail closed even when `registry_path=None` or an alternate
+    # `registry_path` is passed (blocks deleting canonical registry to reset DSR trials_count!).
     from rsi_core.registry import Registry
 
+    def _require_canonical_repo_trials() -> int:
+        default_rp = Path(DEFAULT_REGISTRY_PATH)
+        if not default_rp.exists() or not default_rp.is_file():
+            # Trigger Registry(default_rp) first so external path/lineage anchor tamper raises its exact error
+            Registry(default_rp)
+            raise ValueError(
+                f"Default registry_path does not exist: {default_rp} "
+                "(canonical registry missing; fail-closed, refusing trials reset, #12)"
+            )
+        default_trials = Registry(default_rp).total_trials()
+        if default_trials < 1:
+            raise ValueError(
+                f"Canonical default registry at {default_rp} has 0 recorded trials "
+                "(fail-closed; refusing silent fallback to n_trials=1, #12)"
+            )
+        return default_trials
+
     if registry_path is _DEFAULT_REGISTRY_SENTINEL:
-        resolved_rp = Path(DEFAULT_REGISTRY_PATH)
-        if not resolved_rp.exists() or not resolved_rp.is_file():
-            raise ValueError(
-                f"Default registry_path does not exist: {resolved_rp} "
-                "(fail-closed; refusing silent fallback to n_trials=1)"
-            )
-        reg_trials = Registry(resolved_rp).total_trials()
-        if reg_trials < 1:
-            raise ValueError(
-                f"Default registry at {resolved_rp} has 0 recorded trials "
-                "(fail-closed; refusing silent fallback to n_trials=1)"
-            )
+        reg_trials = _require_canonical_repo_trials()
         if n_trials is not None and int(n_trials) < reg_trials:
             raise ValueError(
                 f"Caller n_trials={n_trials} cannot weaken authoritative registry total_trials={reg_trials}"
@@ -982,13 +994,11 @@ def judge_paired_rollouts(
                 "judge_paired_rollouts(registry_path=None) without explicit n_trials is forbidden "
                 "(fail-closed; refusing silent fallback to n_trials=1, #12)"
             )
-        default_rp = Path(DEFAULT_REGISTRY_PATH)
-        if default_rp.exists() and default_rp.is_file():
-            reg_trials = Registry(default_rp).total_trials()
-            if int(n_trials) < reg_trials:
-                raise ValueError(
-                    f"Caller n_trials={n_trials} cannot weaken authoritative default registry total_trials={reg_trials}"
-                )
+        default_trials = _require_canonical_repo_trials()
+        if int(n_trials) < default_trials:
+            raise ValueError(
+                f"Caller n_trials={n_trials} cannot weaken authoritative default registry total_trials={default_trials}"
+            )
         eff_trials = int(n_trials)
     else:
         rp = Path(registry_path)
@@ -1001,11 +1011,11 @@ def judge_paired_rollouts(
             raise ValueError(
                 f"Registry at {rp} has 0 recorded trials (fail-closed; refusing silent fallback to n_trials=1)"
             )
-        # #12(1): Cross-check canonical repo registry so pointing to a copied/trimmed registry
-        # at a new path can NEVER weaken eff_trials below the authoritative repo registry floor!
+        # #12(1): Cross-check canonical repo registry (fail-closed if canonical deleted!) so pointing to
+        # a copied/trimmed registry or deleting canonical registry can NEVER weaken eff_trials!
         default_rp = Path(DEFAULT_REGISTRY_PATH)
-        if default_rp.exists() and default_rp.is_file() and rp.resolve() != default_rp.resolve():
-            default_trials = Registry(default_rp).total_trials()
+        if rp.resolve() != default_rp.resolve():
+            default_trials = _require_canonical_repo_trials()
             if reg_trials < default_trials:
                 raise ValueError(
                     f"Registry at {rp} (total_trials={reg_trials}) cannot weaken authoritative "

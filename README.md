@@ -150,3 +150,12 @@ uv run pytest -v
 | 手動執行 08:05 Changelog 監控 | `uv run python -m jobs.job_infra_watch` |
 | 手動掃描未復盤 Bad Rollout | `uv run python -m jobs.job_bad_rollout_review` |
 | 一鍵熱備份狀態 | `uv run python scripts/backup_state.py backup` |
+
+---
+
+## 真錢部署前置安全清單（Class B — 未關閉 / Deployment-Gated）
+
+在任何真錢放行（將 `config/risk_limits.yaml` 之 `live_capital_unlocked` 改為 `true`）之前，所有屬於**同 UID／同檔案系統權限邊界（Class B）**之未關閉項目（`#38`、`#13`、`#12`、`#28`、`#29`）必須於目標 Windows／GCP 主機完成 OS 與基礎設施級隔離驗收，詳見：
+
+- [`docs/PRE_LIVE_SECURITY_PREREQUISITES.md`](docs/PRE_LIVE_SECURITY_PREREQUISITES.md)
+

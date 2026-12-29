@@ -340,7 +340,13 @@ class ReleaseChain:
             raise ReleaseChainError(f"Cannot append WAL record without external HMAC key: {exc}") from None
 
         ext_anchor = self._read_external_head_anchor(key)
-        if ext_anchor is not None:
+        if ext_anchor is None:
+            if self._wal_line_count > 0:
+                raise ReleaseChainError(
+                    f"Missing external HMAC WAL head anchor before append for non-empty WAL "
+                    f"(in-memory lines={self._wal_line_count}; deleted anchor blocked, fail-closed, #13)"
+                )
+        else:
             anc_lines = int(ext_anchor.get("line_count", 0))
             anc_tail = str(ext_anchor.get("last_wal_hmac", ""))
             anc_gen = str(ext_anchor.get("genesis_wal_hmac", ""))
@@ -565,14 +571,12 @@ class ReleaseChain:
                         raise ReleaseChainError(
                             "WAL history fork detected against external HMAC head anchor (fail-closed, #13)"
                         )
-        elif self._wal_line_count > 0 and auth_key is not None:
-            # First recovery of a valid pre-existing HMAC-signed WAL without anchor: materialize external anchor
-            self._write_external_head_anchor(
-                line_count=self._wal_line_count,
-                head_id=self._head,
-                last_wal_hmac=self._last_wal_hmac,
-                genesis_wal_hmac=self._genesis_wal_hmac,
-                hmac_key=auth_key,
+        elif self._wal_line_count > 0:
+            # #13: NEVER silently auto-reanchor a non-empty WAL when external head anchor is missing
+            # (blocks deleting external anchor + truncating WAL to an earlier valid prefix!).
+            raise ReleaseChainError(
+                f"Missing external HMAC WAL head anchor for non-empty WAL {self._record_path} "
+                f"(persisted lines={self._wal_line_count}; silent auto-reanchor forbidden, fail-closed, #13)"
             )
 
         if self._intent_path.exists() and not allow_pending_fork:
